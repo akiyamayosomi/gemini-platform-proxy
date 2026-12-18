@@ -1,0 +1,1506 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>管理控制台 · Gemini Platform Proxy</title>
+  <link rel="stylesheet" href="admin.css">
+  <style>:root{--bg-img:{{PUBLIC_BACKGROUND_CSS}}}</style>
+</head>
+
+<body>
+  <div class="bg" aria-hidden="true"></div>
+  <div class="bg-veil" aria-hidden="true"></div>
+
+  <div id="login">
+    <form class="box glass admin-login-card" id="loginForm" autocomplete="on">
+      <div class="logo" aria-hidden="true">G</div>
+      <h1>管理控制台</h1>
+      <p class="sub">Gemini Platform Proxy</p>
+      <div class="login-field-wrap">
+        <label for="pw" class="sr-only">管理员密码</label>
+        <input id="pw" name="password" type="password" placeholder="请输入管理员密码" autocomplete="current-password" required>
+        <button type="button" class="pw-eye-btn" id="pwToggleBtn" aria-label="显示密码" aria-pressed="false">显</button>
+      </div>
+      <button type="submit" class="btn" id="loginSubmitBtn">登 录</button>
+      <div class="err" id="loginErr" role="alert" aria-live="assertive"></div>
+    </form>
+  </div>
+
+  <div id="app" class="hidden">
+    <header class="admin-mobile-bar glass">
+      <button type="button" class="menu-btn" id="menuBtn" aria-label="打开导航菜单" aria-expanded="false" aria-controls="adminSidebar">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16"/>
+        </svg>
+        <span class="mobile-dirty-dot hidden" id="mobileDirtyDot" aria-hidden="true"></span>
+      </button>
+      <div class="mobile-brand-title">Gemini Platform Proxy 控制台</div>
+      <span class="mode-pill" id="mobileModeBadge" data-mode="personal">个人服务</span>
+    </header>
+
+    <aside class="glass admin-sidebar" id="adminSidebar">
+      <div class="brand-block">
+        <div class="brand">
+          <span class="mk" aria-hidden="true">G</span>
+          <div class="brand-text">
+            <div class="brand-name">Gemini Platform Proxy</div>
+            <div class="brand-sub" id="sidebarVersionText">管理控制台</div>
+          </div>
+        </div>
+        <div class="mode-pill" id="sidebarModeBadge" data-mode="personal">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span id="sidebarModeLabel">个人服务</span>
+        </div>
+      </div>
+
+      <nav class="admin-nav" aria-label="控制台主导航">
+        <div class="nav-group-label">概览</div>
+        <button type="button" data-page="overview" class="active" aria-current="page">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>运行总览</span>
+        </button>
+
+        <div class="nav-group-label">接入管理</div>
+        <button type="button" data-page="personal">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L21 2M17 6l3 3M14 9l2 2"/></svg>
+          <span>个人服务</span>
+          <span class="nav-badge on" id="navPersonalStateBadge">已开启</span>
+        </button>
+        <button type="button" data-page="public">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>公共服务</span>
+          <span class="nav-badge" id="navPublicStateBadge">已关闭</span>
+        </button>
+
+        <div class="nav-group-label">转发与模型</div>
+        <button type="button" data-page="engine">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+          <span>转发与超时</span>
+        </button>
+        <button type="button" data-page="nodes">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>
+          <span>节点与网络</span>
+        </button>
+        <button type="button" data-page="models">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l9 4.9v10.2L12 22l-9-4.9V6.9L12 2z"/><path d="M12 22V12M21 6.9L12 12 3 6.9"/></svg>
+          <span>模型与计价</span>
+        </button>
+
+        <div class="nav-group-label">日志与系统</div>
+        <button type="button" data-page="diagnostics">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+          <span>日志与诊断</span>
+        </button>
+        <button type="button" data-page="system">
+          <svg class="ic-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0 4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.05 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>外观与安全</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="sidebar-save-bar is-readonly" id="sidebarSaveBar" data-sidebar-save-bar>
+          <div class="sidebar-dirty-hint" id="sidebarDirtyHint" role="status" aria-live="polite">
+            <span class="sidebar-dirty-dot" aria-hidden="true"></span>
+            <span id="sidebarDirtyText">本页无需手动保存</span>
+          </div>
+          <div class="sidebar-save-actions">
+            <button type="button" class="btn" id="sidebarSaveBtn" data-dirty-save disabled>保存更改</button>
+            <button type="button" class="btn ghost" id="sidebarDiscardBtn" data-dirty-discard disabled>放弃更改</button>
+          </div>
+        </div>
+        <button type="button" class="btn ghost sidebar-btn sidebar-logout" onclick="logout()">退出登录</button>
+      </div>
+    </aside>
+
+    <div class="menu-overlay" id="menuOverlay" onclick="closeMenu()" aria-hidden="true"></div>
+
+    <main id="main-content">
+      <div class="main-content">
+        <!-- 1. 运行总览 -->
+        <section id="page-overview">
+          <div class="page-head">
+            <div>
+              <h2>运行总览</h2>
+              <div class="hint">实时请求监控与用量统计</div>
+            </div>
+            <div class="toolbar m-0 ov-refresh-controls">
+              <span class="desc" id="ovLiveState" role="status" aria-live="polite"></span>
+              <button type="button" class="btn ghost" id="ovLiveBtn" onclick="toggleMonitorLive()">暂停自动刷新</button>
+              <button type="button" class="btn ghost" onclick="loadOverview()">手动刷新</button>
+            </div>
+          </div>
+          <div class="dual-track-grid" id="ovDualTrack"></div>
+          <div class="grid stats" id="ovCards"></div>
+          <div class="req-toolbar ov-run-heading mt-18">
+            <div>
+              <div class="field-heading m-0">运行概况</div>
+              <div class="desc" id="ovRunSince">统计已结束的请求，重启后保留，仅手动重置时清空</div>
+            </div>
+            <button type="button" class="btn ghost" id="ovRunReset" onclick="resetRunStats()">重置本栏</button>
+          </div>
+          <div class="grid stats mt-10" id="ovToday"></div>
+          <div class="ov-tabs" role="tablist" aria-label="概览视图切换">
+            <button type="button" class="btn ov-tab active" data-ovtab="monitor" role="tab" aria-selected="true" onclick="showOvTab('monitor')">请求实时监控</button>
+            <button type="button" class="btn ov-tab" data-ovtab="summary" role="tab" aria-selected="false" onclick="showOvTab('summary')">统计分析</button>
+          </div>
+          <div id="ovMonitor" class="ov-panel"></div>
+          <div id="ovSummary" class="ov-panel hidden"></div>
+        </section>
+
+        <!-- 2. 个人服务 -->
+        <section id="page-personal" class="hidden">
+          <div class="page-head">
+            <div>
+              <h2>个人服务</h2>
+              <div class="hint">通过 /v1 与 /v1beta API 调用个人服务。</div>
+            </div>
+          </div>
+
+          <div class="ov-tabs models-tabs" role="tablist" aria-label="个人服务子视图">
+            <button type="button" class="btn ghost ov-tab models-tab active" data-ptab="access" role="tab" aria-selected="true" onclick="switchPersonalTab('access')">个人设置</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-ptab="keys" role="tab" aria-selected="false" onclick="switchPersonalTab('keys')">服务密钥</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-ptab="accounts" role="tab" aria-selected="false" onclick="switchPersonalTab('accounts')">个人项目池</button>
+          </div>
+
+          <div id="personalTabAccess" class="models-tab-panel">
+            <div class="isolation-banner">
+              <div class="desc m-0">/v1 与 /v1beta API 仅可使用本页创建的服务密钥调用，不接受公共服务凭据调用。</div>
+            </div>
+
+            <div class="card glass mb-18">
+              <h3 class="section-subtitle">接口地址</h3>
+              <div id="personalEndpointsGrid"></div>
+            </div>
+
+            <form id="personalAccessForm" class="card glass" onsubmit="event.preventDefault(); savePersonalAccessSettings();">
+              <h3 class="section-subtitle">个人设置</h3>
+              <div class="toggle-stack">
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_personal_gateway_enabled">启用个人服务（/v1、/v1beta）</label>
+                    <div class="desc mt-4px">关闭后 /v1 与 /v1beta 接口返回 404。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_personal_gateway_enabled" checked><span class="track"></span></label>
+                </div>
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_personal_send_priority_headers">附加 Shared Priority 请求头</label>
+                    <div class="desc mt-4px">默认关闭。向 Google 上游发送 <code>X-Vertex-AI-LLM-Request-Type: shared</code> 与 <code>priority</code> 请求头。若使用付费项目 Key，该请求头会产生额外计费，建议关闭。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_personal_send_priority_headers"><span class="track"></span></label>
+                </div>
+              </div>
+              <div class="grid grid-2 mt-14px">
+                <div class="field m-0">
+                  <label for="set_personal_outbound_mode">是否启用代理池</label>
+                  <select id="set_personal_outbound_mode">
+                    <option value="proxy">代理池</option>
+                    <option value="direct" selected>直连</option>
+                  </select>
+                  <div class="desc">默认直连。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_personal_project_rotation">项目轮询方式</label>
+                  <select id="set_personal_project_rotation">
+                    <option value="random_start">随机起点以后顺序</option>
+                    <option value="random">随机</option>
+                    <option value="sequential" selected>顺序</option>
+                  </select>
+                  <div class="desc">默认顺序。</div>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div id="personalTabKeys" class="models-tab-panel hidden">
+            <div class="card glass">
+              <h3 class="section-subtitle">创建密钥</h3>
+              <form id="keyCreateForm" class="key-create-grid" onsubmit="event.preventDefault(); addKey();">
+                <div class="field m-0">
+                  <label for="kName">密钥名称</label>
+                  <input id="kName" name="name" placeholder="例如 desktop-main" autocomplete="off" spellcheck="false" required>
+                </div>
+                <div class="field m-0">
+                  <label for="kKey">密钥值</label>
+                  <div class="key-input-wrap">
+                    <input id="kKey" name="key" placeholder="留空自动生成" autocomplete="off" spellcheck="false" class="font-mono">
+                    <button type="button" class="key-gen-btn" onclick="generateKey()" aria-label="生成随机密钥" title="随机生成密钥">生成</button>
+                  </div>
+                </div>
+                <div class="field m-0">
+                  <label for="kDesc">备注（选填）</label>
+                  <div class="toolbar m-0">
+                    <input id="kDesc" name="description" placeholder="客户端或设备备注">
+                    <button type="submit" class="btn">创建密钥</button>
+                  </div>
+                </div>
+              </form>
+              <p class="desc mt-10">密钥创建后仅完整显示一次，以后无法再次查看，注意保存。</p>
+              <div class="divider"></div>
+              <div class="table-wrap">
+                <table class="keys-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">名称</th>
+                      <th scope="col">密钥</th>
+                      <th scope="col">备注说明</th>
+                      <th scope="col" class="text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="keysBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="personalTabAccounts" class="models-tab-panel hidden">
+            <form id="exAccountsForm" class="card glass">
+              <div class="toolbar m-0 mb-12 flex-wrap gap-8 align-center">
+                <div>
+                  <h3 class="section-subtitle m-0">个人项目池</h3>
+                  <div class="desc mt-4px">支持保存多组 Google Cloud Project ID 与 API Key；支持轮询调用；个人项目池仅限于个人服务调用，公共服务不会使用此处项目池。</div>
+                </div>
+                <div class="flex-gap-11 ml-auto">
+                  <button type="button" class="btn ghost btn-compact" id="btnToggleBatchImportAccounts" onclick="toggleExpressBatchImport()">批量导入</button>
+                  <button type="button" class="btn ghost btn-compact" id="btnAddExpressAccount" onclick="addExpressRaceAccountRow()">+ 添加项目组</button>
+                </div>
+              </div>
+
+              <div id="exBatchImportPanel" class="batch-import-box hidden">
+                <div class="field mb-10">
+                  <label for="exBatchImportText">批量导入（每行一组，格式：<code>project_id,key</code>）</label>
+                  <textarea id="exBatchImportText" rows="5" class="font-mono resize-v" spellcheck="false" placeholder="my-gcp-project-01,AIzaSyExampleKey001&#10;my-gcp-project-02,AQ.Ab8RN6ExampleKey002"></textarea>
+                  <div class="desc">使用英文逗号分隔，自动跳过空行与重复项。</div>
+                </div>
+                <div class="err m-0 mb-8" id="exBatchImportErr" role="alert"></div>
+                <div class="flex-gap-11">
+                  <button type="button" class="btn btn-compact" onclick="applyBatchImportExpressAccounts()">导入到列表</button>
+                  <button type="button" class="btn ghost btn-compact" onclick="toggleExpressBatchImport(false)">取消</button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="stats-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="th-center">启用</th>
+                      <th scope="col">备注名</th>
+                      <th scope="col">Google Cloud Project ID</th>
+                      <th scope="col">Google API Key</th>
+                      <th scope="col" class="text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="exRaceAccountsBody"></tbody>
+                </table>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- 3. 公共服务 -->
+        <section id="page-public" class="hidden">
+          <div class="card glass arena-hero-card">
+            <div class="grid grid-2">
+              <div class="field m-0">
+                <label for="pubOutboundMode">是否启用代理池</label>
+                <select id="pubOutboundMode">
+                  <option value="proxy">代理池</option>
+                  <option value="direct" selected>直连</option>
+                </select>
+              </div>
+              <div class="field m-0">
+                <label for="pubProjectRotation">项目轮询方式</label>
+                <select id="pubProjectRotation">
+                  <option value="random_start">随机起点以后顺序</option>
+                  <option value="random">随机</option>
+                  <option value="sequential" selected>顺序</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. 转发与超时 -->
+        <section id="page-engine" class="hidden">
+          <div class="page-head">
+            <div>
+              <h2>转发与超时</h2>
+              <div class="hint">设置上游地区轮询、重试与超时、流式心跳、请求限制及出站请求头。</div>
+            </div>
+          </div>
+
+          <div class="ov-tabs models-tabs" role="tablist" aria-label="转发与超时子视图">
+            <button type="button" class="btn ghost ov-tab models-tab active" data-etab="race" role="tab" aria-selected="true" onclick="switchEngineTab('race')">轮询与超时</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-etab="limits" role="tab" aria-selected="false" onclick="switchEngineTab('limits')">请求限制</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-etab="headers" role="tab" aria-selected="false" onclick="switchEngineTab('headers')">请求头与指纹</button>
+          </div>
+
+          <div id="engineTabRace" class="models-tab-panel">
+            <form id="engineRaceForm" class="card glass">
+              <h3 class="section-subtitle">地区轮询与超时</h3>
+              <div class="field">
+                <label for="exLocation">Google location 轮询列表</label>
+                <textarea id="exLocation" rows="4" placeholder="global&#10;us&#10;us-central1"></textarea>
+                <div class="desc">每行一个或用逗号分隔，留空默认 global。每次新请求随机选取起始地区并按顺序轮换；开启「仅限 Global 端点」的模型固定使用 global。</div>
+              </div>
+              <div class="grid grid-2">
+                <div class="field">
+                  <label for="exRetry">重试间隔（秒）</label>
+                  <input id="exRetry" type="number" min="1" step="1" value="3" required>
+                  <div class="desc">默认 3 秒。</div>
+                </div>
+                <div class="field">
+                  <label for="exThreshold">连续 429 切换阈值</label>
+                  <input id="exThreshold" type="number" min="1" step="1" value="3" required>
+                  <div class="desc">默认 3 次。</div>
+                </div>
+                <div class="field">
+                  <label for="exWaitTimeout">默认排队超时（秒，仅流式生效）</label>
+                  <input id="exWaitTimeout" type="number" min="1" step="1" value="600" required>
+                  <div class="desc">默认 600 秒。流式请求等待上游首包的默认超时（若用户设置了 /cs+时间，则以用户设置的超时为准）。单模型超时可在 <button type="button" class="btn-inline-link" onclick="go('models')">模型与计价</button> 中单独设置。</div>
+                </div>
+                <div class="field">
+                  <label for="exStreamHeartbeat">流式心跳间隔（秒，0 为关闭）</label>
+                  <input id="exStreamHeartbeat" type="number" min="0" step="1" value="5" required>
+                  <div class="desc">默认 5 秒，0 表示关闭。</div>
+                </div>
+                <div class="field">
+                  <label for="exStreamIdle">流式无新数据超时（秒）</label>
+                  <input id="exStreamIdle" type="number" min="1" step="1" value="600" required>
+                  <div class="desc">默认 600 秒。</div>
+                </div>
+                <div class="field">
+                  <label for="exResponseIdle">非流式无新数据超时（秒）</label>
+                  <input id="exResponseIdle" type="number" min="1" step="1" value="1200" required>
+                  <div class="desc">默认 1200 秒。</div>
+                </div>
+                <div class="field">
+                  <label for="exExitCooldown">出口节点冷却时间（秒，0 表示不冷却）</label>
+                  <input id="exExitCooldown" type="number" min="0" step="1" value="60" required>
+                  <div class="desc">默认 60 秒，0 表示不冷却。</div>
+                </div>
+                <div class="field">
+                  <label for="exWinner">首包响应后流式总超时（秒，0 为不限）</label>
+                  <input id="exWinner" type="number" min="0" step="1" value="0" required>
+                  <div class="desc">默认 0（不限制），0 表示不限。</div>
+                </div>
+              </div>
+              <p class="desc m-0">排队超时从单次尝试发起计至收到有效首包；429 在达到阈值前保留当前节点，其他可重试错误优先切换本请求未使用的节点。</p>
+            </form>
+          </div>
+
+          <div id="engineTabLimits" class="models-tab-panel hidden">
+            <form id="engineLimitsForm" class="card glass">
+              <h3 class="section-subtitle">请求限制</h3>
+              <div class="grid grid-2">
+                <div class="field m-0">
+                  <label for="set_max_concurrent">最大在途请求数</label>
+                  <input id="set_max_concurrent" type="number" min="0">
+                  <div class="desc">超过上限返回 429，0 表示不限，默认 64。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_request_total_timeout_seconds">单请求总超时（秒）</label>
+                  <input id="set_request_total_timeout_seconds" type="number" min="0">
+                  <div class="desc">含重试与流式输出的总时长上限，默认 0（不限制）。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_max_request_mb">单请求体上限（MB）</label>
+                  <input id="set_max_request_mb" type="number" min="1">
+                  <div class="desc">默认 128 MB。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_max_spill_mb">内存缓冲阈值（MB）</label>
+                  <input id="set_max_spill_mb" type="number" min="1">
+                  <div class="desc">超过此大小写入临时文件，默认 1024 MB。</div>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div id="engineTabHeaders" class="models-tab-panel hidden">
+            <div class="card glass mb-18">
+              <h3 class="section-subtitle">出站请求头模式</h3>
+              <div class="field m-0">
+                <label for="exUpstreamHeaderMode">请求头模式</label>
+                <select id="exUpstreamHeaderMode">
+                  <option value="deepseek">Deepseek Harness（0.3.0-rc.1 / 0.3.0-alpha.1 / 0.2.2-rc.5 随机）</option>
+                  <option value="browser">浏览器指纹（uTLS + Client Hints）</option>
+                  <option value="forward" selected>透传客户端请求头</option>
+                  <option value="none">仅必要请求头</option>
+                </select>
+                <div class="desc">默认透传客户端请求头（forward）。</div>
+                <div id="exHeaderModeSummary" class="fp-mode-note desc"></div>
+              </div>
+            </div>
+
+            <div id="fpBrowserWorkbench" class="card glass mb-18 hidden">
+              <div class="mb-12">
+                <h3 class="section-subtitle m-0">浏览器指纹配置</h3>
+                <div class="desc mt-4px">设置出站连接的 Chrome uTLS 指纹与 User-Agent / Sec-CH-UA 请求头。</div>
+              </div>
+
+              <div class="field" id="fpTLSModeField">
+                <label for="fpTLSMode">uTLS 指纹范围</label>
+                <select id="fpTLSMode" onchange="fpMarkDirty(); fpRenderTLSMode()">
+                  <option value="follow">跟随所选预设</option>
+                  <option value="legacy">Chrome 144 / 146 随机</option>
+                  <option value="single">固定单个版本</option>
+                  <option value="range">按版本号区间随机</option>
+                  <option value="list">勾选多个版本</option>
+                </select>
+                <div id="fpTLSSingleWrap" class="hidden mt-10">
+                  <label for="fpTLSSingle" class="sr-only">TLS profile</label>
+                  <select id="fpTLSSingle" onchange="fpMarkDirty(); fpRenderTLSPool()"></select>
+                </div>
+                <div id="fpTLSRangeWrap" class="hidden mt-10 flex-gap-11 align-center">
+                  <label for="fpTLSMin" class="desc m-0">最小版本</label>
+                  <input type="number" id="fpTLSMin" min="100" class="w-100" oninput="fpMarkDirty(); fpRenderTLSPool()">
+                  <label for="fpTLSMax" class="desc m-0">最大版本</label>
+                  <input type="number" id="fpTLSMax" min="100" class="w-100" oninput="fpMarkDirty(); fpRenderTLSPool()">
+                </div>
+                <div id="fpTLSListWrap" class="hidden mt-10 flex-wrap gap-12"></div>
+                <div class="desc mt-10" id="fpTLSPoolResolved"></div>
+              </div>
+
+              <div class="field" id="fpLocaleField">
+                <label for="fpLocale">语言地区（Accept-Language）</label>
+                <select id="fpLocale" onchange="fpMarkDirty()"></select>
+              </div>
+
+              <div class="field" id="fpModeField">
+                <label for="fpMode">请求头来源</label>
+                <select id="fpMode" onchange="fpOnSourceModeChange()">
+                  <option value="preset">内置 Chrome 预设</option>
+                  <option value="custom">自定义请求头 JSON</option>
+                </select>
+              </div>
+              <div id="fpPresetArea"></div>
+              <div id="fpCustomArea"></div>
+
+              <div class="fp-mode-note mt-14px">
+                <div class="field-heading m-0">当前生效配置</div>
+                <div id="fpEffective" class="desc mt-4px">加载中…</div>
+              </div>
+            </div>
+
+            <div class="card glass">
+              <div class="toolbar m-0 flex-wrap gap-8 align-center">
+                <div>
+                  <h3 class="section-subtitle m-0">测试出站握手</h3>
+                  <div class="desc mt-4px">发起本地回环 HTTPS 请求，查看当前已保存配置的 TLS 版本、ALPN、加密套件与实际发出的 HTTP 请求头。</div>
+                </div>
+                <button type="button" class="btn ghost btn-compact ml-auto" id="btnVerifyFingerprint" onclick="verifyOutboundFingerprint()">测试出站握手</button>
+              </div>
+              <div id="fpVerifyResult" class="mt-10">
+                <div class="desc">点击右侧「测试出站握手」查看当前出站连接参数。</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. 节点与网络 -->
+        <section id="page-nodes" class="hidden">
+          <div class="page-head">
+            <div>
+              <h2>节点与网络</h2>
+              <div class="hint">管理出口代理节点、订阅同步、前置代理与测速策略。</div>
+            </div>
+            <div class="models-head-actions ml-auto">
+              <div class="desc summary-text m-0" id="nodesSummary">当前共 0 个节点</div>
+            </div>
+          </div>
+
+          <div id="testProgress" class="test-progress">
+            <div class="progress-head-row">
+              <div id="testProgressText" class="test-progress-text">准备测试...</div>
+              <div class="flex-gap-11">
+                <button type="button" class="btn ghost btn-compact" id="btnTestPauseResume" onclick="toggleTestPauseResume()">暂停</button>
+                <button type="button" class="btn danger btn-compact" onclick="terminateTestAll()">终止</button>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div id="testProgressFill" class="progress-fill"></div>
+            </div>
+            <div id="testProgressDetail" class="test-progress-detail"></div>
+          </div>
+
+          <div class="ov-tabs models-tabs" role="tablist" aria-label="节点与网络子视图">
+            <button type="button" class="btn ghost ov-tab models-tab active" data-ntab="pool" role="tab" aria-selected="true" onclick="switchNodesTab('pool')">出口节点</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-ntab="subs" role="tab" aria-selected="false" onclick="switchNodesTab('subs')">订阅管理</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-ntab="proxy" role="tab" aria-selected="false" onclick="switchNodesTab('proxy')">前置代理</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-ntab="policy" role="tab" aria-selected="false" onclick="switchNodesTab('policy')">测速与 IPv6</button>
+          </div>
+
+          <div id="nodesTabPool" class="nodes-tab-panel">
+            <div class="card glass">
+              <div class="field field-mb-20px">
+                <div class="field-heading label-gold">导入节点文件</div>
+                <div class="toolbar m-0 gap-8 flex-wrap">
+                  <label for="nodeImportFile" class="sr-only">选择节点导入文件</label>
+                  <input type="file" id="nodeImportFile" accept=".txt,.yaml,.yml,.json,.conf,.list" class="file-input">
+                  <button type="button" class="btn ghost" onclick="importFileNodes(false)">导入追加</button>
+                  <button type="button" class="btn danger" onclick="importFileNodes(true)">清空并替换</button>
+                </div>
+                <div class="desc">支持节点 URI 列表、Clash / Mihomo YAML、V2RayN 与 Xray / V2Ray JSON 配置。</div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="actions">
+                <button type="button" class="btn" onclick="testAllNodes()">批量测速</button>
+                <button type="button" class="btn ghost" id="btnSortByLatency" onclick="sortNodesByLatencyToggle()">按延迟升序排序</button>
+                <button type="button" class="btn ghost" onclick="dedupNodes()" title="按完整连接配置去重，保留防删节点">一键去重</button>
+                <button type="button" class="btn ghost" onclick="lockHealthyNodes()">一键防删</button>
+                <button type="button" class="btn ghost" onclick="unlockAllNodes()">全部解除防删</button>
+                <button type="button" class="btn ghost" onclick="exportNodes()">导出节点</button>
+                <button type="button" class="btn danger" onclick="deleteDisabledNodes()">删除禁用节点</button>
+              </div>
+
+              <div class="actions batch-bar">
+                <span class="desc">已选 <strong id="selCount">0</strong> 个</span>
+                <button type="button" class="btn ghost btn-blue btn-compact" onclick="toggleSelectAllNodes()">本页全选/反选</button>
+                <button type="button" class="btn ghost btn-green btn-compact" onclick="batchEnableSelectedNodes()">批量启用</button>
+                <button type="button" class="btn ghost btn-red btn-compact" onclick="batchDisableSelectedNodes()">批量禁用</button>
+                <button type="button" class="btn ghost btn-blue btn-compact" onclick="batchImportSelectedToProxyPool()">转入前置代理池</button>
+                <button type="button" class="btn danger btn-compact" onclick="batchDeleteSelectedNodes()">批量删除</button>
+              </div>
+
+              <div id="crossPageSelectBanner" class="cross-page-banner">
+                <span id="crossPageSelectText"></span>
+                <button type="button" class="btn ghost btn-blue btn-compact" onclick="selectAllNodesAcrossPages()">全选所有页共 <span id="crossPageSelectTotal">0</span> 个节点</button>
+              </div>
+
+              <div class="nodes-filter-bar">
+                <div class="filter-item">
+                  <label for="nodeSearch" class="sr-only">搜索节点</label>
+                  <input id="nodeSearch" type="search" placeholder="搜索节点名称 / 地址…" oninput="onNodeSearchInput(this.value)">
+                </div>
+                <button type="button" class="btn ghost btn-compact" onclick="clearNodeSearch()">清除</button>
+                <div class="filter-item-inline">
+                  <label for="nodeDisabledFilterSelect">状态</label>
+                  <select id="nodeDisabledFilterSelect" onchange="setNodeDisabledFilter(this.value)">
+                    <option value="">全部</option>
+                    <option value="enabled">只看启用</option>
+                    <option value="disabled_health">健康禁用（测速恢复）</option>
+                    <option value="disabled_manual">人工禁用</option>
+                  </select>
+                </div>
+                <div class="filter-item-inline">
+                  <label for="nodeLockedFilterSelect">防删</label>
+                  <select id="nodeLockedFilterSelect" onchange="setNodeLockedFilter(this.value)">
+                    <option value="">全部</option>
+                    <option value="only">只看防删</option>
+                    <option value="hide">隐藏防删</option>
+                  </select>
+                </div>
+                <div class="filter-item-inline">
+                  <label for="nodeSortSelect">排序</label>
+                  <select id="nodeSortSelect" onchange="onNodeSortChange(this.value)">
+                    <option value="default">默认顺序</option>
+                    <option value="requests">成功次数</option>
+                    <option value="success_rate">成功率</option>
+                  </select>
+                </div>
+                <button type="button" class="btn ghost btn-compact" id="btnNodeSortDir" onclick="toggleNodeSortDir()">降序</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="nodes-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="th-center"><label for="selectAllNodesCheckbox" class="sr-only">全选</label><input type="checkbox" id="selectAllNodesCheckbox" onclick="toggleSelectAllNodesCheckbox(this)"></th>
+                      <th scope="col">节点名 &amp; 连接属性</th>
+                      <th scope="col">协议</th>
+                      <th scope="col">成功 / 成功率</th>
+                      <th scope="col">状态 / 延迟</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="nodesBody"></tbody>
+                </table>
+              </div>
+
+              <div id="nodesPaginationBar" class="pagination-bar">
+                <div id="nodesPaginationInfo" class="desc"></div>
+                <div class="flex-gap-11 align-center">
+                  <button type="button" class="btn ghost btn-compact" id="btnPageFirst" onclick="changeNodePage(1)">首页</button>
+                  <button type="button" class="btn ghost btn-compact" id="btnPagePrev" onclick="changeNodePage(curNodePage - 1)">上一页</button>
+                  <span id="nodesPageNumDisplay" class="page-num-badge">1 / 1</span>
+                  <button type="button" class="btn ghost btn-compact" id="btnPageNext" onclick="changeNodePage(curNodePage + 1)">下一页</button>
+                  <button type="button" class="btn ghost btn-compact" id="btnPageLast" onclick="changeNodePage(totalNodePages)">末页</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="nodesTabSubs" class="nodes-tab-panel hidden">
+            <div class="card glass subscription-manager">
+              <h3 class="section-subtitle">定时拉取与自动清理</h3>
+              <div class="toggle-stack mb-18">
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="subAutoRefresh">启用每日自动拉取</label>
+                  </div>
+                  <label class="toggle"><input id="subAutoRefresh" type="checkbox" checked><span class="track"></span></label>
+                </div>
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="subEnableAndTest">拉取后自动去重、测速并启用达标节点</label>
+                  </div>
+                  <label class="toggle"><input id="subEnableAndTest" type="checkbox" checked><span class="track"></span></label>
+                </div>
+              </div>
+              <div class="grid grid-2 mb-12">
+                <div class="field m-0">
+                  <label for="subDailyTimeInput">每日拉取时间点（UTC+8，可添加多个）</label>
+                  <div id="subDailyTimesList" class="sub-times-list" role="list" aria-label="已配置的每日拉取时间点"></div>
+                  <div class="inline-controls-tight mt-8">
+                    <input id="subDailyTimeInput" type="time" value="16:30" class="w-auto">
+                    <button type="button" class="btn ghost btn-compact" id="btnAddSubDailyTime" onclick="addSubscriptionDailyTime()">添加时间点</button>
+                  </div>
+                </div>
+                <div class="field m-0">
+                  <label for="probeDeleteThreshold">测速失败自动删除阈值</label>
+                  <input id="probeDeleteThreshold" type="number" min="0" value="3">
+                  <div class="desc">默认 3 次，0 表示不自动删除；防删节点不会自动删除。已自动删除的节点在重置记录前不会重复导入。</div>
+                </div>
+                <div class="field m-0 grid-span-full">
+                  <label for="probeDeleteMode">失败计数方式</label>
+                  <select id="probeDeleteMode">
+                    <option value="consecutive">连续失败（测速成功后清零）</option>
+                    <option value="total">累计失败（测速成功不清零）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="actions">
+                <button type="button" class="btn ghost" onclick="runSubscriptionsNow()">立即拉取所有启用源</button>
+                <button type="button" class="btn ghost" onclick="loadSubscriptions()">刷新状态</button>
+                <button type="button" class="btn danger" onclick="resetSubscriptionProbeCounts()">重置失败与清理记录</button>
+              </div>
+              <p id="subscriptionMessage" class="desc" role="status"></p>
+              <div class="divider"></div>
+              <h3 class="section-subtitle">订阅源列表</h3>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">名称 / 地址</th>
+                      <th scope="col">启用</th>
+                      <th scope="col">最后成功拉取</th>
+                      <th scope="col">下次任务</th>
+                      <th scope="col">有效节点 / 状态</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="subscriptionRows"></tbody>
+                </table>
+              </div>
+              <input id="subEditID" type="hidden" value="0">
+              <div class="sub-editor-bar mt-14px">
+                <label for="subName" class="sr-only">订阅名称</label>
+                <input id="subName" placeholder="订阅名称（选填）">
+                <label for="subUrl" class="sr-only">订阅链接</label>
+                <input id="subUrl" placeholder="HTTPS / HTTP 订阅链接">
+                <label class="models-inline-check" for="subEnabled"><input id="subEnabled" type="checkbox" checked> <span>启用</span></label>
+                <button type="button" class="btn" onclick="saveSubscriptionSource()">保存订阅源</button>
+                <button type="button" class="btn ghost" onclick="clearSubscriptionEditor()">清空编辑</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="nodesTabProxy" class="nodes-tab-panel hidden">
+            <div class="card glass">
+              <div class="field">
+                <label for="globalProxy">添加前置代理（SOCKS5 / HTTP / VLESS / VMess 等）</label>
+                <div class="toolbar m-0">
+                  <input id="globalProxy" placeholder="socks5://127.0.0.1:1080 或 vless://...">
+                  <button type="button" class="btn" onclick="importProxyNode()">导入前置节点</button>
+                </div>
+                <div class="desc">出口节点与订阅拉取优先经前置代理连接；列表为空或全部禁用时直接连接。</div>
+              </div>
+              <div class="divider"></div>
+              <div class="field m-0">
+                <div class="toolbar m-0 gap-8 flex-wrap align-center mb-12">
+                  <button type="button" class="btn ghost" id="btnTestAllProxyNodes" onclick="testAllProxyNodes()">批量测试</button>
+                  <button type="button" class="btn ghost" onclick="dedupProxyNodes()">一键去重</button>
+                  <button type="button" class="btn ghost" onclick="deleteDisabledProxyNodes()">清空禁用</button>
+                  <button type="button" class="btn ghost" onclick="unlockAllProxyNodes()">全部解除防删</button>
+                  <div class="filter-item-inline ml-auto">
+                    <label for="proxyOnlyLockedCheck">只看防删节点</label>
+                    <label class="toggle">
+                      <input type="checkbox" id="proxyOnlyLockedCheck" onchange="setProxyOnlyLocked(this.checked)">
+                      <span class="track"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="proxy-candidates-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">名称</th>
+                        <th scope="col">类型</th>
+                        <th scope="col">测试状态</th>
+                        <th scope="col">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="proxyNodesBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="nodesTabPolicy" class="nodes-tab-panel hidden">
+            <form id="nodesPolicyForm" class="card glass" onsubmit="event.preventDefault(); saveNodePolicySettings();">
+              <div class="settings-section-title">测速与自动禁用</div>
+              <div class="grid grid-2">
+                <div class="field">
+                  <label for="set_batch_test_concurrency">批量测速并发数</label>
+                  <input id="set_batch_test_concurrency" type="number" min="1">
+                  <div class="desc">默认 16；下载测速最多 8 路并发，需达到 1 MB/s。</div>
+                </div>
+                <div class="field">
+                  <label for="set_batch_test_connect_timeout_seconds">测速连接超时（秒）</label>
+                  <input id="set_batch_test_connect_timeout_seconds" type="number" min="1">
+                  <div class="desc">默认 5 秒。</div>
+                </div>
+                <div class="field">
+                  <label for="set_batch_test_timeout_seconds">单节点探测超时（秒）</label>
+                  <input id="set_batch_test_timeout_seconds" type="number" min="1">
+                  <div class="desc">默认 15 秒。</div>
+                </div>
+                <div class="field">
+                  <label for="set_health_disable_threshold">节点自动禁用阈值</label>
+                  <input id="set_health_disable_threshold" type="number" min="1">
+                  <div class="desc">连续网络错误达到此次数后自动禁用（默认 3 次）；认证错误立即禁用。</div>
+                </div>
+              </div>
+
+              <div class="settings-section-title">IPv6 出口绑定</div>
+              <div class="grid grid-2 mb-12">
+                <div class="field m-0">
+                  <label for="set_host_ipv6_interface">宿主机 IPv6 网卡</label>
+                  <input id="set_host_ipv6_interface" type="text" placeholder="例如 eth0">
+                  <div class="desc">同时填写下方 IPv6 地址时以地址为准。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_host_ipv6_address">宿主机 IPv6 地址</label>
+                  <input id="set_host_ipv6_address" type="text" class="font-mono" placeholder="例如 2001:db8::1">
+                </div>
+              </div>
+              <div class="toggle-stack">
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_force_node_ipv6">强制节点 IPv6</label>
+                    <div class="desc mt-4px">节点地址为域名时仅解析 AAAA 记录。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_force_node_ipv6"><span class="track"></span></label>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- 6. 模型与计价 -->
+        <section id="page-models" class="hidden">
+          <div class="page-head models-page-head">
+            <div>
+              <h2>模型与计价</h2>
+              <div class="hint">管理可用模型列表、别名、参数规格、默认策略与 Token 价格。</div>
+            </div>
+          </div>
+
+          <div class="ov-tabs models-tabs" role="tablist" aria-label="模型与计价子视图">
+            <button type="button" class="btn ghost ov-tab models-tab active" data-mtab="specs" role="tab" aria-selected="true" onclick="switchModelsTab('specs')">模型与规格 <span id="modelsTabCount" class="models-tab-count"></span></button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-mtab="policy" role="tab" aria-selected="false" onclick="switchModelsTab('policy')">默认策略</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-mtab="prices" role="tab" aria-selected="false" onclick="switchModelsTab('prices')">计价与汇率</button>
+          </div>
+
+          <div id="modelsTabSpecs" class="models-tab-panel">
+            <div class="card glass mb-18" id="variantSwitchesCard">
+              <div class="section-subtitle">后缀模型开关</div>
+              <div class="grid grid-2 gap-12">
+                <div class="toggle-stack">
+                  <div class="field bool">
+                    <div class="min-w-0">
+                      <label for="variant_fake_stream">-假流式</label>
+                      <div class="desc mt-4px">对文本模型开放 -假流式 后缀。</div>
+                    </div>
+                    <label class="toggle"><input type="checkbox" id="variant_fake_stream" checked onchange="onVariantSwitchChange()"><span class="track"></span></label>
+                  </div>
+                  <div class="field bool">
+                    <div class="min-w-0">
+                      <label for="variant_anti_truncate">-抗截断</label>
+                      <div class="desc mt-4px">对支持函数工具的文本模型开放 -抗截断 后缀。</div>
+                    </div>
+                    <label class="toggle"><input type="checkbox" id="variant_anti_truncate" checked onchange="onVariantSwitchChange()"><span class="track"></span></label>
+                  </div>
+                </div>
+                <div class="toggle-stack">
+                  <div class="field bool">
+                    <div class="min-w-0">
+                      <label for="variant_search">-搜索</label>
+                      <div class="desc mt-4px">对支持 Google 搜索的模型开放 -搜索 后缀。</div>
+                    </div>
+                    <label class="toggle"><input type="checkbox" id="variant_search" checked onchange="onVariantSwitchChange()"><span class="track"></span></label>
+                  </div>
+                  <div class="field bool">
+                    <div class="min-w-0">
+                      <label for="variant_anti_truncate_search">-抗截断与搜索</label>
+                      <div class="desc mt-4px">对同时支持函数工具与 Google 搜索的文本模型开放 -抗截断与搜索 后缀。</div>
+                    </div>
+                    <label class="toggle"><input type="checkbox" id="variant_anti_truncate_search" checked onchange="onVariantSwitchChange()"><span class="track"></span></label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="models-workbench">
+              <div class="card glass models-sidebar">
+                <div class="models-sidebar-top">
+                  <label for="modelSearchInput" class="sr-only">搜索模型 ID 或别名</label>
+                  <input id="modelSearchInput" type="search" placeholder="搜索模型 ID 或别名…" oninput="setModelSearchQuery(this.value)">
+                  <button type="button" class="btn models-add-btn" id="btnToggleAddModel" onclick="toggleAddModelPanel()">+ 添加模型</button>
+                </div>
+
+                <div class="models-family-pills" id="modelsFamilyPills">
+                  <button type="button" class="models-pill active" data-family="all" onclick="setModelFamilyFilter('all')">全部</button>
+                  <button type="button" class="models-pill" data-family="text" onclick="setModelFamilyFilter('text')">文本</button>
+                  <button type="button" class="models-pill" data-family="image" onclick="setModelFamilyFilter('image')">图像</button>
+                  <button type="button" class="models-pill" data-family="audio" onclick="setModelFamilyFilter('audio')">音频</button>
+                </div>
+
+                <div id="addModelPanel" class="models-add-panel hidden">
+                  <div class="models-add-title">添加自定义模型</div>
+                  <div class="field">
+                    <label for="newModelId">模型 ID</label>
+                    <input id="newModelId" type="text" class="font-mono" placeholder="例如 gemini-nano-banana-3 或 gemini-5-pro">
+                  </div>
+                  <div class="field">
+                    <label for="newModelPreset">预设模板</label>
+                    <select id="newModelPreset" onchange="onNewModelPresetChange()"></select>
+                    <div class="desc" id="newModelPresetDesc"></div>
+                  </div>
+                  <label class="models-inline-check" for="newModelExpose">
+                    <input type="checkbox" id="newModelExpose" checked>
+                    <span>创建后对外开放</span>
+                  </label>
+                  <div class="err" id="newModelErr"></div>
+                  <div class="models-add-actions">
+                    <button type="button" class="btn" id="btnConfirmAddModel" onclick="confirmAddModel()">创建并编辑</button>
+                    <button type="button" class="btn ghost" onclick="toggleAddModelPanel(false)">取消</button>
+                  </div>
+                </div>
+
+                <div class="models-list-summary desc" id="modelsListSummary"></div>
+                <div class="models-catalog-list" id="modelsCatalogList"></div>
+              </div>
+
+              <div class="card glass models-editor" id="modelSpecEditor">
+                <div class="models-empty-state">正在加载模型与规格…</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="modelsTabPolicy" class="models-tab-panel hidden">
+            <div class="card glass" id="modelsPolicyForm">
+              <div class="models-empty-state">正在加载默认策略…</div>
+            </div>
+          </div>
+
+          <div id="modelsTabPrices" class="models-tab-panel hidden">
+            <div class="card glass" id="modelsPricesForm">
+              <div class="models-empty-state">正在加载计价与汇率设置…</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. 日志与诊断 -->
+        <section id="page-diagnostics" class="hidden">
+          <div class="page-head">
+            <div>
+              <h2>日志与诊断</h2>
+              <div class="hint">查看运行日志、检索上游 HTTP 记录并设置数据保留天数。</div>
+            </div>
+          </div>
+
+          <div class="ov-tabs models-tabs" role="tablist" aria-label="日志与诊断子视图">
+            <button type="button" class="btn ghost ov-tab models-tab active" data-dtab="runtime" role="tab" aria-selected="true" onclick="switchDiagnosticsTab('runtime')">运行日志</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-dtab="http" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('http')">HTTP 日志</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-dtab="retention" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('retention')">保留与采集</button>
+          </div>
+
+          <div id="diagTabRuntime" class="models-tab-panel">
+            <div class="toolbar mb-12 flex-wrap gap-8 align-center">
+              <div class="desc">显示最新 200 条运行日志</div>
+              <div class="models-head-actions ml-auto">
+                <label for="logSearchInput" class="sr-only">过滤日志关键字</label>
+                <input id="logSearchInput" type="search" placeholder="过滤日志关键字…" class="w-180" oninput="filterRenderedLogs()">
+                <label for="logLevelFilter" class="sr-only">日志级别筛选</label>
+                <select id="logLevelFilter" class="w-auto" onchange="filterRenderedLogs()">
+                  <option value="">全部级别</option>
+                  <option value="info">INFO</option>
+                  <option value="warn">WARN</option>
+                  <option value="error">ERRO</option>
+                </select>
+                <label class="models-inline-check" for="autoRefreshLogsCheck">
+                  <input type="checkbox" id="autoRefreshLogsCheck" checked onchange="toggleAutoRefreshLogs()">
+                  <span>3s 自动刷新</span>
+                </label>
+                <button type="button" class="btn ghost btn-compact" onclick="loadLogs()">立即刷新</button>
+                <button type="button" class="btn danger btn-compact" onclick="clearLogs()">清空日志</button>
+              </div>
+            </div>
+            <div class="card glass">
+              <div class="table-wrap log-scroll-box" id="logContentUI">
+                <table id="logsTable">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">级别</th>
+                      <th scope="col">日志内容</th>
+                    </tr>
+                  </thead>
+                  <tbody id="logUITbody" class="font-mono"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="diagTabHttp" class="models-tab-panel hidden">
+            <div class="isolation-banner">
+              <div class="desc m-0">
+                <span class="pill pill-dim pill-mr" id="httpCaptureStateBadge">完整 HTTP 日志：未开启（仅记录失败诊断）</span>
+                请求失败时自动保存脱敏诊断摘要；可在「保留与采集」中开启完整上游请求与响应记录。
+              </div>
+              <button type="button" class="btn ghost btn-compact" onclick="switchDiagnosticsTab('retention')">保留与采集设置</button>
+            </div>
+
+            <div class="toolbar mb-12 flex-wrap gap-8 justify-end">
+              <button type="button" class="btn ghost btn-compact" onclick="loadHTTPLog()">刷新</button>
+              <label for="httpLogExportFormat" class="sr-only">导出格式</label>
+              <select id="httpLogExportFormat" class="w-auto">
+                <option value="json">导出 JSON</option>
+                <option value="csv">导出 CSV</option>
+              </select>
+              <button type="button" class="btn ghost btn-compact" onclick="httpLogExport()">下载导出</button>
+              <button type="button" class="btn ghost btn-compact" onclick="httpLogImport()">导入分析</button>
+              <button type="button" class="btn ghost btn-compact" onclick="toggleHTTPLogCols()">自定义列</button>
+              <button type="button" class="btn danger btn-compact" onclick="resetHTTPLog()">清空</button>
+            </div>
+
+            <div class="card glass">
+              <div class="httplog-filter-grid">
+                <div>
+                  <label for="httpLogSuccess" class="sr-only">请求状态</label>
+                  <select id="httpLogSuccess" onchange="loadHTTPLog(true)">
+                    <option value="">全部状态</option>
+                    <option value="1">成功</option>
+                    <option value="0">失败 / 异常</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="httpLogScope" class="sr-only">日志范围</label>
+                  <input id="httpLogScope" list="httpLogScopeList" placeholder="范围 (如 request-diagnostic)" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                  <datalist id="httpLogScopeList">
+                    <option value="request-diagnostic">失败诊断</option>
+                    <option value="express">Express</option>
+                    <option value="connectivity-probe">连通性探针</option>
+                    <option value="other">其他</option>
+                  </datalist>
+                </div>
+                <div>
+                  <label for="httpLogReqID" class="sr-only">请求 ID</label>
+                  <input id="httpLogReqID" type="text" placeholder="请求 ID (request_id)" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogNode" class="sr-only">节点名称</label>
+                  <input id="httpLogNode" type="text" placeholder="节点名称" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogPeerIP" class="sr-only">对端 IP</label>
+                  <input id="httpLogPeerIP" type="text" placeholder="对端 IP" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogHTTPStatus" class="sr-only">HTTP 状态码</label>
+                  <input id="httpLogHTTPStatus" type="text" placeholder="HTTP 状态码" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogRespCode" class="sr-only">业务响应码</label>
+                  <input id="httpLogRespCode" type="text" placeholder="业务响应码" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogErrorType" class="sr-only">失败类型</label>
+                  <input id="httpLogErrorType" type="text" placeholder="失败类型" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogFrom" class="sr-only">起始时间</label>
+                  <input id="httpLogFrom" type="datetime-local" onchange="loadHTTPLog(true)">
+                </div>
+                <div>
+                  <label for="httpLogTo" class="sr-only">结束时间</label>
+                  <input id="httpLogTo" type="datetime-local" onchange="loadHTTPLog(true)">
+                </div>
+                <div class="flex-gap-11">
+                  <button type="button" class="btn ghost btn-compact" onclick="loadHTTPLog(true)">筛选</button>
+                  <button type="button" class="btn ghost btn-compact" onclick="resetHTTPLogFilters()">重置</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="httpLogColPanel" class="httplog-cols hidden"></div>
+
+            <div class="card glass mt-14px">
+              <div class="req-toolbar">
+                <div class="field-heading m-0">捕获记录 <span class="label-gold" id="httpLogTotal"></span></div>
+                <div class="flex-gap-11 align-center">
+                  <button type="button" class="btn ghost btn-compact" onclick="goHTTPLogPage(httpLogPage-1)">上一页</button>
+                  <span class="desc" id="httpLogPageInfo"></span>
+                  <button type="button" class="btn ghost btn-compact" onclick="goHTTPLogPage(httpLogPage+1)">下一页</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="stats-table">
+                  <thead><tr id="httpLogHead"></tr></thead>
+                  <tbody id="httpLogTbody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div id="httpLogDetail"></div>
+          </div>
+
+          <div id="diagTabRetention" class="models-tab-panel hidden">
+            <form id="diagRetentionForm" class="card glass" onsubmit="event.preventDefault(); saveDiagnosticsRetention();">
+              <h3 class="section-subtitle">数据保留与日志开关</h3>
+              <div class="grid grid-2 mb-18">
+                <div class="field m-0">
+                  <label for="set_history_retention_days">请求统计历史保留天数</label>
+                  <input id="set_history_retention_days" type="number" min="1">
+                  <div class="desc">默认 90 天。公开状态页 72 小时图表需至少 3 天，30 天用量查询需至少 30 天。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_http_log_retention_days">HTTP 日志保留天数</label>
+                  <input id="set_http_log_retention_days" type="number" min="1">
+                  <div class="desc">默认 30 天，到期自动清理。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_failure_diagnostic_retention_days">失败诊断日志保留天数</label>
+                  <input id="set_failure_diagnostic_retention_days" type="number" min="1" value="3">
+                  <div class="desc">默认 3 天，最小 1 天。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_http_log_body_cap_kb">HTTP 正文记录上限（KB）</label>
+                  <input id="set_http_log_body_cap_kb" type="number" min="0">
+                  <div class="desc">默认 64 KB，0 表示不截断。</div>
+                </div>
+              </div>
+
+              <div class="toggle-stack">
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_http_log_enabled">记录完整上游 HTTP 日志</label>
+                    <div class="desc mt-4px">默认关闭。开启后记录每次上游请求的 URL、请求头/体与响应头/体（含敏感信息，仅管理员可见）。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_http_log_enabled"><span class="track"></span></label>
+                </div>
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_debug_mode">Debug 调试日志</label>
+                    <div class="desc mt-4px">输出详细的路由选择与错误调试信息。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_debug_mode"><span class="track"></span></label>
+                </div>
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_admin_api_log_enabled">Admin API 请求日志</label>
+                    <div class="desc mt-4px">在运行日志中记录 /api/admin 访问请求（高频轮询接口除外）。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_admin_api_log_enabled"><span class="track"></span></label>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- 8. 外观与安全 -->
+        <section id="page-system" class="hidden">
+          <div class="page-head">
+            <div>
+              <h2>外观与安全</h2>
+              <div class="hint">设置界面样式、背景壁纸、后台访问路径与管理员密码。</div>
+            </div>
+          </div>
+
+          <div class="ov-tabs models-tabs" role="tablist" aria-label="外观与安全子视图">
+            <button type="button" class="btn ghost ov-tab models-tab active" data-stab="appearance" role="tab" aria-selected="true" onclick="switchSystemTab('appearance')">界面外观</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-stab="security" role="tab" aria-selected="false" onclick="switchSystemTab('security')">安全设置</button>
+          </div>
+
+          <div id="systemTabAppearance" class="models-tab-panel">
+            <div class="card glass mb-18">
+              <div class="toolbar m-0 mb-12 flex-wrap gap-8 align-center">
+                <div>
+                  <h3 class="section-subtitle m-0">背景与卡片样式</h3>
+                  <div class="desc mt-4px">同步应用于管理控制台、公开状态页与凭据生成页。</div>
+                </div>
+                <button type="button" class="btn ghost btn-compact ml-auto" onclick="resetGlassMetrics()">恢复默认</button>
+              </div>
+              <div class="slider-field-grid">
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderVeilOpacity">背景遮罩浓度</label>
+                    <span class="slider-readout" id="valVeilOpacity">67%</span>
+                  </div>
+                  <input type="range" id="sliderVeilOpacity" class="admin-range" min="0" max="90" step="1" value="67" aria-valuetext="67%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 67%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderCardOpacity">卡片不透明度</label>
+                    <span class="slider-readout" id="valCardOpacity">67%</span>
+                  </div>
+                  <input type="range" id="sliderCardOpacity" class="admin-range" min="10" max="95" step="1" value="67" aria-valuetext="67%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 67%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderGlassBlur">卡片模糊半径</label>
+                    <span class="slider-readout" id="valGlassBlur">0px</span>
+                  </div>
+                  <input type="range" id="sliderGlassBlur" class="admin-range" min="0" max="40" step="1" value="0" aria-valuetext="0px" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 0 px</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderBgBrightness">背景亮度</label>
+                    <span class="slider-readout" id="valBgBrightness">100%</span>
+                  </div>
+                  <input type="range" id="sliderBgBrightness" class="admin-range" min="20" max="150" step="1" value="100" aria-valuetext="100%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 100%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderBgSaturate">背景饱和度</label>
+                    <span class="slider-readout" id="valBgSaturate">100%</span>
+                  </div>
+                  <input type="range" id="sliderBgSaturate" class="admin-range" min="0" max="180" step="1" value="100" aria-valuetext="100%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 100%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderBgBlur">背景模糊半径</label>
+                    <span class="slider-readout" id="valBgBlur">0px</span>
+                  </div>
+                  <input type="range" id="sliderBgBlur" class="admin-range" min="0" max="24" step="1" value="0" aria-valuetext="0px" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 0 px</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderCardRadius">卡片圆角</label>
+                    <span class="slider-readout" id="valCardRadius">16px</span>
+                  </div>
+                  <input type="range" id="sliderCardRadius" class="admin-range" min="8" max="28" step="1" value="16" aria-valuetext="16px" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 16 px</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderBgZoom">背景缩放（放大 / 缩小）</label>
+                    <span class="slider-readout" id="valBgZoom">100%</span>
+                  </div>
+                  <input type="range" id="sliderBgZoom" class="admin-range" min="50" max="250" step="1" value="100" aria-valuetext="100%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 100%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderBgOffsetX">背景水平偏移</label>
+                    <span class="slider-readout" id="valBgOffsetX">0%</span>
+                  </div>
+                  <input type="range" id="sliderBgOffsetX" class="admin-range" min="-50" max="50" step="1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 0%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderBgOffsetY">背景垂直偏移</label>
+                    <span class="slider-readout" id="valBgOffsetY">0%</span>
+                  </div>
+                  <input type="range" id="sliderBgOffsetY" class="admin-range" min="-50" max="50" step="1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
+                  <div class="desc">默认 0%</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="selectBgSize">背景填充模式</label>
+                  </div>
+                  <select id="selectBgSize" onchange="onGlassSliderInput()">
+                    <option value="cover" selected>铺满 (cover)</option>
+                    <option value="contain">完整显示 (contain)</option>
+                  </select>
+                  <div class="desc">默认铺满</div>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="selBgPositionX">水平对齐</label>
+                  </div>
+                  <select id="selBgPositionX" onchange="onGlassSliderInput()">
+                    <option value="center" selected>居中</option>
+                    <option value="left">靠左</option>
+                    <option value="right">靠右</option>
+                  </select>
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="selBgPosition">垂直对齐</label>
+                  </div>
+                  <select id="selBgPosition" onchange="onGlassSliderInput()">
+                    <option value="center" selected>居中</option>
+                    <option value="top">靠上</option>
+                    <option value="bottom">靠下</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="card glass mb-18">
+              <h3 class="section-subtitle">壁纸与图片</h3>
+              <div class="field">
+                <label for="bgUrl">图片链接（URL）</label>
+                <div class="toolbar m-0">
+                  <input id="bgUrl" type="url" placeholder="https://example.com/wallpaper.jpg">
+                  <button type="button" class="btn" onclick="applyBgUrl()">应用 URL</button>
+                </div>
+              </div>
+              <div class="field">
+                <div class="field-heading">上传本地图片（最大 16MB，支持 JPEG / PNG / GIF / WebP）</div>
+                <div class="flex-gap-11">
+                  <button type="button" class="btn ghost" onclick="document.getElementById('bgFile').click()">选择图片上传…</button>
+                  <button type="button" class="btn ghost" onclick="resetBg()">恢复默认壁纸</button>
+                </div>
+                <label for="bgFile" class="sr-only">上传背景图片</label>
+                <input id="bgFile" type="file" accept="image/jpeg,image/png,image/gif,image/webp" class="hidden" onchange="uploadBg(event)">
+              </div>
+              <div class="field m-0">
+                <div class="field-heading">已保存壁纸</div>
+                <div class="preset" id="presets"></div>
+              </div>
+            </div>
+
+            <div class="card glass">
+              <h3 class="section-subtitle">颜色与字号</h3>
+              <div class="appearance-advanced">
+                <div class="font-ctrl-group align-top">
+                  <span>纯色预设:</span>
+                  <div class="preset" id="presetsColor"></div>
+                </div>
+                <div class="font-ctrl-group align-top hidden" id="customPresetsRow">
+                  <span>自定义预设:</span>
+                  <div class="preset" id="presetsCustom"></div>
+                </div>
+                <div class="font-ctrl-group mt-10">
+                  <span>单色背景:</span>
+                  <button type="button" class="color-preview-box" id="bgColorBox" onclick="setActiveColorTarget('bg', -1, null, event)" aria-label="编辑单色背景"></button>
+                  <button type="button" class="btn ghost btn-compact" onclick="saveCustomPreset('color')">保存为预设</button>
+                </div>
+              </div>
+
+              <div class="field-heading mt-18">线性渐变色标</div>
+              <div class="gradient-builder">
+                <div class="gradient-stops" id="gradientStops"></div>
+                <div class="flex-gap-11 mt-10">
+                  <button type="button" class="btn ghost btn-compact" onclick="addGradientStop()">+ 添加色标</button>
+                  <button type="button" class="btn ghost btn-compact" onclick="applyGradient()">应用渐变</button>
+                  <button type="button" class="btn ghost btn-compact" onclick="saveCustomPreset('gradient')">保存为预设</button>
+                </div>
+              </div>
+
+              <div class="field-heading mt-18">字号与主题色</div>
+              <div class="grid grid-2">
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <label for="sliderFontSize">界面字号（12px–18px）</label>
+                    <div class="inline-controls-tight">
+                      <button type="button" class="btn ghost btn-xs" onclick="adjustFontSize(-1)" aria-label="减小字号">A-</button>
+                      <span id="currentFontSize" class="slider-readout">14px</span>
+                      <button type="button" class="btn ghost btn-xs" onclick="adjustFontSize(1)" aria-label="增大字号">A+</button>
+                    </div>
+                  </div>
+                  <input type="range" id="sliderFontSize" class="admin-range" min="12" max="18" step="1" value="14" aria-valuetext="14px" oninput="onFontSizeSliderInput(this.value)">
+                </div>
+
+                <div class="slider-card-item">
+                  <div class="slider-label-row">
+                    <span class="arena-sub-title">主题色</span>
+                  </div>
+                  <div class="flex-gap-11 align-center mt-6 flex-wrap">
+                    <button type="button" class="btn ghost btn-compact" id="btnColorAdaptive" onclick="setFontColorType('adaptive', event)">跟随背景取色</button>
+                    <button type="button" class="btn ghost btn-compact" id="btnColorSpecified" onclick="setFontColorType('specified', event)">自定义主题色</button>
+                    <button type="button" class="color-preview-box" id="fontColorBox" onclick="setActiveColorTarget('font', -1, null, event)" aria-label="编辑自定义主题色"></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="systemTabSecurity" class="models-tab-panel hidden">
+            <form id="adminPathForm" class="card glass" onsubmit="event.preventDefault(); saveAdminPath();">
+              <h3 class="section-subtitle">后台访问路径</h3>
+              <p class="desc mb-12">由 16 位英文字母或数字组成。保存后自动跳转至新地址。</p>
+              <div class="field">
+                <label for="sysAdminPath">路径标识（16 位字母或数字）</label>
+                <div class="toolbar m-0">
+                  <input id="sysAdminPath" type="text" class="font-mono" maxlength="16" pattern="[A-Za-z0-9]{16}" autocomplete="off" spellcheck="false" placeholder="16 位字母或数字">
+                  <button type="button" class="btn ghost" id="btnGenAdminPath" onclick="generateRandomAdminPath()">随机生成</button>
+                </div>
+              </div>
+              <div class="endpoint-box">
+                <div class="desc">完整访问地址：</div>
+                <div class="endpoint-row">
+                  <code id="sysAdminPathPreview" class="font-mono"></code>
+                  <button type="button" class="btn ghost btn-compact" onclick="copyAdminPathUrl(this)">复制地址</button>
+                </div>
+              </div>
+            </form>
+
+            <div class="card glass mt-18">
+              <h3 class="section-subtitle">管理员密码</h3>
+              <div class="security-card-box">
+                <div>
+                  <div class="arena-sub-title">登录密码</div>
+                  <div class="desc mt-4px">修改后当前会话失效，需使用新密码重新登录。</div>
+                </div>
+                <button type="button" class="btn" onclick="showChangePasswordModal()">修改密码</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="toast glass" id="toast" role="status" aria-live="polite"></div>
+
+  <div class="color-palette-container" id="colorPaletteContainer" role="dialog" aria-label="自定义调色板">
+    <div class="palette-header" id="paletteHeaderDrag">
+      <div class="palette-title">调色板 (可拖拽)</div>
+      <button type="button" class="palette-close-btn" onclick="closeColorPalette()" aria-label="关闭调色板">×</button>
+    </div>
+    <div class="palette-tools">
+      <div class="palette-preview" id="palettePreview"></div>
+      <button type="button" class="btn ghost btn-icon palette-btn" onclick="activateEyeDropper()">
+        <span>吸管取色</span>
+      </button>
+      <button type="button" class="btn ghost btn-icon palette-btn" onclick="resetColorTarget()">
+        <span>重置</span>
+      </button>
+    </div>
+    <div class="palette-interactive">
+      <div class="sv-panel" id="svPanel">
+        <div class="sv-bg-white"></div>
+        <div class="sv-bg-black"></div>
+        <div class="sv-cursor" id="svCursor"></div>
+      </div>
+      <div class="hue-slider" id="hueSlider">
+        <div class="hue-cursor" id="hueCursor"></div>
+      </div>
+    </div>
+    <div class="palette-inputs">
+      <div class="input-row hex-row">
+        <label class="input-label" for="hex-input">HEX</label>
+        <input type="text" id="hex-input" class="hex-input" value="#FF0000" onchange="updateFromHEX()" oninput="updateFromHEX()">
+      </div>
+      <div class="input-row rgb-row">
+        <span class="input-label">RGB</span>
+        <label for="rgb-r">R <input type="number" id="rgb-r" min="0" max="255" value="255" onchange="updateFromRGB()" oninput="updateFromRGB()"></label>
+        <label for="rgb-g">G <input type="number" id="rgb-g" min="0" max="255" value="0" onchange="updateFromRGB()" oninput="updateFromRGB()"></label>
+        <label for="rgb-b">B <input type="number" id="rgb-b" min="0" max="255" value="0" onchange="updateFromRGB()" oninput="updateFromRGB()"></label>
+      </div>
+      <div class="input-row hsb-row">
+        <span class="input-label">HSB</span>
+        <label for="hsb-h">H <input type="number" id="hsb-h" min="0" max="360" value="0" onchange="updateFromHSB()" oninput="updateFromHSB()"></label>
+        <label for="hsb-s">S <input type="number" id="hsb-s" min="0" max="100" value="100" onchange="updateFromHSB()" oninput="updateFromHSB()"></label>
+        <label for="hsb-b">B <input type="number" id="hsb-b" min="0" max="100" value="100" onchange="updateFromHSB()" oninput="updateFromHSB()"></label>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="confirmDialog" class="admin-dialog glass" aria-labelledby="confirmDialogTitle">
+    <h1 id="confirmDialogTitle" class="dialog-title">请确认操作</h1>
+    <p id="confirmModalText" class="dialog-desc"></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" id="confirmCancelBtn" autofocus>取消</button>
+      <button type="button" class="btn danger" id="confirmOkBtn">确认</button>
+    </div>
+  </dialog>
+
+  <dialog id="changePasswordModal" class="admin-dialog glass" aria-labelledby="changePasswordTitle">
+    <form id="changePasswordForm" onsubmit="event.preventDefault(); submitChangePassword();">
+      <h1 id="changePasswordTitle" class="dialog-title">修改管理员密码</h1>
+      <p class="dialog-desc">修改后需使用新密码重新登录。</p>
+      <div class="field">
+        <label for="oldPwInput">当前密码</label>
+        <input type="password" id="oldPwInput" autocomplete="current-password" placeholder="请输入当前使用的密码" required>
+      </div>
+      <div class="field">
+        <label for="newPwInput">新密码（至少 6 位）</label>
+        <input type="password" id="newPwInput" autocomplete="new-password" minlength="6" placeholder="请输入至少 6 位新密码" required>
+      </div>
+      <div class="field">
+        <label for="confirmPwInput">确认新密码</label>
+        <input type="password" id="confirmPwInput" autocomplete="new-password" minlength="6" placeholder="请再次输入新密码" required>
+      </div>
+      <div class="err" id="changePwErr" role="alert"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" onclick="closeChangePasswordModal()">取消</button>
+        <button type="submit" class="btn">确认修改</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="secretKeyDialog" class="admin-dialog glass" aria-labelledby="secretKeyDialogTitle">
+    <h1 id="secretKeyDialogTitle" class="dialog-title">密钥已创建</h1>
+    <p class="dialog-desc">关闭窗口后列表中只保留脱敏掩码，请立即复制保存完整密钥。</p>
+    <div class="secret-key-box">
+      <div class="desc" id="secretKeyNameLabel"></div>
+      <code id="secretKeyPlainValue" class="font-mono secret-key-code"></code>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" onclick="closeSecretKeyModal()">我已保存</button>
+      <button type="button" class="btn" id="secretKeyCopyBtn">复制密钥</button>
+    </div>
+  </dialog>
+
+  <script src="utils.js"></script>
+  <script src="api.js"></script>
+  <script src="page-overview.js"></script>
+  <script src="page-personal.js"></script>
+  <script src="page-public.js"></script>
+  <script src="page-fingerprint.js"></script>
+  <script src="page-engine.js"></script>
+  <script src="page-models.js"></script>
+  <script src="page-nodes-api.js"></script>
+  <script src="page-nodes-ui.js"></script>
+  <script src="page-subscriptions.js"></script>
+  <script src="page-appearance-api.js"></script>
+  <script src="appearance-theme.js"></script>
+  <script src="page-appearance-ui.js"></script>
+  <script src="page-logs.js"></script>
+  <script src="page-httplog.js"></script>
+  <script src="page-diagnostics.js"></script>
+  <script src="page-system.js"></script>
+  <script src="admin.js"></script>
+</body>
+
+</html>

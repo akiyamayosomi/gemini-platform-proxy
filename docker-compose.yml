@@ -1,0 +1,12 @@
+services:
+  gemini-platform-proxy:
+    build: .
+    container_name: gemini-platform-proxy
+    ports:
+      - "127.0.0.1:2156:2156"
+    volumes:
+      # 挂载配置、日志与壁纸目录
+      - ./config:/app/config
+      - ./logs:/app/logs
+      - ./assets:/app/assets
+    restart: unless-stopped

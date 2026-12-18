@@ -1,0 +1,656 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const assetsDir = path.join(__dirname, '../internal/infra/admin/assets');
+const pageModelsSource = fs.readFileSync(path.join(assetsDir, 'page-models.js'), 'utf8');
+const apiSource = fs.readFileSync(path.join(assetsDir, 'api.js'), 'utf8');
+const adminSource = fs.readFileSync(path.join(assetsDir, 'admin.js'), 'utf8');
+const utilsSource = fs.readFileSync(path.join(assetsDir, 'utils.js'), 'utf8');
+const htmlSource = fs.readFileSync(path.join(assetsDir, 'admin.html'), 'utf8');
+
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+}
+
+function makeBuiltinFixture() {
+  return {
+    'gemini-4-argon': {
+      family: 'text',
+      input_token_limit: 1048576,
+      max_output_tokens: 1048576,
+      allow_temperature: false,
+      max_temperature: 0,
+      default_temperature: null,
+      allow_top_p: false,
+      max_top_p: 0,
+      default_top_p: null,
+      allow_top_k: false,
+      allow_penalty: false,
+      thinking_mechanism: 'level',
+      max_thinking_budget: 0,
+      allowed_levels: ['LOW', 'MEDIUM', 'HIGH'],
+      allow_search: true,
+      search_auto_bind_maps: true,
+      search_web_and_image: false,
+      allow_code_execution: true,
+      supports_tools: true,
+      supports_system: true,
+      native_tool_protocol: true,
+      thought_signature_fallback: true,
+      supports_argument_stream: true,
+      convert_trailing_prefill: true,
+      reject_explicit_cache: true,
+      global_endpoint_only: false,
+      express_attempt_wait_sec: 0,
+    },
+    'gemini-3.1-flash-image': {
+      family: 'image',
+      input_token_limit: 1048576,
+      max_output_tokens: 32768,
+      allow_temperature: true,
+      max_temperature: 2.0,
+      default_temperature: 1.0,
+      allow_top_p: true,
+      max_top_p: 1.0,
+      default_top_p: 0.95,
+      allow_top_k: false,
+      allow_penalty: false,
+      thinking_mechanism: 'level',
+      max_thinking_budget: 0,
+      allowed_levels: ['MINIMAL', 'HIGH'],
+      allow_search: true,
+      search_auto_bind_maps: false,
+      search_web_and_image: true,
+      allow_code_execution: false,
+      supports_tools: false,
+      supports_system: true,
+      native_tool_protocol: false,
+      supports_argument_stream: false,
+      convert_trailing_prefill: false,
+      reject_explicit_cache: false,
+      global_endpoint_only: false,
+      express_attempt_wait_sec: 0,
+      supported_sizes: ['512', '1K', '2K', '4K'],
+      supported_ratios: ['auto', '1:1', '3:2', '16:9'],
+      supported_mimes: ['image/png', 'image/jpeg'],
+      default_size: '1K',
+      default_ratio: 'auto',
+      allow_auto_ratio: true,
+      hybrid_text_image: true,
+    },
+    'gemini-3.1-flash-tts-preview': {
+      family: 'audio',
+      input_token_limit: 1048576,
+      max_output_tokens: 65536,
+      allow_temperature: false,
+      allow_top_p: false,
+      allow_top_k: false,
+      allow_penalty: false,
+      thinking_mechanism: 'none',
+      allow_search: false,
+      search_auto_bind_maps: false,
+      search_web_and_image: false,
+      allow_code_execution: false,
+      supports_tools: false,
+      supports_system: false,
+      native_tool_protocol: false,
+      supports_argument_stream: false,
+      convert_trailing_prefill: false,
+      reject_explicit_cache: false,
+      global_endpoint_only: false,
+    },
+  };
+}
+
+function createHarness(opts = {}) {
+  const builtinSpecs = opts.builtinSpecs || makeBuiltinFixture();
+  const initialModels = opts.models || ['gemini-4-argon', 'gemini-3.1-flash-image', 'gemini-3.1-flash-tts-preview'];
+  const initialAlias = opts.aliasMap || { argon: 'gemini-4-argon' };
+  const initialSpecs = opts.specs || {};
+  const initialSettings = opts.settings || {
+    force_max_output_tokens: false,
+    default_thinking_level: '自动',
+    default_image_size: '1K',
+    default_response_modalities: '图文',
+  };
+
+  let serverState = {
+    models: initialModels.slice(),
+    alias_map: { ...initialAlias },
+    specs: JSON.parse(JSON.stringify(initialSpecs)),
+    variant_switches: {
+      fake_stream: true,
+      anti_truncate: true,
+      search: true,
+      anti_truncate_search: true,
+      ...(opts.variant_switches || {}),
+    },
+  };
+  let serverSettings = JSON.parse(JSON.stringify(initialSettings));
+
+  const putModelsCalls = [];
+  const putSettingsCalls = [];
+  const toasts = [];
+  const elements = new Map();
+  const dirtyRegistrations = {};
+
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: '',
+      checked: false,
+      innerHTML: '',
+      textContent: '',
+      dataset: {},
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) classes.add(c);
+          else classes.delete(c);
+        },
+      },
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      setAttribute() {},
+      focus() {},
+    };
+  }
+
+  function getEl(selector) {
+    const id = selector.startsWith('#') ? selector.slice(1) : selector;
+    if (opts.customElements && Object.prototype.hasOwnProperty.call(opts.customElements, id)) {
+      return opts.customElements[id];
+    }
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+
+  const tabButtons = ['specs', 'policy', 'prices'].map((mtab) => {
+    const btn = makeEl('tab_' + mtab);
+    btn.dataset = { mtab };
+    return btn;
+  });
+
+  const windowObj = {
+    hasUnsavedModels: false,
+    addEventListener() {},
+  };
+
+  const ctx = vm.createContext({
+    $: (sel) => getEl(sel),
+    esc: escapeHTML,
+    toast(msg, type) { toasts.push({ msg, type: type || 'info' }); },
+    window: windowObj,
+    AdminDirty: {
+      register(page, handler) { dirtyRegistrations[page] = handler; },
+      syncBar() {},
+    },
+    document: {
+      querySelectorAll(sel) {
+        if (sel === '#page-models .models-tab') return tabButtons;
+        return [];
+      },
+      addEventListener() {},
+    },
+    API: {
+      models: {
+        async get() {
+          const effective = { ...JSON.parse(JSON.stringify(builtinSpecs)) };
+          Object.entries(serverState.specs).forEach(([k, v]) => {
+            effective[k] = JSON.parse(JSON.stringify(v));
+          });
+          return {
+            models: serverState.models.slice(),
+            alias_map: { ...serverState.alias_map },
+            specs: JSON.parse(JSON.stringify(serverState.specs)),
+            builtin_specs: JSON.parse(JSON.stringify(builtinSpecs)),
+            effective_specs: effective,
+            presets: opts.presets || undefined,
+            variant_switches: { ...serverState.variant_switches },
+          };
+        },
+        async put(models, alias_map, specs, variant_switches) {
+          putModelsCalls.push({
+            models: JSON.parse(JSON.stringify(models)),
+            alias_map: JSON.parse(JSON.stringify(alias_map)),
+            specs: specs === undefined ? undefined : JSON.parse(JSON.stringify(specs)),
+            variant_switches: variant_switches === undefined ? undefined : JSON.parse(JSON.stringify(variant_switches)),
+          });
+          serverState = {
+            models: JSON.parse(JSON.stringify(models)),
+            alias_map: JSON.parse(JSON.stringify(alias_map)),
+            specs: specs === undefined ? serverState.specs : JSON.parse(JSON.stringify(specs)),
+            variant_switches: variant_switches === undefined ? serverState.variant_switches : JSON.parse(JSON.stringify(variant_switches)),
+          };
+          return { ok: true };
+        },
+      },
+      settings: {
+        async get() {
+          return { settings: JSON.parse(JSON.stringify(serverSettings)) };
+        },
+        async put(updates) {
+          putSettingsCalls.push(JSON.parse(JSON.stringify(updates)));
+          serverSettings = { ...serverSettings, ...JSON.parse(JSON.stringify(updates)) };
+          return { ok: true };
+        },
+      },
+    },
+  });
+
+  vm.runInContext(pageModelsSource, ctx);
+  return { ctx, getEl, windowObj, putModelsCalls, putSettingsCalls, toasts, tabButtons, dirtyRegistrations };
+}
+
+test('loads models workbench with 3 sub-tabs (raw tab removed), single-column toggles, and 1:1 unique alias input', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  assert.equal(h.windowObj.hasUnsavedModels, false);
+  const catalogHtml = h.getEl('modelsCatalogList').innerHTML;
+  assert.match(catalogHtml, /gemini-4-argon/);
+  assert.match(catalogHtml, /gemini-3\.1-flash-image/);
+  assert.match(catalogHtml, /gemini-3\.1-flash-tts-preview/);
+  assert.match(catalogHtml, /1M 输出 · Level · 别名:argon/);
+
+  const pillsHtml = h.getEl('modelsFamilyPills').innerHTML;
+  assert.match(pillsHtml, /全部 3/);
+  assert.match(pillsHtml, /文本 1/);
+  assert.match(pillsHtml, /图像 1/);
+  assert.match(pillsHtml, /音频 1/);
+
+  const editorHtml = h.getEl('modelSpecEditor').innerHTML;
+  assert.match(editorHtml, /id="modelAliasInput"/);
+  assert.match(editorHtml, /value="argon"/);
+  assert.match(editorHtml, /独立排队超时（秒，仅流式生效，填 0 沿用全局默认）/);
+  assert.ok(editorHtml.indexOf('spec_express_attempt_wait_sec') < editorHtml.indexOf('2. 采样参数控制'), 'per-model queue timeout must be prominently placed in section 1');
+  assert.match(editorHtml, /spec_global_endpoint_only/);
+  assert.match(editorHtml, /spec_search_auto_bind_maps/);
+  assert.match(editorHtml, /spec_convert_trailing_prefill/);
+  assert.match(editorHtml, /上下文底部 Model 消息转为 User 消息/);
+  assert.match(editorHtml, /将对话末尾的 model 消息转为 user 消息。/);
+  assert.doesNotMatch(editorHtml, /末尾 Prefill/);
+  assert.doesNotMatch(editorHtml, /未闭合/);
+  assert.match(editorHtml, /spec_reject_explicit_cache/);
+  assert.match(editorHtml, /spec_express_attempt_wait_sec/);
+  assert.match(editorHtml, /class="toggle-stack/);
+  assert.doesNotMatch(editorHtml, /specSectionImage/, 'text model should not show image-only section');
+});
+
+test('filters catalog by family and search query (ID and unique alias)', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  h.ctx.setModelFamilyFilter('image');
+  let html = h.getEl('modelsCatalogList').innerHTML;
+  assert.match(html, /gemini-3\.1-flash-image/);
+  assert.doesNotMatch(html, /gemini-4-argon/);
+
+  h.ctx.setModelFamilyFilter('audio');
+  html = h.getEl('modelsCatalogList').innerHTML;
+  assert.match(html, /gemini-3\.1-flash-tts-preview/);
+
+  h.ctx.setModelFamilyFilter('all');
+  h.ctx.setModelSearchQuery('argon');
+  html = h.getEl('modelsCatalogList').innerHTML;
+  assert.match(html, /gemini-4-argon/);
+  assert.doesNotMatch(html, /gemini-3\.1-flash-image/);
+});
+
+test('supports 8K image resolution, global_endpoint_only flag, and gemini-nano-banana-3 preset', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  const added = h.ctx.confirmAddModel('my-nb3-custom', 'nano_banana_3', true);
+  assert.equal(added, true);
+  assert.equal(h.windowObj.hasUnsavedModels, true);
+
+  const editorHtml = h.getEl('modelSpecEditor').innerHTML;
+  assert.match(editorHtml, /specSectionImage/);
+  assert.match(editorHtml, /value="8K"/);
+  assert.match(editorHtml, /仅限 Global 端点/);
+
+  assert.equal(h.ctx.setSelectedModelAlias('NanoBanana3'), true);
+  const savedOk = await h.ctx.saveModels();
+  assert.equal(savedOk, true);
+  assert.equal(h.putModelsCalls.length, 1);
+
+  const req = h.putModelsCalls[0];
+  assert.ok(req.models.includes('my-nb3-custom'));
+  assert.equal(req.alias_map.NanoBanana3, 'my-nb3-custom');
+  const nb3 = req.specs['my-nb3-custom'];
+  assert.equal(nb3.family, 'image');
+  assert.equal(nb3.global_endpoint_only, true);
+  assert.equal(nb3.input_token_limit, 131072);
+  assert.equal(nb3.max_output_tokens, 65536);
+  assert.equal(nb3.allow_temperature, false);
+  assert.ok(nb3.supported_sizes.includes('8K'));
+  assert.equal(Object.hasOwn(req.specs, 'gemini-4-argon'), false, 'unmodified builtin models must stay out of specs');
+});
+
+test('enforces 1:1 unique whitespace-free alias validation and blocks conflicting or spaced aliases', async () => {
+  const h = createHarness({
+    aliasMap: { argon: 'gemini-4-argon', flashimg: 'gemini-3.1-flash-image' },
+  });
+  await h.ctx.loadModels();
+
+  h.ctx.selectModel('gemini-4-argon');
+
+  // 1. Replacing alias overwrites previous alias for the same model (strict 1:1)
+  assert.equal(h.ctx.setSelectedModelAlias('ArgonV4'), true);
+  await h.ctx.saveModels();
+  assert.deepEqual(h.putModelsCalls[0].alias_map, {
+    ArgonV4: 'gemini-4-argon',
+    flashimg: 'gemini-3.1-flash-image',
+  });
+
+  // 2. Whitespace in alias is rejected both inline and before save
+  assert.equal(h.ctx.setSelectedModelAlias('Argon V4'), false);
+  assert.match(h.getEl('modelAliasErr').textContent, /空白字符/);
+  assert.equal(await h.ctx.saveModels(), false);
+  assert.equal(h.putModelsCalls.length, 1);
+
+  // 3. Collision with another model's alias is rejected
+  assert.equal(h.ctx.setSelectedModelAlias('flashimg'), false);
+  assert.match(h.getEl('modelAliasErr').textContent, /占用/);
+  assert.equal(await h.ctx.saveModels(), false);
+
+  // 4. Collision with an existing model ID is rejected
+  assert.equal(h.ctx.setSelectedModelAlias('gemini-3.1-flash-image'), false);
+  assert.match(h.getEl('modelAliasErr').textContent, /重复/);
+
+  // 5. Clearing alias removes mapping cleanly
+  assert.equal(h.ctx.setSelectedModelAlias(''), true);
+  assert.equal(h.getEl('modelAliasErr').textContent, '');
+  assert.equal(await h.ctx.saveModels(), true);
+  assert.deepEqual(h.putModelsCalls[1].alias_map, {
+    flashimg: 'gemini-3.1-flash-image',
+  });
+});
+
+test('edits builtin model spec fields (including convert_trailing_prefill & global_endpoint_only) and omits key when reset', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  h.ctx.selectModel('gemini-4-argon');
+  h.ctx.updateSelectedSpecField('thought_signature_fallback', false);
+  h.ctx.updateSelectedSpecField('search_auto_bind_maps', false);
+  h.ctx.updateSelectedSpecField('convert_trailing_prefill', false);
+  h.ctx.updateSelectedSpecField('global_endpoint_only', true);
+  h.ctx.updateSelectedSpecField('express_attempt_wait_sec', 300);
+
+  assert.equal(h.windowObj.hasUnsavedModels, true);
+  assert.match(h.getEl('modelsCatalogList').innerHTML, /排队 300s/, 'sidebar model card shows queue timeout badge when > 0');
+  await h.ctx.saveModels();
+  assert.equal(h.putModelsCalls.length, 1);
+  assert.equal(h.putModelsCalls[0].specs['gemini-4-argon'].search_auto_bind_maps, false);
+  assert.equal(h.putModelsCalls[0].specs['gemini-4-argon'].thought_signature_fallback, false);
+  assert.equal(h.putModelsCalls[0].specs['gemini-4-argon'].convert_trailing_prefill, false);
+  assert.equal(h.putModelsCalls[0].specs['gemini-4-argon'].global_endpoint_only, true);
+  assert.equal(h.putModelsCalls[0].specs['gemini-4-argon'].express_attempt_wait_sec, 300);
+
+  const resetOk = h.ctx.resetSelectedModelSpec();
+  assert.equal(resetOk, true);
+  assert.doesNotMatch(h.getEl('modelsCatalogList').innerHTML, /排队 300s/, 'resetting to 0 hides queue timeout badge');
+  await h.ctx.saveModels();
+  assert.equal(h.putModelsCalls.length, 2);
+  assert.deepEqual(h.putModelsCalls[1].specs, {}, 'reset builtin model must be removed from specs payload');
+});
+
+test('clones model and deletes custom model (including its alias) while protecting builtin models', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  h.ctx.selectModel('gemini-4-argon');
+  assert.equal(h.ctx.deleteSelectedModel(), false, 'builtin model must not be deleted');
+
+  assert.equal(h.ctx.cloneSelectedModel('gemini-4-argon-lab'), true);
+  assert.equal(h.ctx.setSelectedModelAlias('lab'), true);
+  assert.equal(h.ctx.deleteSelectedModel(), true);
+
+  await h.ctx.saveModels();
+  assert.ok(!h.putModelsCalls[0].models.includes('gemini-4-argon-lab'));
+  assert.ok(!('lab' in h.putModelsCalls[0].alias_map));
+});
+
+test('streamlined global model policy tab renders 5 default keys (incl. force_return_thoughts & 8K) without retired trailing/forced_tool fields', async () => {
+  const policyValues = {
+    mp_force_max_output_tokens: { checked: true },
+    mp_force_return_thoughts: { checked: true },
+    mp_default_thinking_level: { value: '高' },
+    mp_default_image_size: { value: '8K' },
+    mp_default_response_modalities: { value: '仅图片' },
+  };
+
+  const h = createHarness({ customElements: policyValues });
+  await h.ctx.loadModels();
+
+  const policyHtml = h.getEl('modelsPolicyForm').innerHTML;
+  assert.match(policyHtml, /id="mp_force_max_output_tokens"/);
+  assert.match(policyHtml, /id="mp_force_return_thoughts"/);
+  assert.match(policyHtml, /id="mp_default_thinking_level"/);
+  assert.match(policyHtml, /id="mp_default_image_size"/);
+  assert.match(policyHtml, /<option value="8K"/);
+  assert.match(policyHtml, /id="mp_default_response_modalities"/);
+  assert.doesNotMatch(policyHtml, /trailing_model_fix/);
+  assert.doesNotMatch(policyHtml, /forced_tool_/);
+  assert.doesNotMatch(policyHtml, /id="btnSaveModelPolicy"/, 'policy save is unified into top-right save bar');
+
+  const ok = await h.ctx.saveModelPolicy();
+  assert.equal(ok, true);
+  assert.equal(h.putSettingsCalls.length, 1);
+  assert.deepEqual(h.putSettingsCalls[0], {
+    force_max_output_tokens: true,
+    force_return_thoughts: true,
+    default_thinking_level: '高',
+    default_image_size: '8K',
+    default_response_modalities: '仅图片',
+  });
+
+  // Empty settings fall back to global defaults: 中 / 4K / 图文
+  const hDefault = createHarness({ settings: {} });
+  await hDefault.ctx.loadModels();
+  const defPolicyHtml = hDefault.getEl('modelsPolicyForm').innerHTML;
+  assert.match(defPolicyHtml, /<option value="中" selected>中<\/option>/);
+  assert.match(defPolicyHtml, /<option value="4K" selected>4K<\/option>/);
+  assert.match(defPolicyHtml, /<option value="图文" selected>图文<\/option>/);
+  assert.equal(await hDefault.ctx.saveModelPolicy(), true);
+  assert.deepEqual(hDefault.putSettingsCalls[0], {
+    force_max_output_tokens: false,
+    force_return_thoughts: false,
+    default_thinking_level: '中',
+    default_image_size: '4K',
+    default_response_modalities: '图文',
+  });
+});
+
+test('escapes untrusted model IDs and aliases against XSS', async () => {
+  const evilModel = 'gemini-<img src=x onerror=alert(1)>';
+  const evilAlias = '"><script>alert(2)</script>';
+  const h = createHarness({
+    models: [evilModel],
+    aliasMap: { [evilAlias]: evilModel },
+    builtinSpecs: {},
+  });
+  await h.ctx.loadModels();
+
+  const catalogHtml = h.getEl('modelsCatalogList').innerHTML;
+  const editorHtml = h.getEl('modelSpecEditor').innerHTML;
+  assert.ok(!catalogHtml.includes('<img src=x'), 'catalog must escape model IDs');
+  assert.ok(catalogHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(!editorHtml.includes('<script>alert(2)</script>'), 'editor must escape aliases');
+  assert.ok(editorHtml.includes('&quot;&gt;&lt;script&gt;alert(2)&lt;/script&gt;'));
+});
+
+test('API.models.put sends specs when provided and omits specs when undefined', async () => {
+  const fetchCalls = [];
+  const ctx = vm.createContext({
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ ok: true }),
+      };
+    },
+    showLogin() {},
+  });
+  vm.runInContext(apiSource, ctx);
+  const api = vm.runInContext('API', ctx);
+
+  await api.models.put(['gemini-4-argon'], { a: 'gemini-4-argon' });
+  assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), {
+    models: ['gemini-4-argon'],
+    alias_map: { a: 'gemini-4-argon' },
+  });
+
+  await api.models.put(['gemini-4-argon'], {}, {});
+  assert.deepEqual(JSON.parse(fetchCalls[1].opts.body), {
+    models: ['gemini-4-argon'],
+    alias_map: {},
+    specs: {},
+  });
+});
+
+test('validates sampling bounds before calling API.models.put', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  h.ctx.selectModel('gemini-3.1-flash-image');
+  h.ctx.updateSelectedSpecField('max_temperature', 1.0);
+  h.ctx.updateSelectedSpecField('default_temperature', 1.8);
+
+  const ok = await h.ctx.saveModels();
+  assert.equal(ok, false);
+  assert.equal(h.putModelsCalls.length, 0);
+  assert.ok(h.toasts.some((t) => t.type === 'err' && t.msg.includes('Temperature')));
+});
+
+test('deduplicates mixed-case model IDs against backend-normalized lowercase spec keys', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  assert.equal(h.ctx.confirmAddModel('Gemini-5-Pro', 'gemini4_long_decode', true), true);
+  assert.equal(await h.ctx.saveModels(), true);
+
+  assert.equal(h.putModelsCalls.length, 1);
+  assert.ok(h.putModelsCalls[0].models.includes('Gemini-5-Pro'));
+  assert.ok(Object.hasOwn(h.putModelsCalls[0].specs, 'gemini-5-pro'));
+
+  const catalogIds = JSON.parse(vm.runInContext('JSON.stringify(allCatalogModelIds())', h.ctx));
+  const matches = catalogIds.filter((id) => id.toLowerCase() === 'gemini-5-pro');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0], 'Gemini-5-Pro');
+});
+
+test('keeps allow_auto_ratio and supported_ratios["auto"] symmetrically synchronized', async () => {
+  const h = createHarness();
+  await h.ctx.loadModels();
+
+  h.ctx.selectModel('gemini-3.1-flash-image');
+  h.ctx.updateSelectedSpecField('allow_auto_ratio', false);
+  await h.ctx.saveModels();
+  let saved = h.putModelsCalls[0].specs['gemini-3.1-flash-image'];
+  assert.equal(saved.allow_auto_ratio, false);
+  assert.equal(saved.supported_ratios.includes('auto'), false);
+  assert.equal(saved.default_ratio, '1:1');
+
+  h.ctx.toggleSelectedSpecArrayItem('supported_ratios', 'auto', true);
+  h.ctx.updateSelectedSpecField('default_ratio', 'auto');
+  await h.ctx.saveModels();
+  assert.deepEqual(h.putModelsCalls[1].specs, {}, 'restoring exact builtin values should omit redundant override');
+
+  h.ctx.toggleSelectedSpecArrayItem('supported_ratios', 'auto', false);
+  await h.ctx.saveModels();
+  saved = h.putModelsCalls[2].specs['gemini-3.1-flash-image'];
+  assert.equal(saved.allow_auto_ratio, false);
+  assert.equal(saved.supported_ratios.includes('auto'), false);
+  assert.equal(saved.default_ratio, '1:1');
+});
+
+test('static contract check: all 34 ModelSpec keys (incl. global_endpoint_only), 3 tabs, and unified sidebar-bottom save bar', () => {
+  const allSpecKeys = [
+    'family', 'input_token_limit', 'max_output_tokens',
+    'allow_temperature', 'max_temperature', 'default_temperature',
+    'allow_top_p', 'max_top_p', 'default_top_p', 'allow_top_k', 'allow_penalty',
+    'thinking_mechanism', 'max_thinking_budget', 'allowed_levels',
+    'allow_search', 'search_auto_bind_maps', 'search_web_and_image',
+    'allow_code_execution', 'supports_tools', 'supports_system',
+    'native_tool_protocol', 'thought_signature_fallback', 'supports_argument_stream', 'convert_trailing_prefill',
+    'reject_explicit_cache', 'global_endpoint_only', 'express_attempt_wait_sec',
+    'supported_sizes', 'supported_ratios', 'supported_mimes',
+    'default_size', 'default_ratio', 'allow_auto_ratio', 'hybrid_text_image',
+  ];
+  for (const key of allSpecKeys) {
+    assert.ok(pageModelsSource.includes(key), `page-models.js must handle ModelSpec key: ${key}`);
+  }
+  assert.match(apiSource, /put\(models,\s*alias_map,\s*specs,\s*variant_switches\)/);
+  assert.match(adminSource, /AdminDirty\.isDirty\(curPage\)/);
+  assert.match(utilsSource, /page === 'models' && window\.hasUnsavedModels/);
+  assert.match(htmlSource, /id="modelsTabSpecs"/);
+  assert.match(htmlSource, /id="modelsTabPolicy"/);
+  assert.match(htmlSource, /id="modelsTabPrices"/);
+  assert.match(htmlSource, /id="sidebarSaveBar"/);
+  assert.doesNotMatch(htmlSource, /data-save-bar="models"/, 'top-right page save bar must be consolidated into #sidebarSaveBar');
+  assert.doesNotMatch(htmlSource, /id="modelsTabRaw"/, 'raw text tab must be deleted');
+  assert.doesNotMatch(htmlSource, /id="modelsDirtyBadge"/, 'duplicate local dirty badge must be deleted');
+  assert.doesNotMatch(pageModelsSource, /[\u{1F300}-\u{1FAFF}]/u, 'page-models.js must not contain emoji');
+});
+
+test('prices sub-tab integrates into models workbench and saves via unified AdminDirty handler', async () => {
+  const h = createHarness({
+    settings: {
+      model_prices: [{ model: 'gemini-4-argon', input_per_million: 1.5, output_per_million: 12, cached_input_per_million: 0.3 }],
+      usd_to_cny: 7.2,
+      exchange_rate_auto_update: true,
+    },
+  });
+  await h.ctx.loadModels();
+
+  const pricesHtml = h.getEl('modelsPricesForm').innerHTML;
+  assert.match(pricesHtml, /模型 Token 计价与汇率/);
+  assert.match(pricesHtml, /gemini-4-argon/);
+  assert.doesNotMatch(pricesHtml, /id="btnSaveModelPrices"/);
+
+  h.ctx.switchModelsTab('prices');
+  assert.equal(h.getEl('modelsTabPrices').classList.contains('hidden'), false);
+  assert.equal(h.getEl('modelsTabSpecs').classList.contains('hidden'), true);
+  assert.equal(h.getEl('modelsTabPolicy').classList.contains('hidden'), true);
+  assert.ok(h.dirtyRegistrations.models, 'models page must register unified AdminDirty handler');
+});
+test('variant suffix switches load, trigger dirty state, and persist via saveModels', async () => {
+  assert.match(htmlSource, /id="variant_anti_truncate_search"/);
+  const h = createHarness();
+  await h.ctx.loadModels();
+  assert.equal(h.getEl('variant_anti_truncate_search').checked, true);
+
+  h.getEl('variant_anti_truncate_search').checked = false;
+  h.ctx.onVariantSwitchChange();
+  assert.equal(h.windowObj.hasUnsavedModels, true);
+
+  assert.equal(await h.ctx.saveModels(), true);
+  assert.deepEqual(h.putModelsCalls[0].variant_switches, {
+    fake_stream: true,
+    anti_truncate: true,
+    search: true,
+    anti_truncate_search: false,
+  });
+  assert.equal(h.getEl('variant_anti_truncate_search').checked, false);
+});

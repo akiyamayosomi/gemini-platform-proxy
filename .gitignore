@@ -1,0 +1,33 @@
+# Runtime config & databases (never commit)
+config/config.json
+config/api_keys.txt
+config/nodes.json
+config/node_health.json
+config/data.db
+config/data.db-shm
+config/data.db-wal
+config/state/
+config/migrated/
+config/public_pages/
+
+# Binaries & test binaries
+gemini-platform-proxy
+gemini-platform-proxy-*
+*.exe
+*.test
+*~
+
+# Release & runtime outputs
+dist/
+/assets/
+logs/
+/work/
+
+# IDE / OS / Test artifacts
+.vscode/
+.idea/
+.kilo/
+*.swp
+.DS_Store
+test-generated-*.png
+*.code-workspace

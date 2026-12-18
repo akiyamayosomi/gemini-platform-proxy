@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>实时状态与监控大厅 · Gemini Platform Proxy</title>
+  <link rel="stylesheet" href="/status.css?v={{ASSET_VERSION}}">
+  <script src="/status-theme.js?v={{ASSET_VERSION}}" defer></script>
+  <script src="/status.js?v={{ASSET_VERSION}}" defer></script>
+  <style>:root{--bg-img:{{PUBLIC_BACKGROUND_CSS}}}</style>
+</head>
+<body>
+  <div class="bg"></div>
+  <div class="bg-veil"></div>
+
+  <main>
+    <header class="public-header glass">
+      <div class="header-top-row">
+        <div class="brand-area">
+          <div class="brand-mark" aria-hidden="true">📡</div>
+          <div class="brand-text">
+            <h1>实时状态与监控大厅 · Gemini Platform Proxy</h1>
+            <p class="brand-sub">实时调用监控 · 多维数据统计 · 自动轮换 Key 与代理节点 · 流式抗截断</p>
+            <p class="brand-sub">点击下方「查看公告」按钮阅读项目说明与接入方式</p>
+          </div>
+        </div>
+
+        <nav class="public-nav" aria-label="公开页面导航">
+          <a href="/status" class="nav-pill active" aria-current="page">📡 点击此处前往实时状态大厅</a>
+          <a id="navCredentialsLink" href="/credentials" class="nav-pill">🔑 点击此处去生成代理配置</a>
+        </nav>
+      </div>
+
+      <div class="header-sub-row">
+        <div class="toolbar header-toolbar">
+          <span class="live-status" id="liveBadge">
+            <i class="live-dot" id="liveDot" aria-hidden="true"></i>
+            <span id="updated" class="hint">正在同步实时状态…</span>
+          </span>
+          <button class="btn btn-sm" id="refresh" type="button">立即刷新</button>
+          <button class="btn ghost btn-sm" id="pause" type="button">暂停刷新</button>
+          <button class="btn ghost btn-sm notice-trigger-btn" id="openNoticeBtn" type="button">📰 查看公告</button>
+        </div>
+      </div>
+    </header>
+
+    <p id="message" class="hint status-banner" role="status"></p>
+
+    <!-- 1. 大厅广播 -->
+    <section id="lobbyNotice" class="card glass lobby-notice-card" aria-labelledby="lobbyNoticeTitle" hidden>
+      <div class="section-head">
+        <h2 id="lobbyNoticeTitle">📢 大厅广播</h2>
+      </div>
+      <div id="lobbyNoticeBody"></div>
+    </section>
+
+    <!-- 2. 当前调度与重试策略 -->
+    <section class="card glass policy-card">
+      <div class="section-head">
+        <div>
+          <h2>⚙️ 当前调度与重试策略</h2>
+          <p class="hint">服务端当前生效的重试、超时与抗截断规则参数</p>
+        </div>
+      </div>
+      <div id="policy" class="policy"></div>
+    </section>
+
+    <!-- 3. 当前负载 -->
+    <section class="card glass hero-load-card">
+      <div class="section-head">
+        <div>
+          <h2>⚡ 当前负载</h2>
+          <p class="hint">实时展示当前请求调度中、流式输出中的并发情况与出站状态。</p>
+        </div>
+      </div>
+      <div id="load" class="grid load-grid"></div>
+      <div id="loadHourly" class="load-hourly" hidden></div>
+    </section>
+
+    <!-- 4. 近期最快响应（60s） -->
+    <section class="card glass winner-card">
+      <div class="section-head">
+        <div>
+          <h2>⚡ 近期最快响应（60s）</h2>
+          <p class="hint">近期成功获得首包响应的请求，输出期间保持展示并在完成后保留 60 秒。</p>
+        </div>
+      </div>
+      <div id="winners" class="winner-list" aria-live="polite"></div>
+    </section>
+
+    <!-- 5. 在途请求 -->
+    <section class="card glass arena-table-card">
+      <div class="section-head">
+        <div>
+          <h2>🔥 在途请求 <span id="activeBadge" class="count-pill"></span></h2>
+          <p class="hint">实时展示当前正在调度与流式传输中的请求明细。</p>
+        </div>
+      </div>
+      <div id="active" class="table" tabindex="0" role="region" aria-label="在途请求列表"></div>
+    </section>
+
+    <!-- 6. 调用统计排行：左导航 + 右榜单 -->
+    <section class="card glass leaderboard-card">
+      <div class="lb-layout">
+        <div class="lb-sidebar">
+          <div class="lb-sidebar-head">
+            <h2>🏆 调用统计排行</h2>
+            <p class="hint">本日调用统计排行 · 北京时间每天早上 8 点重置。</p>
+          </div>
+          <div class="lb-tabs" role="tablist" aria-label="排行榜切换">
+            <button type="button" role="tab" aria-selected="true" class="btn ghost btn-sm active" data-lbtab="0" id="lbTab0"><span class="lb-tab-name">🏆 成功调用榜</span><span class="lb-tab-desc">成功次数最多</span></button>
+            <button type="button" role="tab" aria-selected="false" class="btn ghost btn-sm" data-lbtab="1" id="lbTab1"><span class="lb-tab-name">🔄 限流重试榜</span><span class="lb-tab-desc">累计 429 最多</span></button>
+            <button type="button" role="tab" aria-selected="false" class="btn ghost btn-sm" data-lbtab="2" id="lbTab2"><span class="lb-tab-name">⚡ 最快响应榜</span><span class="lb-tab-desc">总首字最快</span></button>
+            <button type="button" role="tab" aria-selected="false" class="btn ghost btn-sm" data-lbtab="3" id="lbTab3"><span class="lb-tab-name">⏱️ 最长耗时榜</span><span class="lb-tab-desc">成功的请求中耗时最长</span></button>
+            <button type="button" role="tab" aria-selected="false" class="btn ghost btn-sm" data-lbtab="4" id="lbTab4"><span class="lb-tab-name">💰 累计消耗榜</span><span class="lb-tab-desc">累计花费最高</span></button>
+          </div>
+        </div>
+        <div id="leaderboard" class="leaderboard-single lb-content"></div>
+      </div>
+    </section>
+
+    <!-- 7. 个人调用统计：自动合并本机配置多 Project ID，也支持手动输入多个 Project ID 或昵称 -->
+    <section id="personalCard" class="card glass personal-card" aria-labelledby="personalCardTitle">
+      <div class="section-head personal-head">
+        <div>
+          <h2 id="personalCardTitle">👤 个人调用统计 <span id="personalBadge" class="count-pill" hidden></span></h2>
+          <p class="hint">可点击「读取本机配置」自动填入，也可手动输入多个 Project ID 或昵称进行查询。Project ID 或昵称之间以英文逗号或空格分隔。</p>
+        </div>
+        <div id="personalHeadActions" class="personal-head-actions">
+          <span id="personalUpdated" class="hint personal-updated"></span>
+          <button type="button" class="btn ghost btn-sm" id="personalRefreshBtn">点击刷新</button>
+        </div>
+      </div>
+
+      <div class="personal-query-bar">
+        <input id="personalQueryInput" class="personal-input" type="text" autocomplete="off" spellcheck="false" placeholder="输入 Project ID 或已绑定昵称（多个可用逗号、空格或换行分隔）" aria-label="Project ID 或昵称">
+        <div class="personal-actions">
+          <button type="button" class="btn btn-sm" id="personalQueryBtn">查询统计</button>
+          <button type="button" class="btn ghost btn-sm" id="personalDraftBtn">读取本机配置</button>
+          <button type="button" class="btn ghost btn-sm" id="personalClearBtn">清空</button>
+        </div>
+      </div>
+
+      <div id="personalTags" class="personal-tags" hidden></div>
+      <p id="personalMessage" class="hint personal-message" role="status"></p>
+
+      <div id="personalEmpty" class="personal-empty-box">
+        <p class="hint">尚未选择查询身份。若你曾在本浏览器使用「生成代理配置」，点击上方「读取本机配置」即可一键合并统计所有 Project ID；也可直接输入 Project ID 或昵称查询。</p>
+      </div>
+
+      <div id="personalBody" class="personal-body hidden" hidden>
+        <div class="personal-subblock">
+          <div class="personal-subhead">
+            <span class="personal-sub-title">🏆 本日榜单排名</span>
+            <span id="personalPeriod" class="hint"></span>
+          </div>
+          <div id="personalRanks" class="personal-ranks"></div>
+        </div>
+
+        <div class="personal-subblock">
+          <div class="personal-subhead personal-overview-head">
+            <span class="personal-sub-title">ℹ️ 个人数据</span>
+            <div class="personal-range-tabs" role="tablist" aria-label="个人数据时间范围">
+              <button type="button" role="tab" class="btn ghost btn-sm active" data-prange="today" id="pRangeToday" aria-selected="true">本日</button>
+              <button type="button" role="tab" class="btn ghost btn-sm" data-prange="yesterday" id="pRangeYesterday" aria-selected="false">昨日</button>
+              <button type="button" role="tab" class="btn ghost btn-sm" data-prange="7d" id="pRange7d" aria-selected="false">近 7 天</button>
+              <button type="button" role="tab" class="btn ghost btn-sm" data-prange="30d" id="pRange30d" aria-selected="false">近 30 天</button>
+              <button type="button" role="tab" class="btn ghost btn-sm" data-prange="all" id="pRangeAll" aria-selected="false">全部</button>
+            </div>
+          </div>
+          <div id="personalMetrics" class="grid metric-grid"></div>
+        </div>
+
+        <div class="personal-subblock">
+          <div class="personal-subhead">
+            <span class="personal-sub-title">🔍 模型用量分布</span>
+          </div>
+          <div id="personalModels" class="table personal-model-table" tabindex="0" role="region" aria-label="个人模型用量分布"></div>
+        </div>
+
+        <div class="personal-subblock">
+          <div class="personal-subhead personal-history-head">
+            <span class="personal-sub-title">📜 请求记录 <span id="personalHistoryTotal" class="count-pill">共 0 条</span></span>
+            <div class="history-controls">
+              <label class="limit-select-wrap" for="personalHistoryLimit">
+                <span class="hint">每页</span>
+                <select id="personalHistoryLimit" aria-label="个人记录每页条数">
+                  <option value="10" selected>10 条</option>
+                  <option value="20">20 条</option>
+                  <option value="50">50 条</option>
+                </select>
+              </label>
+              <div class="pagination-btns">
+                <button type="button" class="btn ghost btn-sm" id="personalHistFirst">首页</button>
+                <button type="button" class="btn ghost btn-sm" id="personalHistPrev">上一页</button>
+                <span id="personalHistPageInfo" class="page-indicator">1 / 1</span>
+                <button type="button" class="btn ghost btn-sm" id="personalHistNext">下一页</button>
+                <button type="button" class="btn ghost btn-sm" id="personalHistLast">末页</button>
+              </div>
+            </div>
+          </div>
+          <div id="personalHistory" class="table" tabindex="0" role="region" aria-label="个人历史请求记录"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. 大厅数据 -->
+    <section class="card glass overview-dual-card">
+      <div class="section-head">
+        <div>
+          <h2>📊 大厅数据</h2>
+          <p id="period" class="hint"></p>
+        </div>
+        <div class="overview-tabs personal-range-tabs" role="tablist" aria-label="大厅数据统计范围">
+          <button type="button" role="tab" class="btn ghost btn-sm active" data-runscope="today" id="runScopeToday" aria-selected="true">本日</button>
+          <button type="button" role="tab" class="btn ghost btn-sm" data-runscope="yesterday" id="runScopeYesterday" aria-selected="false">昨日</button>
+          <button type="button" role="tab" class="btn ghost btn-sm" data-runscope="all" id="runScopeAll" aria-selected="false">累计</button>
+        </div>
+      </div>
+
+      <div class="overview-panels single-mode" id="overviewPanels">
+        <div class="overview-subpanel" id="runTodayPanel">
+          <div class="subpanel-title">
+            <span class="subpanel-badge hot">🔥 本日调用汇总</span>
+            <span class="hint">统计自北京时间早上 8 点起完成的请求，每天 8 点重置</span>
+          </div>
+          <div id="runToday" class="grid metric-grid"></div>
+        </div>
+
+        <div class="overview-subpanel hidden" id="runYesterdayPanel" hidden>
+          <div class="subpanel-title">
+            <span class="subpanel-badge hot">📅 昨日调用汇总</span>
+            <span class="hint">统计上一完整统计日（北京时间前一日早上 8 点至今日早上 8 点）完成的请求</span>
+          </div>
+          <div id="runYesterday" class="grid metric-grid"></div>
+        </div>
+
+        <div class="overview-subpanel hidden" id="runAllPanel" hidden>
+          <div class="subpanel-title">
+            <span class="subpanel-badge classic">🏛️ 自统计以来累计概况</span>
+            <span class="hint">统计自上次重置以来完成的请求</span>
+          </div>
+          <div id="run" class="grid metric-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 9. 最近完成的请求（近 24 小时） -->
+    <section class="card glass arena-table-card">
+      <div class="section-head history-head">
+        <div>
+          <h2>📜 最近完成的请求（近 24 小时）</h2>
+          <p class="hint">展示近 24 小时内完成的请求记录明细，便于检查响应状态与核对调用配置。</p>
+        </div>
+        <div class="history-controls">
+          <span id="historyTotal" class="count-pill">近 24h 共 0 条</span>
+          <label class="limit-select-wrap" for="historyLimit">
+            <span class="hint">每页</span>
+            <select id="historyLimit" aria-label="每页显示条数">
+              <option value="10">10 条</option>
+              <option value="20" selected>20 条</option>
+              <option value="30">30 条</option>
+              <option value="50">50 条</option>
+              <option value="100">100 条</option>
+            </select>
+          </label>
+          <div class="pagination-btns">
+            <button type="button" class="btn ghost btn-sm" id="historyFirst" title="第一页">首页</button>
+            <button type="button" class="btn ghost btn-sm" id="historyPrev">上一页</button>
+            <span id="historyPageInfo" class="page-indicator">1 / 1</span>
+            <button type="button" class="btn ghost btn-sm" id="historyNext">下一页</button>
+            <button type="button" class="btn ghost btn-sm" id="historyLast" title="最后一页">末页</button>
+          </div>
+        </div>
+      </div>
+      <div id="history" class="table" tabindex="0" role="region" aria-label="最近完成的请求列表"></div>
+      <p id="historyState" class="hint"></p>
+    </section>
+  </main>
+
+  <!-- 状态页公告弹窗（首次进入自动弹出，支持勾选下次不再显示，点击上方「📰 查看公告」随时查看） -->
+  <div id="noticeModal" class="notice-modal-backdrop hidden" hidden role="dialog" aria-modal="true" aria-labelledby="noticeModalTitle">
+    <div class="notice-modal glass">
+      <div class="notice-modal-head">
+        <h2 id="noticeModalTitle">📰 站点公告</h2>
+        <button type="button" class="btn ghost btn-sm" id="closeNoticeTop" aria-label="关闭公告">✕</button>
+      </div>
+      <div id="noticeModalBody" class="notice-modal-body"></div>
+      <div class="notice-modal-foot">
+        <div class="notice-dismiss-opt">
+          <label class="notice-dont-show" for="noticeDontShowAgain">
+            <input type="checkbox" id="noticeDontShowAgain">
+            <span>下次不再显示</span>
+          </label>
+          <small class="hint notice-dismiss-hint">勾选后进入本页面不再自动弹出，您仍可随时点击页面上方的「📰 查看公告」按钮再次点击查看。</small>
+        </div>
+        <button type="button" class="btn" id="closeNoticeBtn">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 请求详情弹窗（点击表格行或带虚线下划线的字段时展示） -->
+  <dialog id="rowDetailModal" class="detail-dialog glass" closedby="any" aria-labelledby="rowDetailTitle">
+    <div class="detail-dialog-head">
+      <h1 id="rowDetailTitle">📋 请求详情</h1>
+      <button type="button" class="btn ghost btn-sm" id="closeRowDetailTop" aria-label="关闭请求详情">✕</button>
+    </div>
+    <div id="rowDetailBody" class="detail-dialog-body"></div>
+    <div class="detail-dialog-foot">
+      <button type="button" class="btn ghost btn-sm" id="copyRowDetailBtn">复制详情</button>
+      <button type="button" class="btn btn-sm" id="closeRowDetailBtn" autofocus>关闭</button>
+    </div>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,25 @@
+Gemini Platform Proxy
+Copyright (c) 2026 akiyamayosomi
+
+Based on early work by Deconstructed_Cube, Seremiel, Quietherz, Aemeath, SCV, and other contributors.
+
+This software is licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
+
+------------------------------------------------------------------------
+Third-Party Open Source Components
+------------------------------------------------------------------------
+
+This product includes unmodified third-party software components:
+
+- XTLS/Xray-core (https://github.com/XTLS/Xray-core)
+  Licensed under the Mozilla Public License 2.0 (MPL-2.0).
+  Source code is available at the upstream repository above.
+
+- bogdanfinn/tls-client & bogdanfinn/fhttp (https://github.com/bogdanfinn/tls-client)
+  Licensed under the BSD 4-Clause / BSD 3-Clause / MIT Licenses.
+
+- glebarez/go-sqlite & modernc.org/sqlite (https://github.com/glebarez/go-sqlite)
+  Licensed under the BSD 3-Clause License.
+
+- gopkg.in/yaml.v3 (https://github.com/go-yaml/yaml)
+  Licensed under the MIT and Apache 2.0 Licenses.

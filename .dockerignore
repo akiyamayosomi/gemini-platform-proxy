@@ -1,0 +1,31 @@
+.git/
+.github/
+.kilo/
+.idea/
+.vscode/
+
+# 排除本地编译产物、测试二进制与打包输出
+gemini-platform-proxy
+gemini-platform-proxy-*
+*.exe
+*.test
+dist/
+scripts/
+deploy/
+/assets/
+/work/
+README.md
+test-generated-*.png
+
+# 排除运行态配置、密钥、数据库、状态与日志
+config/config.json
+config/api_keys.txt
+config/nodes.json
+config/node_health.json
+config/data.db
+config/data.db-shm
+config/data.db-wal
+config/state/
+config/public_pages/
+config/migrated/
+logs/

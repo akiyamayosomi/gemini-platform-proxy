@@ -1,0 +1,19 @@
+[Unit]
+Description=Gemini Platform Proxy Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gemini-platform-proxy
+ExecStart=/opt/gemini-platform-proxy/gemini-platform-proxy
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+# 建议使用非特权用户运行（先 useradd -r -s /sbin/nologin gpp 并 chown -R gpp:gpp /opt/gemini-platform-proxy）
+# User=gpp
+# Group=gpp
+
+[Install]
+WantedBy=multi-user.target
