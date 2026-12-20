@@ -25,8 +25,8 @@ func continuationTokenDigest(token string) string {
 }
 
 const (
-	maxContinuationSegments     = 32
-	maxContinuationOpenAttempts = 3
+	maxContinuationSegments            = 32
+	continuationPreferOriginalAttempts = 3
 )
 
 var (
@@ -224,7 +224,7 @@ func isContinuationTerminalError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if express.IsPublicTerminal(err) {
+	if express.IsPublicTerminal(err) || errors.Is(err, express.ErrNoNodes) {
 		return true
 	}
 	status := 0

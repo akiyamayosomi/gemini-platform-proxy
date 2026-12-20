@@ -610,20 +610,60 @@ func (c *VertexAIClient) expressRaceAttempt(ctx context.Context, model string, b
 			return openSegment()
 		}
 		outerLifetime.renewWinner(true)
-		var lastErr error
-		for openTry := 1; openTry <= maxContinuationOpenAttempts; openTry++ {
+		preferredExit := request.ResumeOn
+		var queueDeadline time.Time
+		if attemptWait > 0 {
+			queueDeadline = time.Now().Add(attemptWait)
+		}
+		baseAttemptWait := request.AttemptWaitTimeout
+		for openTry := 1; ; openTry++ {
+			if !queueDeadline.IsZero() {
+				remaining := time.Until(queueDeadline)
+				if remaining <= 0 {
+					return nil, errCandidateRaceTimeout
+				}
+				request.AttemptWaitTimeout = remaining
+			} else {
+				request.AttemptWaitTimeout = baseAttemptWait
+			}
+			if openTry <= continuationPreferOriginalAttempts && preferredExit.URI != "" {
+				request.ResumeOn = preferredExit
+			} else {
+				request.ResumeOn = express.Node{}
+			}
 			resp, err := openSegment()
 			if err == nil {
 				return resp, nil
 			}
-			lastErr = err
 			if lifetime.ctx.Err() != nil || isContinuationTerminalError(err) ||
-				openTry == maxContinuationOpenAttempts || stopAfterSignatureFallback(ctx, err) {
+				stopAfterSignatureFallback(ctx, err) {
 				return nil, err
 			}
-			// Prefer the original exit on try 1, then fall back to another healthy exit.
-			request.ResumeOn = express.Node{}
-			delay := time.Duration(openTry) * time.Second
+			if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
+				return nil, errCandidateRaceTimeout
+			}
+			if openTry >= continuationPreferOriginalAttempts && mode == "proxy" && selected.URI != "" {
+				if rotator, ok := opener.(interface{ SwitchIfCurrent(string, string) error }); ok {
+					_ = rotator.SwitchIfCurrent(account.ProjectID, selected.URI)
+				}
+			}
+			status := NormalizeError(err).Code
+			var upstream *express.UpstreamError
+			if errors.As(err, &upstream) {
+				status = upstream.Status
+			}
+			log.Printf("[ExpressContinuation] request=%s model=%s segment=%d attempt=%d status=%d retrying",
+				RequestIDFromContext(ctx), model, segment, openTry, status)
+			delay := config.Duration(c.cfg.ExpressSettings().RetryIntervalSeconds, time.Second)
+			if !queueDeadline.IsZero() {
+				remaining := time.Until(queueDeadline)
+				if remaining <= 0 {
+					return nil, errCandidateRaceTimeout
+				}
+				if delay > remaining {
+					delay = remaining
+				}
+			}
 			var sleepErr error
 			if c.expressRaceSleep != nil {
 				sleepErr = c.expressRaceSleep(lifetime.ctx, delay)
@@ -633,9 +673,11 @@ func (c *VertexAIClient) expressRaceAttempt(ctx context.Context, model string, b
 			if sleepErr != nil {
 				return nil, sleepErr
 			}
+			if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
+				return nil, errCandidateRaceTimeout
+			}
 			outerLifetime.renewWinner(true)
 		}
-		return nil, lastErr
 	}
 	for {
 		resp, err := openCurrentSegment()

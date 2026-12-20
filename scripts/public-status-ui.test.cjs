@@ -196,15 +196,15 @@ test('status badges render all 10 upstream statuses with exact colors including 
  ];
  h.setData({active_columns:[{id:'raw_status',label:'处理状态',kind:'text'},{id:'state',label:'状态',kind:'text'}],active:labels.map(label=>({raw_status:label,state:label}))});await h.tick();
  const html=h.get('active').innerHTML;
- assert.equal((html.match(/pvp-gray/g)||[]).length,4);
+ assert.equal((html.match(/pvp-gray/g)||[]).length,6);
  assert.equal((html.match(/pvp-yellow/g)||[]).length,2);
  assert.equal((html.match(/pvp-blue/g)||[]).length,4);
- assert.equal((html.match(/pvp-green/g)||[]).length,4);
+ assert.equal((html.match(/pvp-green/g)||[]).length,2);
  assert.equal((html.match(/pvp-red/g)||[]).length,6);
  assert.ok(html.includes('class="pvp-state pvp-gray">准备请求 (･ω･)ﾉ</span>'));
  assert.ok(html.includes('class="pvp-state pvp-blue">酝酿中 (･ω･?)</span>'));
  assert.ok(html.includes('class="pvp-state pvp-blue">输出中 (ﾉ&gt;ω&lt;)ﾉ</span>'));
- assert.ok(html.includes('class="pvp-state pvp-green">出字取消 Σ(ﾟДﾟ)!!</span>'));
+ assert.ok(html.includes('class="pvp-state pvp-gray">出字取消 Σ(ﾟДﾟ)!!</span>'));
  assert.ok(html.includes('class="pvp-state pvp-gray">请求取消 (´-ω-`)</span>'));
  const css=fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/public-status.css'),'utf8');
  assert.ok(css.includes('.pvp-state.pvp-gray'));
@@ -218,11 +218,11 @@ test('finish reasons retain tooltips and use colors in both request tables',asyn
  h.setData({active_columns:columns,history_columns:columns,active:rows,history:rows});await h.tick(5);
  for(const id of ['active','history']){
   const html=h.get(id).innerHTML;
-  assert.equal((html.match(/finish-success/g)||[]).length,2);
+  assert.equal((html.match(/finish-success/g)||[]).length,1);
   assert.equal((html.match(/finish-warning/g)||[]).length,3);
-  assert.equal((html.match(/finish-muted/g)||[]).length,1);
+  assert.equal((html.match(/finish-muted/g)||[]).length,2);
   assert.equal((html.match(/finish-error/g)||[]).length,7);
-  assert.ok(html.includes('class="finish-success" title="&lt;detail&gt;">出字取消</span>'));
+  assert.ok(html.includes('class="finish-muted" title="&lt;detail&gt;">出字取消</span>'));
   assert.ok(html.includes('class="finish-muted" title="&lt;detail&gt;">用户取消</span>'));
   assert.ok(html.includes('class="finish-error" title="&lt;detail&gt;">HTTP 200</span>'));
   assert.ok(html.includes('title="&lt;detail&gt;"'));

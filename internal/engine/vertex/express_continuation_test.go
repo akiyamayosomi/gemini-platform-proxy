@@ -353,28 +353,57 @@ func TestExpressContinuationUnaryCompleteMergesSegments(t *testing.T) {
 }
 
 func TestExpressContinuationOpenRetriesWithExitFallback(t *testing.T) {
-	client := raceExpressClient()
+	cfg := config.DefaultConfig()
+	cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "test-project", APIKey: "test-key"}}
+	cfg.ExpressRaceMode = "proxy"
+	cfg.Express.RetryIntervalSeconds = 3
+	client := &VertexAIClient{cfg: config.StaticProvider(cfg)}
+	var delays []time.Duration
+	client.expressRaceSleep = func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}
 	original := encodeTestSpoolJSON(t, map[string]any{"contents": []string{"hello"}})
 	defer original.Close()
 	nodeA := express.Node{URI: "proxy-a", Name: "A"}
 	nodeB := express.Node{URI: "proxy-b", Name: "B"}
+	nodeC := express.Node{URI: "proxy-c", Name: "C"}
+	pool := []express.Node{nodeA, nodeB, nodeC}
+	curIdx := 0
 	var calls int
 	var resumeTargets []string
-	client.expressRaceDirect = raceOpenerFunc(func(_ context.Context, req express.Request) (*http.Response, express.Node, error) {
-		calls++
-		resumeTargets = append(resumeTargets, req.ResumeOn.URI)
-		switch calls {
-		case 1:
-			return officialResponse(`{"candidates":[{"content":{"parts":[{"text":"one"}]},"finishReason":"CONTINUATION","continuationToken":"tok-fallback"}]}`), nodeA, nil
-		case 2:
-			return nil, nodeA, &express.UpstreamError{Status: http.StatusServiceUnavailable, Body: []byte(`{"error":{"code":503,"status":"UNAVAILABLE","message":"nodeA down"}}`)}
-		case 3:
-			return officialResponse(`{"candidates":[{"content":{"parts":[{"text":"two"}]},"finishReason":"STOP"}]}`), nodeB, nil
-		default:
-			t.Fatalf("unexpected call %d", calls)
-			return nil, express.Node{}, nil
-		}
-	})
+	var switchedFrom []string
+	client.expressRaceProxy = &mockRotatableOpener{
+		openFn: func(_ context.Context, req express.Request) (*http.Response, express.Node, error) {
+			calls++
+			resumeTargets = append(resumeTargets, req.ResumeOn.URI)
+			chosen := pool[curIdx]
+			if req.ResumeOn.URI != "" {
+				chosen = req.ResumeOn
+			}
+			switch calls {
+			case 1:
+				// Segment 0 succeeds on nodeA and emits CONTINUATION
+				return officialResponse(`{"candidates":[{"content":{"parts":[{"text":"one"}]},"finishReason":"CONTINUATION","continuationToken":"tok-fallback"}]}`), nodeA, nil
+			case 2, 3, 4, 5, 6:
+				// Segment 1: tries 1..3 prefer original nodeA, try 4 uses rotated nodeB (429), try 5 uses rotated nodeC (429)
+				return nil, chosen, &express.UpstreamError{Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}`)}
+			case 7:
+				// Try 6 succeeds! (proves >3 retries, fixed retry_interval_seconds, and node rotation after 3rd try)
+				return officialResponse(`{"candidates":[{"content":{"parts":[{"text":"two"}]},"finishReason":"STOP"}]}`), chosen, nil
+			default:
+				t.Fatalf("unexpected call %d", calls)
+				return nil, express.Node{}, nil
+			}
+		},
+		switchFn: func(_ string, previous string) error {
+			switchedFrom = append(switchedFrom, previous)
+			if pool[curIdx].URI == previous {
+				curIdx = (curIdx + 1) % len(pool)
+			}
+			return nil
+		},
+	}
 	var text strings.Builder
 	err := client.expressRaceAttempt(context.Background(), "gemini-4-argon", original, true, transform.SharedModelFamilyRouter().For("gemini-4-argon"), func(chunk *transform.GeminiChunk, _ bool) bool {
 		for _, c := range chunk.Candidates {
@@ -389,8 +418,63 @@ func TestExpressContinuationOpenRetriesWithExitFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text.String() != "onetwo" || !reflect.DeepEqual(resumeTargets, []string{"", "proxy-a", ""}) {
-		t.Fatalf("text=%q resumeTargets=%v", text.String(), resumeTargets)
+	// Segment 0: "", Segment 1 tries 1..3: "proxy-a", tries 4..6: ""
+	wantResume := []string{"", "proxy-a", "proxy-a", "proxy-a", "", "", ""}
+	if text.String() != "onetwo" || !reflect.DeepEqual(resumeTargets, wantResume) {
+		t.Fatalf("text=%q resumeTargets=%v, want %v", text.String(), resumeTargets, wantResume)
+	}
+	// Rotations triggered on try 3 (from A -> B), try 4 (from B -> C), try 5 (from C -> A)
+	wantSwitched := []string{"proxy-a", "proxy-b", "proxy-c"}
+	if !reflect.DeepEqual(switchedFrom, wantSwitched) {
+		t.Fatalf("switchedFrom=%v, want %v", switchedFrom, wantSwitched)
+	}
+	// All 5 retry sleeps must use fixed RetryIntervalSeconds (3s), without linear/exponential growth
+	for i, d := range delays {
+		if d != 3*time.Second {
+			t.Fatalf("delay[%d] = %v, want fixed 3s", i, d)
+		}
+	}
+}
+
+type mockRotatableOpener struct {
+	openFn   func(context.Context, express.Request) (*http.Response, express.Node, error)
+	switchFn func(project, previous string) error
+}
+
+func (m *mockRotatableOpener) Open(ctx context.Context, req express.Request) (*http.Response, express.Node, error) {
+	return m.openFn(ctx, req)
+}
+
+func (m *mockRotatableOpener) SwitchIfCurrent(project, previous string) error {
+	if m.switchFn != nil {
+		return m.switchFn(project, previous)
+	}
+	return nil
+}
+
+func TestExpressContinuationStopsOnQueueTimeout(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "test-project", APIKey: "test-key"}}
+	cfg.Express.RetryIntervalSeconds = 1
+	client := &VertexAIClient{cfg: config.StaticProvider(cfg)}
+	original := encodeTestSpoolJSON(t, map[string]any{"contents": []string{"hello"}})
+	defer original.Close()
+	nodeA := express.Node{URI: "proxy-a", Name: "A"}
+	calls := 0
+	client.expressRaceDirect = raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+		calls++
+		if calls == 1 {
+			return officialResponse(`{"candidates":[{"content":{"parts":[{"text":"seg0"}]},"finishReason":"CONTINUATION","continuationToken":"tok-q"}]}`), nodeA, nil
+		}
+		return nil, nodeA, &express.UpstreamError{Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"code":429,"message":"quota"}}`)}
+	})
+	ctx := WithExpressQueueTimeout(context.Background(), 150*time.Millisecond)
+	err := client.expressRaceAttempt(ctx, "gemini-4-argon", original, true, transform.SharedModelFamilyRouter().For("gemini-4-argon"), func(*transform.GeminiChunk, bool) bool { return true })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected queue timeout DeadlineExceeded, got %v", err)
+	}
+	if calls < 2 {
+		t.Fatalf("expected continuation retry before queue timeout, got calls=%d", calls)
 	}
 }
 

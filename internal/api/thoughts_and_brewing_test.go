@@ -330,4 +330,48 @@ func TestThoughtsDeliveryAndBrewingVsStreamingStatusTransitions(t *testing.T) {
 			t.Fatalf("thoughtSignature on late thought part must still be preserved:\n%s", bodyStr)
 		}
 	})
+
+	// 场景 6：长解码续传（segment=1）连续遭遇 >3 次 429 重试期间，保持下游 SSE 心跳不断连，前3次复用原节点、后续轮换节点并最终成功
+	t.Run("continuation_retries_past_3_attempts_rotating_nodes_and_keeping_sse_heartbeat", func(t *testing.T) {
+		var calls atomic.Int32
+		contSrv := publicAPIWithNodes(t, 3, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"第一段长文，\"}]}}]}\n\n")
+				_, _ = io.WriteString(w, "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"cont-hb-tok\"}]}\n\n")
+				w.(http.Flusher).Flush()
+				return
+			}
+			if n <= 5 {
+				// 连续 4 次续传 429（超过旧版 3 次上限，且跨越 stream_heartbeat_seconds=1s）
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"code":429,"message":"Resource exhausted"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"第五次重试续传成功。\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+			w.(http.Flusher).Flush()
+		})
+		if err := config.WriteSettings(map[string]any{"stream_heartbeat_seconds": 1}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = config.WriteSettings(map[string]any{"stream_heartbeat_seconds": 0}) }()
+
+		req := publicTestRequest(http.MethodPost, contSrv.URL+"/express/yes/v1/chat/completions", "cont-hb-user", "gkey",
+			strings.NewReader(`{"model":"gemini-4-carbon","stream":true,"messages":[{"role":"user","content":"write long"}]}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		got := string(raw)
+		if !strings.Contains(got, "第一段长文，") || !strings.Contains(got, "第五次重试续传成功。") {
+			t.Fatalf("continuation did not complete across 4x 429 retries:\n%s", got)
+		}
+		if !strings.Contains(got, ": keep-alive") && !strings.Contains(got, ": ping") {
+			t.Fatalf("expected SSE heartbeat comment frame during continuation retry waits:\n%s", got)
+		}
+	})
 }

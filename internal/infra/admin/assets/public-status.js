@@ -224,7 +224,7 @@ let currentAppearanceSettings={};
   ['P输了 (´;ω;`)','pvp-red'],
   ['出错了 (; ´Д｀)','pvp-red'],
   ['成功结束 (๑•̀ㅂ•́)و','pvp-green'],
-  ['出字取消 Σ(ﾟДﾟ)!!','pvp-green'],
+  ['出字取消 Σ(ﾟДﾟ)!!','pvp-gray'],
   ['请求取消 (´-ω-`)','pvp-gray'],
   ['失败收场 (つд⊂)','pvp-red'],
  ]);
@@ -238,9 +238,9 @@ let currentAppearanceSettings={};
   return raw.replace(/PVP\s*次数/gi,'总尝试次数').replace(/PVP\s*时长/gi,'首包耗时').replace(/PVP\s*状态/gi,'调度状态');
  }
  const finishReasonTone=new Map([
-  ...['正常完成','出字取消'].map(label=>[label,'success']),
+  ['正常完成','success'],
   ...['达到输出上限','审查截断','安全拦截','版权拦截','屏蔽词拦截','禁止内容','敏感个人信息','图片安全拦截','其它原因结束'].map(label=>[label,'warning']),
-  ['用户取消','muted'],
+  ...['用户取消','出字取消'].map(label=>[label,'muted']),
   ...['工具调用错误','响应格式错误','意外工具调用','管理员取消','上游取消','版本更新','客户端断连','意外中断'].map(label=>[label,'error']),
  ]);
  function renderFinishReason(value){
