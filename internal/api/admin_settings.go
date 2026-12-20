@@ -74,6 +74,7 @@ var adminSettingSpecs = map[string]settingSpec{
 	// 布尔项。
 	"force_max_output_tokens": {kind: 'b'},
 	"force_return_thoughts":   {kind: 'b'},
+	"strip_trailing_thoughts": {kind: 'b'},
 	"debug_mode":              {kind: 'b'},
 	"admin_api_log_enabled":   {kind: 'b'},
 	"force_node_ipv6":         {kind: 'b'},
@@ -134,6 +135,7 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"max_request_mb":                     adm.cfg.MaxRequestMB(),
 		"force_max_output_tokens":            adm.cfg.ForceMaxOutputTokens(),
 		"force_return_thoughts":             adm.cfg.ForceReturnThoughts(),
+		"strip_trailing_thoughts":           adm.cfg.StripTrailingThoughts(),
 		"max_concurrent":                     adm.cfg.MaxConcurrent(),
 		"public_pause_when_unfocused":        config.PublicPauseWhenUnfocused(adm.cfg),
 		"subscription_auto_refresh":          subSettings.AutoRefresh,

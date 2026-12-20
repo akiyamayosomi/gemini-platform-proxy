@@ -71,7 +71,7 @@ func OpenAIChatToGemini(in *OpenAIChatRequest, actualModel string, cfg config.Co
 	}
 
 	ids := newToolIDMap()
-	out := &GeminiRequest{}
+	out := &GeminiRequest{FromOpenAI: true}
 	out.Continuation = in.Continuation || strings.EqualFold(in.Type, "continue")
 	for _, message := range in.Messages {
 		for _, call := range message.ToolCalls {

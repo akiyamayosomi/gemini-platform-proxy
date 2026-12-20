@@ -13,6 +13,7 @@ type mockConfigProvider struct {
 	defaultResponseModalities string
 	forceMax                  bool
 	forceReturnThoughts       bool
+	stripTrailingThoughts     bool
 }
 
 func (m *mockConfigProvider) DefaultThinkingLevel() string      { return m.defaultThinkingLevel }
@@ -20,6 +21,7 @@ func (m *mockConfigProvider) DefaultImageSize() string          { return m.defau
 func (m *mockConfigProvider) DefaultResponseModalities() string { return m.defaultResponseModalities }
 func (m *mockConfigProvider) ForceMaxOutputTokens() bool        { return m.forceMax }
 func (m *mockConfigProvider) ForceReturnThoughts() bool         { return m.forceReturnThoughts }
+func (m *mockConfigProvider) StripTrailingThoughts() bool       { return m.stripTrailingThoughts }
 
 func assertFixed4OFF(t *testing.T, settings []SafetySetting) {
 	t.Helper()

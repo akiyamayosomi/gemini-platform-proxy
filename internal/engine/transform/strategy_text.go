@@ -32,7 +32,7 @@ func (s *TextStrategy) Enhance(req *GeminiRequest, cfg config.ConfigProvider) {
 		defaultLevel = cfg.DefaultThinkingLevel()
 	}
 	gc.ThinkingConfig = fillDefaultThinkingStrength(gc.ThinkingConfig, defaultLevel, s.model)
-	if cfg != nil && cfg.ForceReturnThoughts() && !req.Unadjusted {
+	if cfg != nil && cfg.ForceReturnThoughts() && req.FromOpenAI && !req.Unadjusted {
 		if capInfo, ok := thinkingCapabilityFor(s.model); ok && capInfo.mechanism != ThinkingUnsupported {
 			disabled := false
 			if gc.ThinkingConfig != nil {

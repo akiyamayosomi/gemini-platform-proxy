@@ -433,6 +433,7 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
   const policyValues = {
     mp_force_max_output_tokens: { checked: true },
     mp_force_return_thoughts: { checked: true },
+    mp_strip_trailing_thoughts: { checked: true },
     mp_default_thinking_level: { value: '高' },
     mp_default_image_size: { value: '8K' },
     mp_default_response_modalities: { value: '仅图片' },
@@ -444,6 +445,7 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
   const policyHtml = h.getEl('modelsPolicyForm').innerHTML;
   assert.match(policyHtml, /id="mp_force_max_output_tokens"/);
   assert.match(policyHtml, /id="mp_force_return_thoughts"/);
+  assert.match(policyHtml, /id="mp_strip_trailing_thoughts"/);
   assert.match(policyHtml, /id="mp_default_thinking_level"/);
   assert.match(policyHtml, /id="mp_default_image_size"/);
   assert.match(policyHtml, /<option value="8K"/);
@@ -458,6 +460,7 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
   assert.deepEqual(h.putSettingsCalls[0], {
     force_max_output_tokens: true,
     force_return_thoughts: true,
+    strip_trailing_thoughts: true,
     default_thinking_level: '高',
     default_image_size: '8K',
     default_response_modalities: '仅图片',
@@ -474,6 +477,7 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
   assert.deepEqual(hDefault.putSettingsCalls[0], {
     force_max_output_tokens: false,
     force_return_thoughts: false,
+    strip_trailing_thoughts: false,
     default_thinking_level: '中',
     default_image_size: '4K',
     default_response_modalities: '图文',

@@ -66,6 +66,7 @@ type AppConfig struct {
 	AdminPassword                  string                    `json:"admin_password"`
 	ForceMaxOutputTokens           bool                      `json:"force_max_output_tokens"`
 	ForceReturnThoughts            bool                      `json:"force_return_thoughts"`
+	StripTrailingThoughts          bool                      `json:"strip_trailing_thoughts"`
 	MaxSpillMB                     int                       `json:"max_spill_mb"`
 	MaxRequestMB                   int                       `json:"max_request_mb"`
 	WinnerTimeoutSeconds           int                       `json:"winner_timeout_seconds"`

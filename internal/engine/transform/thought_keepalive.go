@@ -131,6 +131,83 @@ func partHasRetainedPayloadAfterThoughtStrip(p Part) bool {
 		p.MediaResolution != nil
 }
 
+// StripLateThoughtParts 按候选跟踪正文输出阶段：在首个非思考可见输出出现前完整保留思考文本；
+// 一旦候选已进入正文/工具输出阶段，剥离后续尾随或跨段迟到的 p.Thought == true 思考文本，
+// 同时完整保留该 Part 上的 ThoughtSignature 及非文本载荷，防止原生思考被拼接到正文尾部。
+func StripLateThoughtParts(resp *GeminiResponse, bodyStarted map[int]bool) bool {
+	if resp == nil || len(resp.Candidates) == 0 {
+		return false
+	}
+	stripped := false
+	for _, cand := range resp.Candidates {
+		if cand == nil || cand.Content == nil || len(cand.Content.Parts) == 0 {
+			continue
+		}
+		started := bodyStarted[cand.Index]
+		needsFilter := false
+		simStarted := started
+		for _, p := range cand.Content.Parts {
+			if p.Thought {
+				if simStarted && p.Text != "" {
+					needsFilter = true
+					break
+				}
+				continue
+			}
+			if partMarksBodyOutputStarted(p) {
+				simStarted = true
+			}
+		}
+		if !needsFilter {
+			if simStarted && bodyStarted != nil {
+				bodyStarted[cand.Index] = true
+			}
+			continue
+		}
+
+		kept := make([]Part, 0, len(cand.Content.Parts))
+		for _, p := range cand.Content.Parts {
+			if !p.Thought {
+				if partMarksBodyOutputStarted(p) {
+					started = true
+				}
+				kept = append(kept, p)
+				continue
+			}
+			if !started {
+				kept = append(kept, p)
+				continue
+			}
+			if p.Text != "" {
+				stripped = true
+			}
+			if partHasRetainedPayloadAfterThoughtStrip(p) {
+				pCopy := p
+				pCopy.Thought = false
+				pCopy.Text = ""
+				kept = append(kept, pCopy)
+			}
+		}
+		cand.Content.Parts = kept
+		if started && bodyStarted != nil {
+			bodyStarted[cand.Index] = true
+		}
+	}
+	return stripped
+}
+
+func partMarksBodyOutputStarted(p Part) bool {
+	if p.Thought {
+		return false
+	}
+	return p.Text != "" ||
+		p.FunctionCall != nil ||
+		p.InlineData != nil ||
+		p.FileData != nil ||
+		p.ExecutableCode != nil ||
+		p.CodeExecutionResult != nil
+}
+
 // HasVisibleOrTerminalPayload 判定剥离思考后的流帧是否仍包含对下游有意义的可见内容、签名、
 // 工具调用、终帧标记或 GroundingMetadata / CitationMetadata 等搜索接地元数据。
 func HasVisibleOrTerminalPayload(chunk *GeminiChunk) bool {

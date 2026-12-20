@@ -130,6 +130,7 @@
   "admin_password": "",
   "force_max_output_tokens": true,
   "force_return_thoughts": false,
+  "strip_trailing_thoughts": false,
   "max_spill_mb": 1024,
   "max_request_mb": 128,
   "winner_timeout_seconds": 0,

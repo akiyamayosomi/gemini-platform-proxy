@@ -17,6 +17,7 @@ type ConfigProvider interface {
 
 	ForceMaxOutputTokens() bool
 	ForceReturnThoughts() bool
+	StripTrailingThoughts() bool
 
 	MaxRequestMB() int
 	WinnerTimeoutSeconds() int
@@ -112,6 +113,7 @@ func (a configAccessor) DebugMode() bool                  { return a.load().Debu
 func (a configAccessor) AdminAPILogEnabled() bool         { return a.load().AdminAPILogEnabled }
 func (a configAccessor) ForceMaxOutputTokens() bool       { return a.load().ForceMaxOutputTokens }
 func (a configAccessor) ForceReturnThoughts() bool        { return a.load().ForceReturnThoughts }
+func (a configAccessor) StripTrailingThoughts() bool      { return a.load().StripTrailingThoughts }
 func (a configAccessor) MaxRequestMB() int                { return a.load().MaxRequestMB }
 func (a configAccessor) WinnerTimeoutSeconds() int        { return a.load().WinnerTimeoutSeconds }
 func (a configAccessor) RequestTotalTimeoutSeconds() int  { return a.load().RequestTotalTimeoutSeconds }

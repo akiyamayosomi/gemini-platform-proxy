@@ -13,6 +13,7 @@ type dummyConfig struct {
 
 func (d *dummyConfig) ForceMaxOutputTokens() bool { return false }
 func (d *dummyConfig) ForceReturnThoughts() bool  { return false }
+func (d *dummyConfig) StripTrailingThoughts() bool { return false }
 
 func (d *dummyConfig) ResolveModelName(m string) string {
 	return m

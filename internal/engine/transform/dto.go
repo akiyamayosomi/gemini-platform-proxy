@@ -20,6 +20,7 @@ const (
 type GeminiRequest struct {
 	RawRequest        json.RawMessage   `json:"-"`
 	Unadjusted        bool              `json:"-"`
+	FromOpenAI        bool              `json:"-"`
 	GoogleSearchAlias bool              `json:"-"`
 	Contents          []Content         `json:"contents,omitempty"`
 	SystemInstruction *Content          `json:"systemInstruction,omitempty"`

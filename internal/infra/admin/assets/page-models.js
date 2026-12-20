@@ -35,7 +35,15 @@ const MODEL_POLICY_FIELDS = [
     type: 'bool',
     defaultVal: false,
     group: 'output',
-    desc: '对支持思考的文本模型强制请求思维链并完整返回给客户端（不再在代理侧剥离）。',
+    desc: '仅对 OpenAI 兼容格式请求生效：对支持思考的文本模型强制请求思维链并返回给客户端。',
+  },
+  {
+    k: 'strip_trailing_thoughts',
+    label: '剥离正文后的尾随思考文本',
+    type: 'bool',
+    defaultVal: false,
+    group: 'output',
+    desc: '开启后，一旦模型已开始输出正文，后续段或收尾阶段再次出现的思考文本将被剥离（完整保留思考签名），防止被客户端拼接到正文尾部。',
   },
   {
     k: 'default_thinking_level',
@@ -1847,6 +1855,7 @@ function renderPolicyTab() {
   const cur = modelState.policySettings || {};
   const forceMax = MODEL_POLICY_FIELDS.find((f) => f.k === 'force_max_output_tokens');
   const forceThoughts = MODEL_POLICY_FIELDS.find((f) => f.k === 'force_return_thoughts');
+  const stripTrailing = MODEL_POLICY_FIELDS.find((f) => f.k === 'strip_trailing_thoughts');
   const thinkLvl = MODEL_POLICY_FIELDS.find((f) => f.k === 'default_thinking_level');
   const imgSize = MODEL_POLICY_FIELDS.find((f) => f.k === 'default_image_size');
   const imgMod = MODEL_POLICY_FIELDS.find((f) => f.k === 'default_response_modalities');
@@ -1885,6 +1894,16 @@ function renderPolicyTab() {
         </div>
         <label class="toggle">
           <input type="checkbox" id="mp_${forceThoughts.k}" ${cur[forceThoughts.k] ? 'checked' : ''}>
+          <span class="track"></span>
+        </label>
+      </div>
+      <div class="field bool">
+        <div class="min-w-0">
+          <label for="mp_${stripTrailing.k}">${esc(stripTrailing.label)}</label>
+          <div class="desc mt-4px">${esc(stripTrailing.desc)}</div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="mp_${stripTrailing.k}" ${cur[stripTrailing.k] ? 'checked' : ''}>
           <span class="track"></span>
         </label>
       </div>

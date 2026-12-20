@@ -41,6 +41,9 @@ func (h *handler) executePipelineChat(ctx context.Context, resolved *transform.R
 	}
 	req.ToolAudit.CaptureResponse(resp, req.ForcedToolName)
 	transform.UnwrapForcedToolCall(resp, req.ForcedToolName)
+	if !req.Unadjusted && h.cfg != nil && h.cfg.StripTrailingThoughts() {
+		transform.StripLateThoughtParts(resp, map[int]bool{})
+	}
 	transform.CleanFinishReasonUnspecified(resp)
 	if req.ForcedToolName != "" && req.ToolAudit != nil && req.ToolAudit.CallReceived &&
 		!req.ToolAudit.Restored && !req.ToolAudit.PlainFallback && !responseHasVisibleContent(resp) {
@@ -84,6 +87,11 @@ func (h *handler) ExecuteTextStream(ctx context.Context, resolved *transform.Res
 	// 强制模式下先缓冲普通文本（预期正文经工具调用返回）；优先模式下直接流出。
 	unwrapper := transform.NewForcedToolUnwrapper(req.ForcedToolName, req.ForcedToolMode == config.ForcedModeRequired)
 	defer func() { req.ToolAudit.Capture(unwrapper) }()
+	stripTrailing := !req.Unadjusted && h.cfg != nil && h.cfg.StripTrailingThoughts()
+	var bodyStarted map[int]bool
+	if stripTrailing {
+		bodyStarted = map[int]bool{}
+	}
 
 	h.vc.StreamChat(ctx, resolved.ActualModel, req, func(ch vertex.StreamChunk) bool {
 		if ch.Err != nil {
@@ -97,6 +105,13 @@ func (h *handler) ExecuteTextStream(ctx context.Context, resolved *transform.Res
 		if ch.StripThoughts {
 			stripped := transform.StripThoughtParts(ch.Data)
 			if stripped && !transform.HasVisibleOrTerminalPayload(ch.Data) {
+				if ch.Data != nil && ch.Data.UsageMetadata != nil {
+					updateExpressLiveUsage(ctx)
+				}
+				return true
+			}
+		} else if stripTrailing {
+			if transform.StripLateThoughtParts(ch.Data, bodyStarted) && !transform.HasVisibleOrTerminalPayload(ch.Data) {
 				if ch.Data != nil && ch.Data.UsageMetadata != nil {
 					updateExpressLiveUsage(ctx)
 				}
