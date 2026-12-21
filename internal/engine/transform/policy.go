@@ -1,6 +1,10 @@
 package transform
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+)
 
 // 本文件是模型策略的纯函数基座：输入确定则输出确定、无副作用。
 // api 层的 ModelStrategy.Enhance / Validate 复用这里的判定与归一逻辑。
@@ -231,6 +235,59 @@ func fixedSafetySettings4OFF() []SafetySetting {
 // BuildSafetySettingsTyped 返回固定 4×OFF 安全设置列表，三家族 BuildRESTRequest 统一经此取固定列表。
 func BuildSafetySettingsTyped() []SafetySetting {
 	return fixedSafetySettings4OFF()
+}
+
+// ResolveSafetySettings 按后台安全设置模式（replace 完全删除请求自带并新注入 / merge 覆盖或追加）生成最终列表。
+// 同时自动剔除客户端误带的已废弃或非法类别（如 HARM_CATEGORY_CIVIC_INTEGRITY、PaLM2 类别或 HARM_CATEGORY_IMAGE_*）及重复项。
+func ResolveSafetySettings(inbound []SafetySetting, cfg config.ConfigProvider) []SafetySetting {
+	if cfg == nil {
+		return fixedSafetySettings4OFF()
+	}
+	mode := config.NormalizeSafetySettingsMode(cfg.SafetySettingsMode())
+	configured := cfg.SafetySettings()
+	if configured == nil {
+		configured = config.DefaultSafetySettings()
+	}
+
+	if mode == config.SafetyModeReplace {
+		out := make([]SafetySetting, 0, len(config.OrderedSafetyCategories))
+		for _, cat := range config.OrderedSafetyCategories {
+			if th := strings.ToUpper(strings.TrimSpace(configured[cat])); th != "" && config.ValidSafetyThreshold(th) {
+				out = append(out, SafetySetting{Category: cat, Threshold: th})
+			}
+		}
+		return out
+	}
+
+	// SafetyModeMerge：清理请求自带中的非法/重复类别，再用后台配置的阈值覆盖同名项并追加缺失项。
+	out := make([]SafetySetting, 0, len(inbound)+len(config.OrderedSafetyCategories))
+	idxByCat := make(map[string]int, len(config.OrderedSafetyCategories))
+	for _, item := range inbound {
+		cat := strings.ToUpper(strings.TrimSpace(item.Category))
+		th := strings.ToUpper(strings.TrimSpace(item.Threshold))
+		if !config.ValidSafetyCategory(cat) || th == "" || !config.ValidSafetyThreshold(th) {
+			continue
+		}
+		if existingIdx, exists := idxByCat[cat]; exists {
+			out[existingIdx].Threshold = th
+			continue
+		}
+		idxByCat[cat] = len(out)
+		out = append(out, SafetySetting{Category: cat, Threshold: th})
+	}
+	for _, cat := range config.OrderedSafetyCategories {
+		th := strings.ToUpper(strings.TrimSpace(configured[cat]))
+		if th == "" || !config.ValidSafetyThreshold(th) {
+			continue
+		}
+		if existingIdx, exists := idxByCat[cat]; exists {
+			out[existingIdx].Threshold = th
+		} else {
+			idxByCat[cat] = len(out)
+			out = append(out, SafetySetting{Category: cat, Threshold: th})
+		}
+	}
+	return out
 }
 
 // ResolveResponseModalities 按默认配置解析图模型的 responseModalities；

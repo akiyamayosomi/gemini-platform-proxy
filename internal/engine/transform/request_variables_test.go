@@ -14,6 +14,11 @@ type dummyConfig struct {
 func (d *dummyConfig) ForceMaxOutputTokens() bool { return false }
 func (d *dummyConfig) ForceReturnThoughts() bool  { return false }
 func (d *dummyConfig) StripTrailingThoughts() bool { return false }
+func (d *dummyConfig) SafetySettingsMode() string { return config.SafetyModeReplace }
+func (d *dummyConfig) SafetySettings() map[string]string { return config.DefaultSafetySettings() }
+func (d *dummyConfig) ForcedToolSettings() config.ForcedToolSettings {
+	return config.DefaultForcedToolSettings()
+}
 
 func (d *dummyConfig) ResolveModelName(m string) string {
 	return m

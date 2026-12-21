@@ -14,6 +14,8 @@ type mockConfigProvider struct {
 	forceMax                  bool
 	forceReturnThoughts       bool
 	stripTrailingThoughts     bool
+	safetyMode                string
+	safetySettings            map[string]string
 }
 
 func (m *mockConfigProvider) DefaultThinkingLevel() string      { return m.defaultThinkingLevel }
@@ -22,6 +24,21 @@ func (m *mockConfigProvider) DefaultResponseModalities() string { return m.defau
 func (m *mockConfigProvider) ForceMaxOutputTokens() bool        { return m.forceMax }
 func (m *mockConfigProvider) ForceReturnThoughts() bool         { return m.forceReturnThoughts }
 func (m *mockConfigProvider) StripTrailingThoughts() bool       { return m.stripTrailingThoughts }
+func (m *mockConfigProvider) SafetySettingsMode() string {
+	if m.safetyMode == "" {
+		return config.SafetyModeReplace
+	}
+	return m.safetyMode
+}
+func (m *mockConfigProvider) SafetySettings() map[string]string {
+	if m.safetySettings == nil {
+		return config.DefaultSafetySettings()
+	}
+	return m.safetySettings
+}
+func (m *mockConfigProvider) ForcedToolSettings() config.ForcedToolSettings {
+	return config.DefaultForcedToolSettings()
+}
 
 func assertFixed4OFF(t *testing.T, settings []SafetySetting) {
 	t.Helper()

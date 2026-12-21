@@ -260,7 +260,7 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 		SystemInstruction: req.SystemInstruction,
 		Tools:             tools,
 		ToolConfig:        nil, // 生图不保留 FunctionCalling ToolConfig
-		SafetySettings:    BuildSafetySettingsTyped(),
+		SafetySettings:    ResolveSafetySettings(req.SafetySettings, cfg),
 		GenerationConfig:  gc,
 		CachedContent:     req.CachedContent,
 		ServiceTier:       req.ServiceTier,

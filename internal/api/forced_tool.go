@@ -30,6 +30,9 @@ func (h *handler) prepareForcedTool(resolved *transform.ResolvedModel, req *tran
 		return
 	}
 	settings := config.DefaultForcedToolSettings()
+	if h.cfg != nil {
+		settings = h.cfg.ForcedToolSettings()
+	}
 	name, err := transform.GenerateForcedToolName(transform.CollectToolNames(req.Tools), settings)
 	if err != nil {
 		req.ToolAudit.SkipReason = "name_generation_failed"

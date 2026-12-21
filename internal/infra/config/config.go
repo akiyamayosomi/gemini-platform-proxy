@@ -34,6 +34,7 @@ const (
 )
 
 func IntPtr(v int) *int { return &v }
+func StringPtr(v string) *string { return &v }
 
 type AppConfig struct {
 	SubscriptionAutoRefresh   bool     `json:"subscription_auto_refresh"`
@@ -67,6 +68,13 @@ type AppConfig struct {
 	ForceMaxOutputTokens           bool                      `json:"force_max_output_tokens"`
 	ForceReturnThoughts            bool                      `json:"force_return_thoughts"`
 	StripTrailingThoughts          bool                      `json:"strip_trailing_thoughts"`
+	SafetySettingsMode             string                    `json:"safety_settings_mode,omitempty"`
+	SafetySettings                 map[string]string         `json:"safety_settings"`
+	ForcedToolName                 *string                   `json:"forced_tool_name,omitempty"`
+	ForcedToolRandomSuffix         *bool                     `json:"forced_tool_random_suffix,omitempty"`
+	ForcedToolPromptEnabled        *bool                     `json:"forced_tool_prompt_enabled,omitempty"`
+	ForcedToolPrompt               *string                   `json:"forced_tool_prompt,omitempty"`
+	ForcedToolDescription          *string                   `json:"forced_tool_description,omitempty"`
 	MaxSpillMB                     int                       `json:"max_spill_mb"`
 	MaxRequestMB                   int                       `json:"max_request_mb"`
 	WinnerTimeoutSeconds           int                       `json:"winner_timeout_seconds"`
@@ -149,6 +157,13 @@ func DefaultConfig() AppConfig {
 		ExpressRaceAccounts:            []ExpressRaceAccount{},
 		PortAPI:                        2156,
 		ForceMaxOutputTokens:           true,
+		SafetySettingsMode:             SafetyModeReplace,
+		SafetySettings:                 DefaultSafetySettings(),
+		ForcedToolName:                 StringPtr(DefaultForcedToolName),
+		ForcedToolRandomSuffix:         BoolPtr(true),
+		ForcedToolPromptEnabled:        BoolPtr(true),
+		ForcedToolPrompt:               StringPtr(DefaultForcedToolPrompt),
+		ForcedToolDescription:          StringPtr(DefaultForcedToolDescription),
 		MaxSpillMB:                     1024,
 		MaxRequestMB:                   DefaultMaxRequestMB,
 		WinnerTimeoutSeconds:           0,
@@ -208,7 +223,6 @@ var retiredTopLevelConfigKeys = []string{
 	"express_race_stream_idle_timeout_seconds",
 	"express_race_carbon_attempt_wait_timeout_seconds",
 	"max_n",
-	"safety_settings",
 	"auto_refresh_logs",
 	"health_selfheal_enabled",
 	"health_selfheal_interval_minutes",
@@ -216,11 +230,6 @@ var retiredTopLevelConfigKeys = []string{
 	"trailing_fix_models",
 	"forced_tool_call_mode",
 	"forced_tool_call_models",
-	"forced_tool_name",
-	"forced_tool_random_suffix",
-	"forced_tool_prompt",
-	"forced_tool_prompt_enabled",
-	"forced_tool_description",
 	"openai_sse_heartbeat_seconds",
 }
 
@@ -433,6 +442,13 @@ func applyLegacyConfigFallbacks(cfg *AppConfig, fields map[string]json.RawMessag
 		var cleanLayout PublicTableLayoutSettings
 		if json.Unmarshal(rawLayout, &cleanLayout) == nil {
 			cfg.PublicTableLayout = cleanLayout
+		}
+	}
+	// 显式指定 safety_settings 时用新 map 解码覆盖，避免 json.Unmarshal 合并 DefaultConfig 预填的默认键。
+	if rawSafety, explicitSafety := fields["safety_settings"]; explicitSafety {
+		cleanSafety := map[string]string{}
+		if json.Unmarshal(rawSafety, &cleanSafety) == nil {
+			cfg.SafetySettings = cleanSafety
 		}
 	}
 	// 未显式指定 winner_timeout_seconds 时读取 request_timeout_seconds。
@@ -702,6 +718,14 @@ func normalizeConfig(cfg *AppConfig) {
 	if cfg.PersonalSendPriorityHeaders == nil {
 		cfg.PersonalSendPriorityHeaders = BoolPtr(false)
 	}
+	cfg.SafetySettingsMode = NormalizeSafetySettingsMode(cfg.SafetySettingsMode)
+	cfg.SafetySettings = NormalizeSafetySettingsMap(cfg.SafetySettings)
+	ft := ForcedToolSettingsFromConfig(cfg)
+	cfg.ForcedToolName = StringPtr(ft.Name)
+	cfg.ForcedToolRandomSuffix = BoolPtr(ft.RandomSuffix)
+	cfg.ForcedToolPromptEnabled = BoolPtr(ft.PromptEnabled)
+	cfg.ForcedToolPrompt = StringPtr(ft.Prompt)
+	cfg.ForcedToolDescription = StringPtr(ft.Description)
 
 	if cfg.MaxRequestMB == 0 {
 		cfg.MaxRequestMB = DefaultMaxRequestMB

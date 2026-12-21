@@ -429,7 +429,7 @@ test('clones model and deletes custom model (including its alias) while protecti
   assert.ok(!('lab' in h.putModelsCalls[0].alias_map));
 });
 
-test('streamlined global model policy tab renders 5 default keys (incl. force_return_thoughts & 8K) without retired trailing/forced_tool fields', async () => {
+test('global model policy tab renders output/image defaults, dual-mode safety_settings, and 5 forced_tool settings', async () => {
   const policyValues = {
     mp_force_max_output_tokens: { checked: true },
     mp_force_return_thoughts: { checked: true },
@@ -437,10 +437,24 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
     mp_default_thinking_level: { value: '高' },
     mp_default_image_size: { value: '8K' },
     mp_default_response_modalities: { value: '仅图片' },
+    mp_safety_settings_mode: { value: 'merge' },
+    mp_safety_HARM_CATEGORY_HATE_SPEECH: { value: 'OFF' },
+    mp_safety_HARM_CATEGORY_DANGEROUS_CONTENT: { value: 'BLOCK_NONE' },
+    mp_safety_HARM_CATEGORY_SEXUALLY_EXPLICIT: { value: 'OFF' },
+    mp_safety_HARM_CATEGORY_HARASSMENT: { value: 'OFF' },
+    mp_safety_HARM_CATEGORY_JAILBREAK: { value: 'OFF' },
+    mp_forced_tool_name: { value: 'custom_emit_' },
+    mp_forced_tool_random_suffix: { checked: false },
+    mp_forced_tool_prompt_enabled: { checked: true },
+    mp_forced_tool_description: { value: '自定义工具描述' },
+    mp_forced_tool_prompt: { value: '请调用 {{tool_name}}' },
   };
 
-  const h = createHarness({ customElements: policyValues });
+  const h = createHarness();
   await h.ctx.loadModels();
+  for (const [id, patch] of Object.entries(policyValues)) {
+    Object.assign(h.getEl(id), patch);
+  }
 
   const policyHtml = h.getEl('modelsPolicyForm').innerHTML;
   assert.match(policyHtml, /id="mp_force_max_output_tokens"/);
@@ -450,8 +464,17 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
   assert.match(policyHtml, /id="mp_default_image_size"/);
   assert.match(policyHtml, /<option value="8K"/);
   assert.match(policyHtml, /id="mp_default_response_modalities"/);
+  assert.match(policyHtml, /id="mp_safety_settings_mode"/);
+  assert.match(policyHtml, /id="mp_safety_HARM_CATEGORY_HATE_SPEECH"/);
+  assert.match(policyHtml, /id="mp_safety_HARM_CATEGORY_JAILBREAK"/);
+  assert.doesNotMatch(policyHtml, /HARM_CATEGORY_CIVIC_INTEGRITY/, 'deprecated CIVIC_INTEGRITY must not be offered');
+  assert.match(policyHtml, /id="mp_forced_tool_name"/);
+  assert.match(policyHtml, /id="mp_forced_tool_random_suffix"/);
+  assert.match(policyHtml, /id="mp_forced_tool_prompt_enabled"/);
+  assert.match(policyHtml, /id="mp_forced_tool_description"/);
+  assert.match(policyHtml, /id="mp_forced_tool_prompt"/);
   assert.doesNotMatch(policyHtml, /trailing_model_fix/);
-  assert.doesNotMatch(policyHtml, /forced_tool_/);
+  assert.doesNotMatch(policyHtml, /forced_tool_call_mode/, 'retired global forced_tool_call_mode must remain absent');
   assert.doesNotMatch(policyHtml, /id="btnSaveModelPolicy"/, 'policy save is unified into top-right save bar');
 
   const ok = await h.ctx.saveModelPolicy();
@@ -464,6 +487,19 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
     default_thinking_level: '高',
     default_image_size: '8K',
     default_response_modalities: '仅图片',
+    safety_settings_mode: 'merge',
+    safety_settings: {
+      HARM_CATEGORY_HATE_SPEECH: 'OFF',
+      HARM_CATEGORY_DANGEROUS_CONTENT: 'BLOCK_NONE',
+      HARM_CATEGORY_SEXUALLY_EXPLICIT: 'OFF',
+      HARM_CATEGORY_HARASSMENT: 'OFF',
+      HARM_CATEGORY_JAILBREAK: 'OFF',
+    },
+    forced_tool_name: 'custom_emit_',
+    forced_tool_random_suffix: false,
+    forced_tool_prompt_enabled: true,
+    forced_tool_description: '自定义工具描述',
+    forced_tool_prompt: '请调用 {{tool_name}}',
   });
 
   // Empty settings fall back to global defaults: 中 / 4K / 图文
@@ -473,6 +509,7 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
   assert.match(defPolicyHtml, /<option value="中" selected>中<\/option>/);
   assert.match(defPolicyHtml, /<option value="4K" selected>4K<\/option>/);
   assert.match(defPolicyHtml, /<option value="图文" selected>图文<\/option>/);
+  assert.match(defPolicyHtml, /<option value="replace" selected>/);
   assert.equal(await hDefault.ctx.saveModelPolicy(), true);
   assert.deepEqual(hDefault.putSettingsCalls[0], {
     force_max_output_tokens: false,
@@ -481,6 +518,18 @@ test('streamlined global model policy tab renders 5 default keys (incl. force_re
     default_thinking_level: '中',
     default_image_size: '4K',
     default_response_modalities: '图文',
+    safety_settings_mode: 'replace',
+    safety_settings: {
+      HARM_CATEGORY_HATE_SPEECH: 'OFF',
+      HARM_CATEGORY_DANGEROUS_CONTENT: 'OFF',
+      HARM_CATEGORY_SEXUALLY_EXPLICIT: 'OFF',
+      HARM_CATEGORY_HARASSMENT: 'OFF',
+    },
+    forced_tool_name: 'vertex_emit_',
+    forced_tool_random_suffix: true,
+    forced_tool_prompt_enabled: true,
+    forced_tool_description: '把你要对用户说的全部内容原样、完整、逐字地放进 content 字段。不要总结、不要省略、不要改写、不要加任何前后缀或额外说明。content 字段的内容会直接展示给用户，调用之外不要输出任何内容。',
+    forced_tool_prompt: '请只通过工具 {{tool_name}} 回复：把你需要对用户说的全部内容完整放进它的 content 参数，不要在工具调用之外输出任何文字。',
   });
 });
 

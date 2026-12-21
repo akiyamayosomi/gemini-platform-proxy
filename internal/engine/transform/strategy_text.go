@@ -277,6 +277,8 @@ func (s *TextStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg co
 	if req.ForcedToolName != "" {
 		if req.ForcedToolSettings != nil {
 			forcedSettings = *req.ForcedToolSettings
+		} else if cfg != nil {
+			forcedSettings = cfg.ForcedToolSettings()
 		} else {
 			forcedSettings = config.DefaultForcedToolSettings()
 		}
@@ -351,7 +353,7 @@ func (s *TextStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg co
 		SystemInstruction: sysInstruction,
 		Tools:             tools,
 		ToolConfig:        toolConfig,
-		SafetySettings:    BuildSafetySettingsTyped(),
+		SafetySettings:    ResolveSafetySettings(req.SafetySettings, cfg),
 		GenerationConfig:  generation,
 		CachedContent:     req.CachedContent,
 		ServiceTier:       req.ServiceTier,

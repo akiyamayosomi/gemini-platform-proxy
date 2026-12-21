@@ -18,6 +18,9 @@ type ConfigProvider interface {
 	ForceMaxOutputTokens() bool
 	ForceReturnThoughts() bool
 	StripTrailingThoughts() bool
+	SafetySettingsMode() string
+	SafetySettings() map[string]string
+	ForcedToolSettings() ForcedToolSettings
 
 	MaxRequestMB() int
 	WinnerTimeoutSeconds() int
@@ -114,6 +117,19 @@ func (a configAccessor) AdminAPILogEnabled() bool         { return a.load().Admi
 func (a configAccessor) ForceMaxOutputTokens() bool       { return a.load().ForceMaxOutputTokens }
 func (a configAccessor) ForceReturnThoughts() bool        { return a.load().ForceReturnThoughts }
 func (a configAccessor) StripTrailingThoughts() bool      { return a.load().StripTrailingThoughts }
+func (a configAccessor) SafetySettingsMode() string {
+	return NormalizeSafetySettingsMode(a.load().SafetySettingsMode)
+}
+func (a configAccessor) SafetySettings() map[string]string {
+	c := a.load()
+	if c.SafetySettings == nil {
+		return DefaultSafetySettings()
+	}
+	return cloneStringMap(NormalizeSafetySettingsMap(c.SafetySettings))
+}
+func (a configAccessor) ForcedToolSettings() ForcedToolSettings {
+	return ForcedToolSettingsFromConfig(a.load())
+}
 func (a configAccessor) MaxRequestMB() int                { return a.load().MaxRequestMB }
 func (a configAccessor) WinnerTimeoutSeconds() int        { return a.load().WinnerTimeoutSeconds }
 func (a configAccessor) RequestTotalTimeoutSeconds() int  { return a.load().RequestTotalTimeoutSeconds }

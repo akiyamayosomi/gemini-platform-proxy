@@ -75,6 +75,13 @@ var adminSettingSpecs = map[string]settingSpec{
 	"force_max_output_tokens": {kind: 'b'},
 	"force_return_thoughts":   {kind: 'b'},
 	"strip_trailing_thoughts": {kind: 'b'},
+	"safety_settings_mode":    {kind: 's'},
+	"safety_settings":         {kind: 'm'},
+	"forced_tool_name":        {kind: 's'},
+	"forced_tool_random_suffix": {kind: 'b'},
+	"forced_tool_prompt_enabled": {kind: 'b'},
+	"forced_tool_prompt":      {kind: 's'},
+	"forced_tool_description": {kind: 's'},
 	"debug_mode":              {kind: 'b'},
 	"admin_api_log_enabled":   {kind: 'b'},
 	"force_node_ipv6":         {kind: 'b'},
@@ -115,6 +122,7 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 	exchangeSettings := config.Exchange(adm.cfg)
 	race := adm.cfg.ExpressRaceSettings()
 	subSettings := config.Subscription(adm.cfg)
+	forcedTool := adm.cfg.ForcedToolSettings()
 	curAdminPath := strings.TrimPrefix(adminBaseFrom(r), "/")
 	if curAdminPath == "" {
 		curAdminPath = config.AdminPath(adm.cfg)
@@ -136,6 +144,13 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"force_max_output_tokens":            adm.cfg.ForceMaxOutputTokens(),
 		"force_return_thoughts":             adm.cfg.ForceReturnThoughts(),
 		"strip_trailing_thoughts":           adm.cfg.StripTrailingThoughts(),
+		"safety_settings_mode":              adm.cfg.SafetySettingsMode(),
+		"safety_settings":                   adm.cfg.SafetySettings(),
+		"forced_tool_name":                  forcedTool.Name,
+		"forced_tool_random_suffix":         forcedTool.RandomSuffix,
+		"forced_tool_prompt_enabled":        forcedTool.PromptEnabled,
+		"forced_tool_prompt":                forcedTool.Prompt,
+		"forced_tool_description":           forcedTool.Description,
 		"max_concurrent":                     adm.cfg.MaxConcurrent(),
 		"public_pause_when_unfocused":        config.PublicPauseWhenUnfocused(adm.cfg),
 		"subscription_auto_refresh":          subSettings.AutoRefresh,
@@ -260,6 +275,13 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 				return
 			}
 			updates[k] = prices
+		case 'm':
+			safetyMap, err := config.ParseSafetySettingsInput(v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, adminErr(err.Error()))
+				return
+			}
+			updates[k] = safetyMap
 		case 'i':
 			f, ok := v.(float64)
 			if !ok {
@@ -421,6 +443,31 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 			return
 		}
 		updates["bg_size"] = normSize
+	}
+	if rawSafetyMode, ok := updates["safety_settings_mode"].(string); ok {
+		if !config.ValidSafetySettingsMode(rawSafetyMode) {
+			writeJSON(w, http.StatusBadRequest, adminErr("safety_settings_mode 仅支持 replace 或 merge"))
+			return
+		}
+		updates["safety_settings_mode"] = config.NormalizeSafetySettingsMode(rawSafetyMode)
+	}
+	if _, hasFTName := updates["forced_tool_name"]; hasFTName || updates["forced_tool_random_suffix"] != nil {
+		candidate := config.DefaultForcedToolSettings()
+		if adm.cfg != nil {
+			candidate = adm.cfg.ForcedToolSettings()
+		}
+		if rawName, ok := updates["forced_tool_name"].(string); ok {
+			trimmed := strings.TrimSpace(rawName)
+			candidate.Name = trimmed
+			updates["forced_tool_name"] = trimmed
+		}
+		if rnd, ok := updates["forced_tool_random_suffix"].(bool); ok {
+			candidate.RandomSuffix = rnd
+		}
+		if err := config.ValidateForcedToolSettings(candidate); err != nil {
+			writeJSON(w, http.StatusBadRequest, adminErr(err.Error()))
+			return
+		}
 	}
 	if rawPosX, ok := updates["bg_position_x"].(string); ok {
 		normPosX := strings.ToLower(strings.TrimSpace(rawPosX))

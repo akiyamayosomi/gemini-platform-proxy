@@ -84,6 +84,9 @@ func (c *VertexAIClient) retryWithToolSignatures(ctx context.Context, model stri
 		settings := req.ForcedToolSettings
 		if settings == nil {
 			configured := config.DefaultForcedToolSettings()
+			if c.cfg != nil {
+				configured = c.cfg.ForcedToolSettings()
+			}
 			settings = &configured
 		}
 		if instruction, ok := transform.BuildConfiguredControlMessage(req.ForcedToolName, req.Continuation, *settings); ok {

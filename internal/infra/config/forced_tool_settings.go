@@ -33,6 +33,35 @@ func DefaultForcedToolSettings() ForcedToolSettings {
 	}
 }
 
+func ForcedToolSettingsFromConfig(c *AppConfig) ForcedToolSettings {
+	def := DefaultForcedToolSettings()
+	if c == nil {
+		return def
+	}
+	if c.ForcedToolName != nil {
+		if trimmed := *c.ForcedToolName; trimmed != "" {
+			def.Name = trimmed
+		}
+	}
+	if c.ForcedToolRandomSuffix != nil {
+		def.RandomSuffix = *c.ForcedToolRandomSuffix
+	}
+	if c.ForcedToolPromptEnabled != nil {
+		def.PromptEnabled = *c.ForcedToolPromptEnabled
+	}
+	if c.ForcedToolPrompt != nil {
+		def.Prompt = *c.ForcedToolPrompt
+	}
+	if c.ForcedToolDescription != nil {
+		def.Description = *c.ForcedToolDescription
+	}
+	if ValidateForcedToolSettings(def) != nil {
+		def.Name = DefaultForcedToolName
+		def.RandomSuffix = true
+	}
+	return def
+}
+
 func ValidateForcedToolSettings(settings ForcedToolSettings) error {
 	if !forcedToolNamePattern.MatchString(settings.Name) {
 		return fmt.Errorf("工具名须以英文字母或下划线开头，且仅包含英文字母、数字、下划线、点、冒号或连字符")

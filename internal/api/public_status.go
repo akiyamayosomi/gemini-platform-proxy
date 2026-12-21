@@ -494,7 +494,7 @@ func (s *Server) rebuildPublicFullSnapshot(
 		"run_yesterday":      cache.runYesterday,
 		"hourly_success_72h": map[string]any{"timezone": "UTC+8", "hours": hourlySuccessHours, "buckets": cache.hourlySuccess},
 		"leaderboard":        cache.leaderboard,
-		"policy":             map[string]any{"version": s.peer.Version(), "outbound_mode": ps.Mode, "location": ex.Location, "locations": ex.LocationList(), "enabled": ex.Enabled, "retry_interval_seconds": ex.RetryIntervalSeconds, "switch_after_429": ex.SwitchAfter429, "attempt_wait_timeout_seconds": ex.AttemptWaitTimeoutSeconds, "model_queue_timeouts": modelQueueTimeouts, "stream_idle_timeout_seconds": ex.StreamIdleTimeoutSeconds, "response_idle_timeout_seconds": ex.ResponseIdleTimeoutSeconds, "winner_timeout_seconds": cfg.WinnerTimeoutSeconds(), "max_concurrent": cfg.MaxConcurrent(), "thinking_level": cfg.DefaultThinkingLevel(), "tool_name": publicToolLabel()},
+		"policy":             map[string]any{"version": s.peer.Version(), "outbound_mode": ps.Mode, "location": ex.Location, "locations": ex.LocationList(), "enabled": ex.Enabled, "retry_interval_seconds": ex.RetryIntervalSeconds, "switch_after_429": ex.SwitchAfter429, "attempt_wait_timeout_seconds": ex.AttemptWaitTimeoutSeconds, "model_queue_timeouts": modelQueueTimeouts, "stream_idle_timeout_seconds": ex.StreamIdleTimeoutSeconds, "response_idle_timeout_seconds": ex.ResponseIdleTimeoutSeconds, "winner_timeout_seconds": cfg.WinnerTimeoutSeconds(), "max_concurrent": cfg.MaxConcurrent(), "thinking_level": cfg.DefaultThinkingLevel(), "tool_name": publicToolLabel(cfg)},
 		"features": map[string]any{
 			"credentials_page": ps.CredentialsPageEnabled,
 			"personal_stats":   ps.PersonalStatsEnabled,
@@ -912,8 +912,11 @@ func serveBackgroundRequest(w http.ResponseWriter, r *http.Request, cfg config.C
 	http.NotFound(w, r)
 }
 
-func publicToolLabel() string {
+func publicToolLabel(cfg config.ConfigProvider) string {
 	tool := config.DefaultForcedToolSettings()
+	if cfg != nil {
+		tool = cfg.ForcedToolSettings()
+	}
 	if tool.RandomSuffix {
 		return tool.Name + "后附16位随机字符"
 	}

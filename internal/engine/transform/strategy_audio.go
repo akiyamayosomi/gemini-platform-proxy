@@ -88,7 +88,7 @@ func (s *AudioStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 		SystemInstruction: req.SystemInstruction,
 		Tools:             nil, // 语音硬性过滤 Tools
 		ToolConfig:        nil, // 语音硬性过滤 ToolConfig
-		SafetySettings:    BuildSafetySettingsTyped(),
+		SafetySettings:    ResolveSafetySettings(req.SafetySettings, cfg),
 		GenerationConfig:  gc,
 		CachedContent:     req.CachedContent,
 		ServiceTier:       req.ServiceTier,
