@@ -133,9 +133,8 @@ func TestAdminForcedToolSettingsAndDualModeSafetySettings(t *testing.T) {
 		t.Fatalf("replace mode safetySettings = %+v, want %+v", gotSafety1, wantSafety1)
 	}
 
-	// 3. 切换为 merge（覆盖或追加）模式：
-	//    - 客户端的废弃 CIVIC_INTEGRITY 与 IMAGE_HATE 自动剔除；
-	//    - 客户端合法且后台未配置的 JAILBREAK=BLOCK_ONLY_HIGH 予以保留；
+	// 3. 切换为 merge（覆盖或追加）模式（不剔除客户端旧条目）：
+	//    - 客户端自带的 CIVIC_INTEGRITY、IMAGE_HATE、JAILBREAK 全部原样保留；
 	//    - 客户端的 HATE_SPEECH=BLOCK_LOW_AND_ABOVE 被后台的 OFF 覆盖；
 	//    - 客户端未传的 HARASSMENT=BLOCK_NONE 被后台追加！
 	mResp := putAdminSettings(map[string]any{"safety_settings_mode": "merge"})
@@ -159,6 +158,8 @@ func TestAdminForcedToolSettingsAndDualModeSafetySettings(t *testing.T) {
 	ssBytes2, _ := json.Marshal(p2["safetySettings"])
 	_ = json.Unmarshal(ssBytes2, &gotSafety2)
 	wantSafety2 := []transform.SafetySetting{
+		{Category: "HARM_CATEGORY_CIVIC_INTEGRITY", Threshold: "OFF"},
+		{Category: "HARM_CATEGORY_IMAGE_HATE", Threshold: "OFF"},
 		{Category: "HARM_CATEGORY_JAILBREAK", Threshold: "BLOCK_ONLY_HIGH"},
 		{Category: "HARM_CATEGORY_HATE_SPEECH", Threshold: "OFF"},
 		{Category: "HARM_CATEGORY_HARASSMENT", Threshold: "BLOCK_NONE"},

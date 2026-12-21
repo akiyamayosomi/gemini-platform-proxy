@@ -26,7 +26,7 @@ const DEFAULT_FORCED_TOOL_DESCRIPTION = '把你要对用户说的全部内容原
 
 const SAFETY_MODE_OPTIONS = [
   { value: 'replace', label: '完全删除请求自带 safety_settings 并新注入（推荐）' },
-  { value: 'merge', label: '覆盖或追加 safety_settings（自动剔除客户端废弃/无效条目）' },
+  { value: 'merge', label: '覆盖或追加 safety_settings（保留请求自带条目）' },
 ];
 
 const SAFETY_CATEGORY_DEFS = [
@@ -105,7 +105,7 @@ const MODEL_POLICY_FIELDS = [
     defaultVal: 'replace',
     group: 'safety',
     opts: SAFETY_MODE_OPTIONS,
-    desc: '许多客户端默认会附带已废弃的 CIVIC_INTEGRITY 等多余条目。「完全删除并新注入」会清空请求自带项并仅发送下方配置的合法条目；「覆盖或追加」会先过滤掉请求中的废弃/非法条目，再用下方已配置的条目覆盖同名项或追加缺失项。',
+    desc: '「完全删除并新注入」会清空请求自带的所有项，仅发送下方配置的条目；「覆盖或追加」会完整保留请求自带的所有旧条目，仅用下方已配置的条目覆盖同名项或追加缺失项。',
   },
   {
     k: 'forced_tool_name',

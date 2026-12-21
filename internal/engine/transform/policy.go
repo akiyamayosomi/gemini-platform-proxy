@@ -237,8 +237,9 @@ func BuildSafetySettingsTyped() []SafetySetting {
 	return fixedSafetySettings4OFF()
 }
 
-// ResolveSafetySettings 按后台安全设置模式（replace 完全删除请求自带并新注入 / merge 覆盖或追加）生成最终列表。
-// 同时自动剔除客户端误带的已废弃或非法类别（如 HARM_CATEGORY_CIVIC_INTEGRITY、PaLM2 类别或 HARM_CATEGORY_IMAGE_*）及重复项。
+// ResolveSafetySettings 按后台安全设置模式生成最终列表：
+//   - replace：完全删除请求自带 safety_settings，仅注入后台配置的非空条目；
+//   - merge：完整保留请求自带的所有旧条目（不剔除），对同名类别用后台配置覆盖并追加缺失条目。
 func ResolveSafetySettings(inbound []SafetySetting, cfg config.ConfigProvider) []SafetySetting {
 	if cfg == nil {
 		return fixedSafetySettings4OFF()
@@ -259,13 +260,13 @@ func ResolveSafetySettings(inbound []SafetySetting, cfg config.ConfigProvider) [
 		return out
 	}
 
-	// SafetyModeMerge：清理请求自带中的非法/重复类别，再用后台配置的阈值覆盖同名项并追加缺失项。
+	// SafetyModeMerge：完整保留请求自带的所有条目，再用后台配置的阈值覆盖同名项并追加缺失项。
 	out := make([]SafetySetting, 0, len(inbound)+len(config.OrderedSafetyCategories))
-	idxByCat := make(map[string]int, len(config.OrderedSafetyCategories))
+	idxByCat := make(map[string]int, len(inbound)+len(config.OrderedSafetyCategories))
 	for _, item := range inbound {
 		cat := strings.ToUpper(strings.TrimSpace(item.Category))
 		th := strings.ToUpper(strings.TrimSpace(item.Threshold))
-		if !config.ValidSafetyCategory(cat) || th == "" || !config.ValidSafetyThreshold(th) {
+		if cat == "" || th == "" {
 			continue
 		}
 		if existingIdx, exists := idxByCat[cat]; exists {
