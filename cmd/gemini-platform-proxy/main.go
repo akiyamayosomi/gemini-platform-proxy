@@ -38,7 +38,7 @@ import (
 
 var (
 	//nolint:gochecknoglobals // Injected by build script
-	version = "v0.1.0"
+	version = "v0.1.1"
 	//nolint:gochecknoglobals // Injected by build script
 	buildCommit = "unknown"
 	//nolint:gochecknoglobals // Injected by build script

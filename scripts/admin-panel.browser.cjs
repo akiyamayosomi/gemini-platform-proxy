@@ -486,7 +486,7 @@ async function main() {
         await delay(100);
       }
       assert.equal(await evaluate(`document.getElementById('noticeModal').hidden`), true, 'dismissed notice modal must stay hidden without re-opening');
-      assert.equal(await evaluate(`document.getElementById('policy').innerText.includes('v0.1.0')`), true, 'default binary version must be v0.1.0');
+      assert.equal(await evaluate(`document.getElementById('policy').innerText.includes('v0.1.1')`), true, 'default binary version must be v0.1.1');
       await evaluate(`document.getElementById('runScopeYesterday').click()`);
       assert.equal(await evaluate(`document.getElementById('runYesterdayPanel').innerText.includes('昨日战况汇总')`), true, 'PVP /status must show 昨日战况汇总');
       assert.equal(await evaluate(`document.querySelector('h1').textContent.trim()`), 'PVP大厅 · Gemini Platform Proxy', 'external PVP /status must hot-override built-in page');
