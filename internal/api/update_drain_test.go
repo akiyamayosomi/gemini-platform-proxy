@@ -106,8 +106,14 @@ func TestUpdateDrainReturnsExactMessageWithAndWithoutHeartbeat(t *testing.T) {
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(payload), &body); err != nil ||
-			w.Code != wantStatus || body.Error.Code != http.StatusServiceUnavailable || body.Error.Message != updateDrainMessage {
+			w.Code != wantStatus || body.Error.Code != http.StatusServiceUnavailable ||
+			len(strings.Split(body.Error.Message, " | ")) != 3 ||
+			!strings.HasPrefix(body.Error.Message, "HTTP 503 | ") ||
+			!strings.Contains(body.Error.Message, updateDrainMessage) {
 			t.Fatal(w.Code, payload, err)
+		}
+		if !heartbeat && w.Header().Get("Retry-After") != "3" {
+			t.Fatalf("expected Retry-After: 3 on update drain, got %q", w.Header().Get("Retry-After"))
 		}
 	}
 }

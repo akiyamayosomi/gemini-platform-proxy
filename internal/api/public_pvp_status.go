@@ -17,6 +17,8 @@ func publicPVPStatus(a stats.ActiveRequest) string {
 		return "请求取消 (´-ω-`)"
 	case "取消出字":
 		return "出字取消 Σ(ﾟДﾟ)!!"
+	case "请求非法":
+		return "请求非法"
 	}
 	if a.FinishedAt > 0 {
 		if a.Success != nil && *a.Success {

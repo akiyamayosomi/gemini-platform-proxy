@@ -2,9 +2,8 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -50,7 +49,7 @@ func strippedHeaders(src http.Header) http.Header {
 
 func geminiStatusForHTTP(status int) string {
 	switch status {
-	case http.StatusBadRequest, http.StatusMethodNotAllowed:
+	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge:
 		return "INVALID_ARGUMENT"
 	case http.StatusUnauthorized:
 		return "UNAUTHENTICATED"
@@ -60,8 +59,10 @@ func geminiStatusForHTTP(status int) string {
 		return "NOT_FOUND"
 	case http.StatusTooManyRequests:
 		return "RESOURCE_EXHAUSTED"
-	case http.StatusServiceUnavailable:
+	case http.StatusServiceUnavailable, http.StatusBadGateway:
 		return "UNAVAILABLE"
+	case http.StatusGatewayTimeout:
+		return "DEADLINE_EXCEEDED"
 	default:
 		return "INTERNAL"
 	}
@@ -81,8 +82,35 @@ func requestOriginForNotice(r *http.Request) string {
 	return "http://" + host
 }
 
-func legacyCredentialNoticeMessage(r *http.Request) string {
-	return "当前代理密码格式不受支持，请前往 " + requestOriginForNotice(r) + "/credentials 生成新的代理密码后重试。"
+func legacyCredentialSuggestion(r *http.Request) string {
+	return "请前往 " + requestOriginForNotice(r) + "/credentials 生成新的代理密码后重试"
+}
+
+func discordExpressNoticeParts(r *http.Request, ps config.EffectivePublicService, checkErr *discordPassCheckError) (translation, suggestion string) {
+	credURL := discordCredentialsURL(r, ps)
+	if checkErr == nil {
+		return "需要完成 Discord 社区身份验证", "请前往 " + credURL + " 登录后重新生成代理密码后重试"
+	}
+	switch checkErr.ReasonCode {
+	case "banned":
+		return "当前 Discord 账号已被管理员禁用，无法继续使用本公共代理服务", "如有疑问请联系站点管理员处理"
+	case "missing_pass":
+		return "本站点已启用 Discord 社区身份验证，当前代理密码尚未绑定社区通行证", "请前往 " + credURL + " 使用 Discord 完成验证并重新生成代理密码后重试"
+	case "revoked_all":
+		return "管理员已重置全员 Discord 社区通行证，当前代理密码已失效", "请前往 " + credURL + " 重新验证 Discord 并生成新的代理密码后重试"
+	case "revoked":
+		return "当前 Discord 社区通行证已被作废或吊销", "请前往 " + credURL + " 重新验证并生成新的代理密码后重试"
+	case "expired":
+		return "当前 Discord 代理密码有效期已过", "请前往 " + credURL + " 重新登录续期，续期后原有代理密码将继续生效"
+	case "oauth_failed":
+		return "服务端身份状态暂不可用", "请稍后重试；如问题持续出现，请联系站点管理员"
+	default:
+		msg := strings.TrimRight(strings.TrimSpace(checkErr.Message), "。")
+		if msg == "" {
+			msg = "Discord 社区身份验证未通过"
+		}
+		return msg, "请前往 " + credURL + " 重新完成验证并生成代理密码后重试"
+	}
 }
 
 func extractPublicCredentialToken(r *http.Request, keyMgr *APIKeyManager) (token string, status int, message string, legacy bool) {
@@ -133,109 +161,11 @@ func extractPublicCredentialToken(r *http.Request, keyMgr *APIKeyManager) (token
 		return "", http.StatusUnauthorized, "请填写 /credentials 生成的代理密码", false
 	}
 	if !strings.HasPrefix(token, credentialBundlePrefix) {
-		return "", http.StatusUnauthorized, legacyCredentialNoticeMessage(r), true
+		return "", http.StatusUnauthorized, "当前代理密码格式不受支持", true
 	}
 	return token, 0, "", false
 }
 
-func writeLegacyCredentialNotice(w http.ResponseWriter, r *http.Request, isOpenAI, isGeminiStream bool, msg string) {
-	flush := func() {
-		_ = http.NewResponseController(w).Flush()
-	}
-	writeSSEHeaders := func() {
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-	}
-	writeSSEFrame := func(payload any) {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		_, _ = w.Write([]byte("data: "))
-		_, _ = w.Write(b)
-		_, _ = w.Write([]byte("\n\n"))
-		flush()
-	}
-
-	if isOpenAI {
-		var probe struct {
-			Stream bool   `json:"stream"`
-			Model  string `json:"model"`
-		}
-		if r.Body != nil {
-			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&probe)
-		}
-		if probe.Stream {
-			writeSSEHeaders()
-			writeSSEFrame(map[string]any{
-				"id":     "legacy-cred",
-				"object": "chat.completion.chunk",
-				"choices": []map[string]any{{
-					"index": 0,
-					"delta": map[string]any{"role": "assistant", "content": msg},
-				}},
-			})
-			writeSSEFrame(map[string]any{
-				"error": map[string]any{
-					"message": msg,
-					"type":    "invalid_request_error",
-					"code":    "legacy_credential_bundle",
-				},
-			})
-			_, _ = w.Write([]byte("data: [DONE]\n\n"))
-			flush()
-			return
-		}
-		stop := "stop"
-		writeJSON(w, http.StatusOK, transform.OpenAIChatResponse{
-			ID:      "legacy-cred",
-			Object:  transform.OpenAIObjectComplete,
-			Created: time.Now().Unix(),
-			Model:   probe.Model,
-			Choices: []transform.OpenAIChoice{{
-				Index:        0,
-				Message:      &transform.OpenAIMessage{Role: "assistant", Content: msg},
-				FinishReason: &stop,
-			}},
-		})
-		return
-	}
-
-	if isGeminiStream {
-		writeSSEHeaders()
-		writeSSEFrame(map[string]any{
-			"candidates": []map[string]any{{
-				"content": map[string]any{
-					"role":  "model",
-					"parts": []map[string]any{{"text": msg}},
-				},
-				"index": 0,
-			}},
-		})
-		writeSSEFrame(map[string]any{
-			"error": map[string]any{
-				"code":    http.StatusUnauthorized,
-				"message": msg,
-				"status":  "UNAUTHENTICATED",
-			},
-		})
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"candidates": []map[string]any{{
-			"content": map[string]any{
-				"role":  "model",
-				"parts": []map[string]any{{"text": msg}},
-			},
-			"finishReason": "STOP",
-			"index":        0,
-		}},
-	})
-}
 func parsePublicQueueTimeout(value string) (time.Duration, bool) {
 	raw, present := strings.CutPrefix(strings.ToLower(value), "cs")
 	seconds, err := strconv.ParseUint(raw, 10, 64)
@@ -254,12 +184,19 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 		parts, private = s.publicRacePath(r.URL.Path)
 	}
 	if parts == nil {
-		s.gemini.geminiError(w, http.StatusNotFound, "请求路径不受支持，请使用 /express/{yes|no}/.../v1beta/models 或 /express/{yes|no}/.../v1/chat/completions 端点", "NOT_FOUND")
+		s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "公共代理路径不受支持")
+		writeStructuredLocalError(
+			w, r, errorProtoGemini, http.StatusNotFound, "not_found", "",
+			"请求路径不受支持",
+			"请使用 /express/{yes|no}/.../v1beta/models 或 /express/{yes|no}/.../v1/chat/completions 端点",
+			0, false,
+		)
 		return
 	}
 	ps := s.mw.cfg.PublicService()
 	if !private && !ps.Enabled {
-		writeJSON(w, http.StatusNotFound, adminErr("not found"))
+		s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "公共服务未启用")
+		writeNotFoundError(w, r)
 		return
 	}
 
@@ -268,33 +205,87 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	isModelInfo := parts[3] != "" && parts[4] == "" && !isOpenAI
 	isCountTokens := parts[4] == "countTokens"
 	isGenerate := isOpenAI || parts[4] == "generateContent" || parts[4] == "streamGenerateContent"
-	fail := func(status int, message string) {
-		if isOpenAI {
-			if status == http.StatusForbidden {
-				writeJSON(w, status, transform.OpenAIErrorResponse{
-					Error: transform.OpenAIErrorDetail{
-						Message: message,
-						Type:    transform.OpenAIErrTypeInvalidRequest,
-						Code:    "insufficient_key_scope",
-					},
-				})
-				return
-			}
-			s.openai.openaiError(w, status, message, "", "")
-			return
-		}
-		s.gemini.geminiError(w, status, message, geminiStatusForHTTP(status))
+	proto := errorProtoGemini
+	if isOpenAI {
+		proto = errorProtoOpenAI
 	}
+
+	adjust := parts[1] != "no"
+	var level string
+	var queueTimeout time.Duration
+	var hasQueueTimeout bool
+	var hasPriorityOverride bool
+	priorityEnabled := true
+	takeoverRequested := false
+	for segment := range strings.SplitSeq(parts[2], "/") {
+		switch strings.ToLower(strings.TrimSpace(segment)) {
+		case "":
+			continue
+		case "priority-yes":
+			priorityEnabled = true
+			hasPriorityOverride = true
+			continue
+		case "priority-no":
+			priorityEnabled = false
+			hasPriorityOverride = true
+			continue
+		case "takeover-mode":
+			takeoverRequested = true
+			continue
+		}
+		if thinking := parsePublicThinking(segment); thinking != "" {
+			level = thinking
+		} else if timeout, ok := parsePublicQueueTimeout(segment); ok {
+			queueTimeout, hasQueueTimeout = timeout, true
+		}
+	}
+	// /express/no（adjust=false）严格屏蔽接管模式与全部新增策略（含聊天回复改写）。
+	takeoverActive := adjust && takeoverRequested
+
+	rc := errorRenderContext{
+		Proto:        proto,
+		IsGenerate:   r.Method == http.MethodPost && isGenerate,
+		IsStream:     !isOpenAI && parts[4] == "streamGenerateContent",
+		Model:        parts[3],
+		NoChatReply:  !adjust,
+		TakeoverMode: takeoverActive,
+		MaskProjects: false,
+		Cfg:          s.mw.cfg,
+	}
+	r = r.WithContext(withErrorRenderContext(r.Context(), rc))
+
+	fail := func(status int, errCode, message, suggestion string, retryAfter int) {
+		if errCode == "" {
+			errCode = defaultErrorCodeForHTTP(status)
+		}
+		if suggestion == "" {
+			_, suggestion = defaultTranslationAndSuggestion(status)
+		}
+		writeStructuredLocalError(w, r, proto, status, errCode, "", message, suggestion, retryAfter, false)
+	}
+
 	token, authStatus, authMessage, isLegacyCred := extractPublicCredentialToken(r, s.mw.keys)
 	if authStatus != 0 {
-		if isLegacyCred && r.Method == http.MethodPost && isGenerate {
-			writeLegacyCredentialNotice(w, r, isOpenAI, parts[4] == "streamGenerateContent", authMessage)
+		if isLegacyCred {
+			s.recordGatewayBlock(r, db.GatewayBlockCatAuth, "legacy_credential_bundle", http.StatusUnauthorized, "当前代理密码格式不受支持")
+			writeStructuredLocalError(
+				w, r, proto, http.StatusUnauthorized, "legacy_credential_bundle", "",
+				"当前代理密码格式不受支持",
+				legacyCredentialSuggestion(r),
+				0, true,
+			)
 			return
 		}
-		if authStatus == http.StatusUnauthorized {
-			writeAuthError(w, r, authMessage)
-		} else {
-			fail(authStatus, authMessage)
+		switch authStatus {
+		case http.StatusForbidden:
+			s.recordGatewayBlock(r, db.GatewayBlockCatAuth, "insufficient_key_scope", http.StatusForbidden, authMessage)
+			fail(http.StatusForbidden, "insufficient_key_scope", authMessage, "请前往 /credentials 生成公共代理密码，或改用个人服务入口", 0)
+		case http.StatusUnauthorized:
+			s.recordGatewayBlock(r, db.GatewayBlockCatAuth, "invalid_api_key", http.StatusUnauthorized, authMessage)
+			writeAuthErrorWithOptions(w, r, "invalid_api_key", authMessage, "请前往 "+requestOriginForNotice(r)+"/credentials 生成有效代理密码并在请求头填写", false)
+		default:
+			s.recordGatewayBlock(r, db.GatewayBlockCatAuth, "invalid_auth_header", authStatus, authMessage)
+			fail(authStatus, "invalid_request_error", authMessage, "请仅通过单一鉴权方式传递一致的代理密码", 0)
 		}
 		return
 	}
@@ -304,13 +295,90 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	bundle, err := openCredentialBundle(ps.PrivateKey, token)
 	if err != nil {
 		if errors.Is(err, errCredentialBundleAuth) {
-			writeAuthError(w, r, err.Error())
+			s.recordGatewayBlock(original, db.GatewayBlockCatAuth, "credential_decrypt_failed", http.StatusUnauthorized, "凭据包解密失败")
+			writeStructuredLocalError(
+				w, r, proto, http.StatusUnauthorized, "credential_decrypt_failed", "",
+				"凭据包解密失败，可能使用了错误的站点公钥或服务端已轮换密钥",
+				"请前往 "+requestOriginForNotice(original)+"/credentials 重新生成代理密码后重试",
+				0, true,
+			)
 		} else {
-			fail(http.StatusBadRequest, err.Error())
+			s.recordGatewayBlock(original, db.GatewayBlockCatAuth, "invalid_credential_bundle", http.StatusBadRequest, err.Error())
+			fail(http.StatusBadRequest, "invalid_credential_bundle", err.Error(), "请检查凭据包内容后前往 /credentials 重新生成", 0)
 		}
 		return
 	}
 	authName := "public-arena"
+	apiProtoLabel := "Gemini"
+	if isOpenAI {
+		apiProtoLabel = "OpenAI"
+	}
+	var discordUserID string
+	var discordProjectIDs []string
+	recordPublicIntercept := func(baseCtx context.Context, rawModel string, status int, reason string) {
+		ictx := baseCtx
+		if ictx == nil {
+			ictx = r.Context()
+		}
+		if keyNameFromContext(ictx) == "" {
+			ictx = context.WithValue(ictx, reqKeyNameKey{}, authName)
+		}
+		if headerUseIDFromContext(ictx) == "" && len(bundle.Accounts) > 0 {
+			ictx = context.WithValue(ictx, reqHeaderIDKey{}, bundle.Accounts[0].ProjectID)
+		}
+		if discordUserID != "" && discordUserIDFromContext(ictx) == "" {
+			ictx = withDiscordUserID(ictx, discordUserID)
+		}
+		ictx = withAPIProtocol(ictx, apiProtoLabel)
+		var resolvedModel *transform.ResolvedModel
+		if strings.TrimSpace(rawModel) != "" {
+			resolvedModel = transform.ResolveModel(rawModel, s.mw.cfg)
+		}
+		s.gemini.recordLocalIntercept(ictx, rawModel, resolvedModel, nil, status, reason, !isOpenAI && parts[4] == "streamGenerateContent", apiProtoLabel)
+	}
+	if !private && ps.DiscordAuth.Enabled && s.discordAuth != nil {
+		verified, passErr := s.discordAuth.verifyPassLocal(r.Context(), bundle.DiscordPass, ps.DiscordAuth)
+		if passErr != nil {
+			httpStatus := passErr.HTTPStatus
+			if httpStatus == 0 {
+				httpStatus = http.StatusUnauthorized
+			}
+			errCode := "discord_auth_required"
+			if passErr.ReasonCode != "" {
+				errCode = "discord_auth_" + passErr.ReasonCode
+			}
+			tr, sg := discordExpressNoticeParts(original, ps, passErr)
+			if httpStatus != http.StatusServiceUnavailable {
+				s.recordGatewayBlock(original, db.GatewayBlockCatDiscord, errCode, httpStatus, tr)
+			}
+			// 服务端 DB 503 故障绝不归入 auth_chat_reply 引导范围。
+			authGuide := httpStatus != http.StatusServiceUnavailable
+			writeStructuredLocalError(w, r, proto, httpStatus, errCode, "", tr, sg, 0, authGuide)
+			return
+		}
+		discordUserID = verified.UserID
+		discordProjectIDs = uniqueBundleProjectIDs(bundle.Accounts)
+		// 只读预检项目数上限（reserve=false），避免后续 503/429/非生成请求污染用户关联项目计数。
+		allowed, _, projErr := s.discordAuth.checkProjectsAllowed(
+			r.Context(),
+			discordUserID,
+			discordProjectIDs,
+			ps.DiscordAuth.MaxProjectsPerUser,
+			false,
+		)
+		if projErr != nil {
+			fail(http.StatusServiceUnavailable, "service_unavailable", "服务端身份状态暂不可用", "请稍后重试", 0)
+			return
+		}
+		if !allowed {
+			reason := fmt.Sprintf("当前 Discord 账号关联的 Project ID 数量已超过上限（最多 %d 个）", ps.DiscordAuth.MaxProjectsPerUser)
+			recordPublicIntercept(r.Context(), parts[3], http.StatusForbidden, reason)
+			fail(http.StatusForbidden, "discord_project_limit_exceeded",
+				reason,
+				"请精简凭据包中的项目数量或联系管理员处理", 0)
+			return
+		}
+	}
 	if r.Method == http.MethodPost && isGenerate {
 		captured, diagnostic := diagnostics.Attach(original)
 		r = r.WithContext(captured.Context())
@@ -320,7 +388,7 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 			w = writer
 		}
 		defer func() {
-			entry, abnormal := diagnostic.Failure(writer.status, original.Context().Err())
+			entry, abnormal := diagnostic.Failure(writer.effectiveStatus(), original.Context().Err())
 			if abnormal {
 				stats.RecordFailureDiagnostic(db.HTTPLogRecord{
 					TS: time.Now().Unix(), RequestID: vertex.RequestIDFromContext(original.Context()),
@@ -333,36 +401,14 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	}
 	pool := s.activePublicPool(ps)
 	if pool == nil || (!private && (!ps.ExpressGatewayEnabled || !s.mw.cfg.ExpressSettings().Enabled)) {
-		fail(503, "公共代理入口已关闭")
+		fail(http.StatusServiceUnavailable, "gateway_disabled", "公共代理入口已关闭", "请稍后再试或联系站点管理员", 0)
 		return
-	}
-	adjust := parts[1] != "no"
-	var level string
-	var queueTimeout time.Duration
-	var hasQueueTimeout bool
-	priorityEnabled := true
-	for segment := range strings.SplitSeq(parts[2], "/") {
-		switch strings.ToLower(strings.TrimSpace(segment)) {
-		case "":
-			continue
-		case "priority-yes":
-			priorityEnabled = true
-			continue
-		case "priority-no":
-			priorityEnabled = false
-			continue
-		}
-		if thinking := parsePublicThinking(segment); thinking != "" {
-			level = thinking
-		} else if timeout, ok := parsePublicQueueTimeout(segment); ok {
-			queueTimeout, hasQueueTimeout = timeout, true
-		}
 	}
 	normPath := normalizePublicAPIPath(r.URL.Path)
 	if isModelList {
 		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", "GET")
-			fail(405, "仅支持 GET 请求")
+			s.recordGatewayBlockNoise(r, "method_not_allowed", http.StatusMethodNotAllowed, "模型列表仅允许 GET")
+			writeMethodNotAllowedError(w, proto, http.MethodGet)
 			return
 		}
 		writeModelsList(w, s.mw.cfg, adjust, strings.HasSuffix(normPath, "/v1/models"))
@@ -370,22 +416,22 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	}
 	if isModelInfo {
 		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", "GET")
-			fail(405, "仅支持 GET 请求")
+			s.recordGatewayBlockNoise(r, "method_not_allowed", http.StatusMethodNotAllowed, "模型详情仅允许 GET")
+			writeMethodNotAllowedError(w, proto, http.MethodGet)
 			return
 		}
 		writeModelInfo(w, s.mw.cfg, parts[3], adjust, strings.Contains(normPath, "/v1/models/"))
 		return
 	}
 	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		fail(405, "仅支持 POST 请求")
+		s.recordGatewayBlockNoise(r, "method_not_allowed", http.StatusMethodNotAllowed, "生成接口仅允许 POST")
+		writeMethodNotAllowedError(w, proto, http.MethodPost)
 		return
 	}
 	if isCountTokens {
 		resolvedCount := transform.ResolveModel(parts[3], s.mw.cfg)
 		if err := validateResolvedModelVariants(resolvedCount, adjust); err != nil {
-			fail(400, err.Error())
+			fail(http.StatusBadRequest, "invalid_request_error", err.Error(), "请核对模型名称与当前入口变体支持范围", 0)
 			return
 		}
 		body, _, ok := s.gemini.readGeminiBody(w, r)
@@ -398,20 +444,75 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	updateCtx, release, admitted := s.update.admit(r.Context())
 	if !admitted {
 		if isOpenAI {
-			s.openai.writeVertexError(w, r.Context(), updateDrainError())
+			s.openai.writeVertexErrorWithRequest(w, r.Context(), r, updateDrainError())
 		} else {
 			writeGeminiError(w, r.Context(), updateDrainError())
 		}
 		return
 	}
 	defer release()
+	// 入口可用且排干放行后再占单用户并发槽，占槽成功后原子登记关联项目并异步打点。
+	reqBaseCtx := updateCtx
+	if !private && ps.DiscordAuth.Enabled && s.discordAuth != nil && discordUserID != "" {
+		releaseSlot, ok := s.discordAuth.acquireConcurrent(discordUserID, ps.DiscordAuth.MaxConcurrentPerUser)
+		if !ok {
+			reason := fmt.Sprintf("当前 Discord 账号并发请求数已达上限（最多 %d 路并发）", ps.DiscordAuth.MaxConcurrentPerUser)
+			recordPublicIntercept(r.Context(), parts[3], http.StatusTooManyRequests, reason)
+			fail(http.StatusTooManyRequests, "discord_concurrent_limit_exceeded",
+				reason,
+				"请等待已有请求完成后重试", 2)
+			return
+		}
+		defer releaseSlot()
+		allowed, hasNewProj, projErr := s.discordAuth.checkProjectsAllowed(
+			r.Context(),
+			discordUserID,
+			discordProjectIDs,
+			ps.DiscordAuth.MaxProjectsPerUser,
+			true,
+		)
+		if projErr != nil {
+			fail(http.StatusServiceUnavailable, "service_unavailable", "服务端身份状态暂不可用", "请稍后重试", 0)
+			return
+		}
+		if !allowed {
+			reason := fmt.Sprintf("当前 Discord 账号关联的 Project ID 数量已超过上限（最多 %d 个）", ps.DiscordAuth.MaxProjectsPerUser)
+			recordPublicIntercept(r.Context(), parts[3], http.StatusForbidden, reason)
+			fail(http.StatusForbidden, "discord_project_limit_exceeded",
+				reason,
+				"请精简凭据包中的项目数量或联系管理员处理", 0)
+			return
+		}
+		var cancelDiscordReq context.CancelFunc
+		reqBaseCtx, cancelDiscordReq = context.WithCancel(updateCtx)
+		defer cancelDiscordReq()
+		unregisterCancel := s.discordAuth.registerInflightCancel(discordUserID, cancelDiscordReq)
+		defer unregisterCancel()
+		s.discordAuth.recordActivityAsync(discordUserID, discordProjectIDs, hasNewProj)
+	}
 	accounts := make([]vertex.PublicAccount, len(bundle.Accounts))
 	for i, a := range bundle.Accounts {
 		accounts[i] = vertex.PublicAccount{ProjectID: a.ProjectID, Key: a.Key}
 	}
-	rotCtx := vertex.WithPublicProjectRotation(updateCtx, ps.ProjectRotation)
+	rotCtx := vertex.WithPublicProjectRotation(reqBaseCtx, ps.ProjectRotation)
 	ctx, closeAccounts := vertex.WithPublicAccounts(rotCtx, accounts, adjust, pool, s.mw.cfg.ExpressSettings().LocationList())
 	defer closeAccounts()
+	if takeoverActive {
+		effPolicy := config.TakeoverRequestPolicy(s.mw.cfg)
+		ctx = config.WithContextRequestPolicy(ctx, effPolicy)
+		if !hasPriorityOverride {
+			switch effPolicy.PriorityHeadersMode {
+			case config.PriorityHeadersForceOn:
+				priorityEnabled = true
+			case config.PriorityHeadersForceOff:
+				priorityEnabled = false
+			}
+		}
+		if !hasQueueTimeout && effPolicy.QueueTimeoutSeconds > 0 {
+			queueTimeout = config.Duration(effPolicy.QueueTimeoutSeconds, time.Second)
+			hasQueueTimeout = true
+		}
+	}
 	ctx = express.WithPriorityHeaders(ctx, priorityEnabled)
 	if hasQueueTimeout {
 		ctx = vertex.WithExpressQueueTimeout(ctx, queueTimeout)
@@ -429,13 +530,15 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx = context.WithValue(ctx, reqKeyNameKey{}, authName)
 	ctx = context.WithValue(ctx, reqHeaderIDKey{}, accounts[0].ProjectID)
+	ctx = withDiscordUserID(ctx, discordUserID)
 	if isOpenAI {
 		s.openai.handleChatCompletions(w, r.WithContext(ctx))
 		return
 	}
 	ctx, err = preparePublicModel(ctx, parts[3], s.mw.cfg)
 	if err != nil {
-		fail(400, err.Error())
+		recordPublicIntercept(ctx, parts[3], http.StatusBadRequest, err.Error())
+		fail(http.StatusBadRequest, "invalid_request_error", err.Error(), "请核对模型名称与参数配置后重试", 0)
 		return
 	}
 	r = r.WithContext(ctx)
@@ -447,8 +550,9 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 }
 
 func preparePublicModel(ctx context.Context, model string, cfg config.ConfigProvider) (context.Context, error) {
+	effCfg := config.ProviderForContext(ctx, cfg)
 	race := vertex.PublicRaceFrom(ctx)
-	resolved := transform.ResolveModel(model, cfg)
+	resolved := transform.ResolveModel(model, effCfg)
 	if err := validateResolvedModelVariants(resolved, race.Adjust); err != nil {
 		return ctx, err
 	}
@@ -456,17 +560,23 @@ func preparePublicModel(ctx context.Context, model string, cfg config.ConfigProv
 		ctx = context.WithValue(ctx, publicSearchKey{}, resolved)
 	}
 	if level, _ := ctx.Value(publicThinkingKey{}).(string); race.Adjust && level != "" {
-		if err := transform.ValidateExplicitThinkingLevel(resolved.ActualModel, level); err != nil {
-			return ctx, err
+		if config.RequestPolicyFrom(effCfg).UnsupportedThinkingPolicy == config.UnsupportedThinkingError {
+			if err := transform.ValidateExplicitThinkingLevel(resolved.ActualModel, level); err != nil {
+				return ctx, err
+			}
 		}
 	}
 	return ctx, nil
 }
 
 func resolveRequestModel(ctx context.Context, model string, cfg config.ConfigProvider) *transform.ResolvedModel {
-	resolved, _ := ctx.Value(publicSearchKey{}).(*transform.ResolvedModel)
-	if resolved == nil {
-		resolved = transform.ResolveModel(model, cfg)
+	effCfg := config.ProviderForContext(ctx, cfg)
+	var resolved *transform.ResolvedModel
+	if cached, _ := ctx.Value(publicSearchKey{}).(*transform.ResolvedModel); cached != nil {
+		cp := *cached
+		resolved = &cp
+	} else {
+		resolved = transform.ResolveModel(model, effCfg)
 	}
 	if p := vertex.PublicRaceFrom(ctx); p != nil && !p.Adjust {
 		resolved.Strategy = transform.PassthroughStrategy{ModelStrategy: resolved.Strategy}

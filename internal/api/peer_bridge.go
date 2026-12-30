@@ -891,6 +891,68 @@ func (pb *PeerBridge) StopRequest(reqID string) bool {
 	return stopped
 }
 
+// StopRequestsByDiscordUser 中止指定 Discord 用户在本地及排干旧槽位中的全部在途请求。
+func (pb *PeerBridge) StopRequestsByDiscordUser(discordUserID string) int {
+	uid := strings.TrimSpace(discordUserID)
+	if uid == "" {
+		return 0
+	}
+	stopped := stats.CancelReqsByDiscordUser(uid)
+	stopped += pb.stopPeerMatchingRequests(func(a stats.ActiveRequest) bool {
+		return a.FinishedAt == 0 && a.DiscordUserID == uid
+	})
+	return stopped
+}
+
+// StopAllDiscordRequests 中止本地及排干旧槽位中所有带 Discord 用户归属的在途请求。
+func (pb *PeerBridge) StopAllDiscordRequests() int {
+	stopped := stats.CancelAllDiscordReqs()
+	stopped += pb.stopPeerMatchingRequests(func(a stats.ActiveRequest) bool {
+		return a.FinishedAt == 0 && a.DiscordUserID != ""
+	})
+	return stopped
+}
+
+// StopRequestsByIPMatcher 中止本地及排干旧槽位中所有来源 IP 命中 match 的在途请求。
+func (pb *PeerBridge) StopRequestsByIPMatcher(match func(ip string) bool) int {
+	if match == nil {
+		return 0
+	}
+	stopped := stats.CancelReqsByIPMatcher(match)
+	stopped += pb.stopPeerMatchingRequests(func(a stats.ActiveRequest) bool {
+		return a.FinishedAt == 0 && a.ClientIP != "" && match(a.ClientIP)
+	})
+	return stopped
+}
+
+func (pb *PeerBridge) stopPeerMatchingRequests(match func(stats.ActiveRequest) bool) int {
+	if pb == nil {
+		return 0
+	}
+	peerURL := pb.DrainingPeer()
+	if peerURL == "" {
+		return 0
+	}
+	snap, err := pb.fetchPeerStateOnce(peerURL)
+	if err != nil || snap == nil {
+		return 0
+	}
+	stopped := 0
+	for _, a := range snap.Active {
+		if a.ReqID == "" || !match(a) {
+			continue
+		}
+		if ok, fErr := pb.forwardStopToPeer(peerURL, a.ReqID); fErr == nil && ok {
+			stopped++
+		}
+	}
+	if stopped > 0 {
+		pb.resetPeerCache()
+		pb.notifyStateChange()
+	}
+	return stopped
+}
+
 func (pb *PeerBridge) forwardStopToPeer(peerURL, reqID string) (bool, error) {
 	tok, err := pb.internalToken()
 	if err != nil {

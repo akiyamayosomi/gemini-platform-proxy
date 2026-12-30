@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"runtime/debug"
@@ -12,12 +13,14 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/transform"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/vertex"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 )
 
 type middleware struct {
-	adminBase string
-	cfg       config.ConfigProvider
-	keys      *APIKeyManager
+	adminBase     string
+	cfg           config.ConfigProvider
+	keys          *APIKeyManager
+	gatewayBlocks *gatewayBlockRecorder
 
 	// sem 是全局最大并发信号量；cfg.MaxConcurrent()<=0 时保持 nil（不限制）。
 	// 懒初始化并在配置热重载时重建（仅当并发上限变化）。
@@ -58,22 +61,29 @@ func (m *middleware) withConcurrencyLimit(next http.Handler) http.Handler {
 		}
 		t.Stop()
 		if !acquired {
-			w.Header().Set("Retry-After", "1")
-			// 按请求路径返回对应协议格式的 429 响应。
-			if isOpenAIPath(r.URL.Path) {
-				writeJSON(w, http.StatusTooManyRequests, transform.OpenAIErrorResponse{
-					Error: transform.OpenAIErrorDetail{
-						Message: "并发请求过多，请稍后重试",
-						Type:    transform.OpenAIErrTypeRateLimit,
-						Code:    "rate_limit_exceeded",
-					},
-				})
-				return
+			if m.gatewayBlocks != nil && r.Context().Err() == nil {
+				m.gatewayBlocks.Record(
+					r,
+					db.GatewayBlockCatRateLimit,
+					"concurrency_limit_exceeded",
+					http.StatusTooManyRequests,
+					fmt.Sprintf("全局并发超限（上限 %d）", limit),
+				)
 			}
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
-				"code": 429, "message": "并发请求过多，请稍后重试",
-				"status": "RESOURCE_EXHAUSTED",
-			}})
+			rc := inferErrorRenderContext(r, m.cfg)
+			errCtx := withErrorRenderContext(r.Context(), rc)
+			writeStructuredLocalError(
+				w,
+				r.WithContext(errCtx),
+				rc.Proto,
+				http.StatusTooManyRequests,
+				"concurrency_limit_exceeded",
+				"",
+				"当前服务并发请求过多，暂时无法接入新请求",
+				"请按 Retry-After 提示稍作等待后重试，或适当降低并发请求数",
+				1,
+				false,
+			)
 			return
 		}
 		defer func() { <-sem }()
@@ -83,8 +93,16 @@ func (m *middleware) withConcurrencyLimit(next http.Handler) http.Handler {
 
 type statusWriter struct {
 	http.ResponseWriter
-	status      int
-	wroteHeader bool
+	status        int
+	logicalStatus int
+	wroteHeader   bool
+}
+
+func (w *statusWriter) effectiveStatus() int {
+	if w.logicalStatus >= 400 {
+		return w.logicalStatus
+	}
+	return w.status
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -110,15 +128,63 @@ func (w *statusWriter) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
+type recoverTrackingWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *recoverTrackingWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *recoverTrackingWriter) Write(b []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *recoverTrackingWriter) Flush() {
+	_ = w.FlushError()
+}
+
+func (w *recoverTrackingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *recoverTrackingWriter) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
 func (m *middleware) withRecover(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := &recoverTrackingWriter{ResponseWriter: w}
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Printf("[Server] panic recovered: %v\n%s", rec, debug.Stack())
-				writeGeminiError(w, r.Context(), vertex.NewInternalError("服务内部错误，请稍后重试", nil))
+				if m.isManagementPath(r.URL.Path) {
+					if !rw.wroteHeader {
+						_ = writeJSON(rw, http.StatusInternalServerError, adminErr("服务内部错误，请稍后重试"))
+					}
+					return
+				}
+				rc := inferErrorRenderContext(r, m.cfg)
+				spec := proxyError{
+					HTTPStatus:   http.StatusInternalServerError,
+					ErrorCode:    "internal_error",
+					OpenAIType:   transform.OpenAIErrTypeServer,
+					GeminiStatus: vertex.StatusInternal,
+					Translation:  "服务端处理请求时发生内部异常",
+					Suggestion:   "请稍后重试；如问题持续出现，请联系站点管理员并提供请求 ID",
+				}
+				if !rw.wroteHeader {
+					errCtx := withErrorRenderContext(r.Context(), rc)
+					writeProxyError(rw, errCtx, r.WithContext(errCtx), rc.Proto, spec)
+					return
+				}
+				if strings.Contains(strings.ToLower(rw.Header().Get("Content-Type")), "text/event-stream") {
+					writeSSEErrorFrame(rw, rc.Proto, spec)
+				}
 			}
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(rw, r)
 	})
 }
 
@@ -177,6 +243,11 @@ func (m *middleware) withMetrics(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, reqStartKey{}, time.Now())
 		ctx = context.WithValue(ctx, reqKeyNameKey{}, m.keyNameFor(rawKey))
 		ctx = context.WithValue(ctx, reqHeaderIDKey{}, strings.TrimSpace(r.Header.Get("X-User-Id")))
+		if clientIPFromContext(ctx) == "" {
+			if clientIP := requestClientIP(r); clientIP != "" {
+				ctx = withRequestClientIP(ctx, clientIP)
+			}
+		}
 		start := time.Now()
 		next.ServeHTTP(sw, r.WithContext(ctx))
 		elapsed := time.Since(start)
@@ -195,21 +266,17 @@ func (m *middleware) keyNameFor(key string) string {
 	return ""
 }
 
-// writeAuthError 按请求路径所属协议（OpenAI 或 Gemini）返回对应格式的 401 响应。
+// writeAuthError 按请求路径所属协议（OpenAI 或 Gemini）与生效错误模式返回统一 401 响应。
 func writeAuthError(w http.ResponseWriter, r *http.Request, msg string) {
-	if isOpenAIPath(r.URL.Path) {
-		writeJSON(w, http.StatusUnauthorized, transform.OpenAIErrorResponse{
-			Error: transform.OpenAIErrorDetail{
-				Message: msg,
-				Type:    transform.OpenAIErrTypeInvalidRequest,
-				Code:    "invalid_api_key",
-			},
-		})
-		return
+	writeAuthErrorWithOptions(w, r, "invalid_api_key", msg, "请检查请求头中的 API 密钥或代理密码是否正确并重新提交", false)
+}
+
+func writeAuthErrorWithOptions(w http.ResponseWriter, r *http.Request, errCode, translation, suggestion string, authGuide bool) {
+	proto := errorProtoGemini
+	if r != nil && r.URL != nil {
+		proto = errorProtocolForPath(normalizePublicAPIPath(r.URL.Path))
 	}
-	writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{
-		"code": 401, "message": msg, "status": "UNAUTHENTICATED",
-	}})
+	writeStructuredLocalError(w, r, proto, http.StatusUnauthorized, errCode, "", translation, suggestion, 0, authGuide)
 }
 
 // isOpenAIPath 判断路径是否为 OpenAI Chat Completions 端点。

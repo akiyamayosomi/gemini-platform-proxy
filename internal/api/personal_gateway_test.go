@@ -555,9 +555,234 @@ func TestPersonalGatewayEndToEndAndSecurityIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusNotFound {
-				t.Fatalf("personal_gateway_enabled=false GET %s = %d, want 404", p, resp.StatusCode)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("personal_gateway_enabled=false GET %s = %d, want 404", p, resp.StatusCode)
+		}
+	}
+}
+
+func TestPersonalGatewayFailureDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	const inboundPersonalKey = "sk-personal-diag-secret-key-9988"
+	const hostedGoogleKey = "AIzaSyHostedPersonalSecretKey7766"
+
+	cfg := config.DefaultConfig()
+	cfg.AdminPath = privateTestName
+	cfg.AdminPassword = "test-admin-pw"
+	cfg.PublicService.Enabled = config.BoolPtr(false)
+	cfg.PersonalGatewayEnabled = config.BoolPtr(true)
+	cfg.ExpressRaceMode = "direct"
+	cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{
+		ID:        "acc-diag-1",
+		Name:      "诊断主号",
+		ProjectID: "my-personal-diag-proj",
+		APIKey:    hostedGoogleKey,
+	}}
+	cfgBytes, _ := json.MarshalIndent(cfg, "", "  ")
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GPP_CONFIG", cfgPath)
+	config.InvalidateCache()
+	t.Cleanup(config.InvalidateCache)
+
+	keysPath := filepath.Join(dir, "api_keys.txt")
+	if err := os.WriteFile(keysPath, []byte("owner:"+inboundPersonalKey+":personal\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GPP_API_KEYS", keysPath)
+	keys := NewAPIKeyManager()
+	keys.LoadKeys()
+
+	database, err := db.Open(filepath.Join(dir, "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	exitMgr, entryMgr, irCache := assembleDomainManagers(database)
+	usageStore := db.NewUsageStore(database)
+	httpLogStore := db.NewHTTPLogStore(database)
+	stats.Init(usageStore)
+	t.Cleanup(stats.Close)
+	stats.InitHTTPLog(httpLogStore)
+	t.Cleanup(stats.CloseHTTPLog)
+
+	var mu sync.Mutex
+	var upstreamSawInboundSecret bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		if strings.Contains(r.Header.Get("Authorization"), inboundPersonalKey) ||
+			strings.Contains(r.URL.RawQuery, inboundPersonalKey) ||
+			r.Header.Get("X-Goog-Api-Key") == inboundPersonalKey {
+			upstreamSawInboundSecret = true
+		}
+		mu.Unlock()
+		if strings.Contains(string(rawBody), "trigger-fail") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"personal upstream failed with key %s"}}`, hostedGoogleKey)
+			return
+		}
+		if strings.Contains(r.URL.Path, ":streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok-stream"}]},"finishReason":"STOP"}]}`+"\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer upstream.Close()
+
+	provider := config.GetProvider()
+	vc := vertex.NewVertexAIClient(provider, transport.NewNetworkClient(nil), exitMgr)
+	directSvc := express.New(express.Options{
+		Direct:   true,
+		Endpoint: upstream.URL + "/v1/publishers/google/models/",
+		Settings: func() config.ExpressSettings { return config.ExpressRaceUpstreamSettings(provider) },
+	})
+	defer directSvc.Close()
+	vc.SetExpressRaceOpeners(directSvc, directSvc)
+
+	srv := NewServer(ServerDeps{
+		VC:      vc,
+		Keys:    keys,
+		Cfg:     provider,
+		Exit:    exitMgr,
+		Entry:   entryMgr,
+		IR:      irCache,
+		Stats:   usageStore,
+		HTTPLog: httpLogStore,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, urlStr string, headers map[string]string, body string, wantStatus int) (string, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, urlStr, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s %s status=%d, want %d, body=%s", method, urlStr, resp.StatusCode, wantStatus, raw)
+		}
+		return resp.Header.Get("X-Request-Id"), string(raw)
+	}
+
+	// 1. 鉴权失败（401）与成功请求（200）都不应写入失败诊断。
+	doReq(http.MethodPost, ts.URL+"/v1/chat/completions", map[string]string{"Authorization": "Bearer sk-wrong"}, `{"model":"gemini-4-argon","messages":[{"role":"user","content":"hi"}]}`, http.StatusUnauthorized)
+	doReq(http.MethodPost, ts.URL+"/v1/chat/completions", map[string]string{"Authorization": "Bearer " + inboundPersonalKey}, `{"model":"gemini-4-argon","messages":[{"role":"user","content":"normal-ok"}]}`, http.StatusOK)
+
+	// 2. OpenAI /v1/chat/completions 上游 400 失败 -> 写入诊断并脱敏入站密钥、上游密钥与聊天内容。
+	openaiFailID, openaiErrBody := doReq(
+		http.MethodPost,
+		ts.URL+"/v1/chat/completions",
+		map[string]string{"Authorization": "Bearer " + inboundPersonalKey},
+		`{"model":"gemini-4-argon","messages":[{"role":"user","content":"trigger-fail-private-openai-prompt"}]}`,
+		http.StatusBadRequest,
+	)
+	if openaiFailID == "" || !strings.Contains(openaiErrBody, `"error"`) {
+		t.Fatalf("unexpected openai error response: id=%q body=%s", openaiFailID, openaiErrBody)
+	}
+
+	// 3. Gemini :generateContent (?key=) 上游 400 失败 -> 写入诊断并脱敏 query key。
+	gemFailID, gemErrBody := doReq(
+		http.MethodPost,
+		ts.URL+"/v1beta/models/gemini-4-argon:generateContent?key="+inboundPersonalKey,
+		nil,
+		`{"contents":[{"role":"user","parts":[{"text":"trigger-fail-private-gemini-prompt"}]}]}`,
+		http.StatusBadRequest,
+	)
+	if gemFailID == "" || !strings.Contains(gemErrBody, `"error"`) {
+		t.Fatalf("unexpected gemini generate error response: id=%q body=%s", gemFailID, gemErrBody)
+	}
+
+	// 4. Gemini :streamGenerateContent (X-Goog-Api-Key) 上游 400 失败 -> 写入诊断并脱敏请求头。
+	streamFailID, _ := doReq(
+		http.MethodPost,
+		ts.URL+"/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse",
+		map[string]string{"X-Goog-Api-Key": inboundPersonalKey},
+		`{"contents":[{"role":"user","parts":[{"text":"trigger-fail-private-stream-prompt"}]}]}`,
+		http.StatusBadRequest,
+	)
+	if streamFailID == "" {
+		t.Fatal("missing X-Request-Id for streamGenerateContent")
+	}
+
+	// 5. 绕过 withMetrics 直接调用 handlePersonalGateway 时，仍应自动注入 RequestID 并记录失败诊断。
+	directReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{invalid json`))
+	directReq.Header.Set("Authorization", "Bearer "+inboundPersonalKey)
+	directRec := httptest.NewRecorder()
+	srv.handlePersonalGateway(directRec, directReq)
+	directFailID := directRec.Header().Get("X-Request-Id")
+	if directRec.Code != http.StatusBadRequest || directFailID == "" {
+		t.Fatalf("direct handlePersonalGateway status=%d reqID=%q", directRec.Code, directFailID)
+	}
+
+	// 刷新异步日志队列后断言诊断表记录。
+	stats.CloseHTTPLog()
+
+	mu.Lock()
+	leakedToUpstream := upstreamSawInboundSecret
+	mu.Unlock()
+	if leakedToUpstream {
+		t.Fatal("inbound personal key leaked to upstream")
+	}
+
+	page, err := httpLogStore.History(1, 20, db.HTTPLogFilter{Scope: db.FailureDiagnosticScope})
+	if err != nil {
+		t.Fatalf("query failure diagnostics: %v", err)
+	}
+	if page.Total != 4 {
+		t.Fatalf("failure diagnostic total=%d, want 4", page.Total)
+	}
+	byReqID := make(map[string]db.HTTPLogRecord, len(page.Items))
+	for _, rec := range page.Items {
+		byReqID[rec.RequestID] = rec
+		combined := rec.FinalURL + rec.RequestHeaders + rec.RequestBody + rec.ResponseBody
+		for _, secret := range []string{
+			inboundPersonalKey,
+			hostedGoogleKey,
+			"trigger-fail-private-openai-prompt",
+			"trigger-fail-private-gemini-prompt",
+			"trigger-fail-private-stream-prompt",
+		} {
+			if strings.Contains(combined, secret) {
+				t.Fatalf("diagnostic %q leaked sensitive text %q", rec.RequestID, secret)
 			}
 		}
+	}
+
+	for _, id := range []string{openaiFailID, gemFailID, streamFailID} {
+		rec, ok := byReqID[id]
+		if !ok {
+			t.Fatalf("missing diagnostic entry for reqID=%q", id)
+		}
+		if rec.StatusCode != http.StatusBadRequest ||
+			!strings.Contains(rec.ResponseBody, `"attempt_count":1`) ||
+			!strings.Contains(rec.RequestBody, `[聊天内容已脱敏]`) {
+			t.Fatalf("incomplete diagnostic entry for %q: %+v", id, rec)
+		}
+	}
+	if !strings.Contains(byReqID[gemFailID].RequestHeaders, `"key":"[已脱敏]"`) {
+		t.Fatalf("gemini query key not redacted in diagnostic headers: %s", byReqID[gemFailID].RequestHeaders)
+	}
+	if !strings.Contains(byReqID[openaiFailID].RequestHeaders, `"Authorization":"[已脱敏]"`) {
+		t.Fatalf("openai Authorization header not redacted in diagnostic headers: %s", byReqID[openaiFailID].RequestHeaders)
+	}
+	if _, ok := byReqID[directFailID]; !ok {
+		t.Fatalf("missing diagnostic entry for direct call reqID=%q", directFailID)
+	}
 }

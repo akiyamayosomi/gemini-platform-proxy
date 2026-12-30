@@ -16,6 +16,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 func (s *Server) publicStatusJSON(activeOnly ...bool) []byte {
@@ -83,7 +84,11 @@ func TestPublicStatusFiltersAtServerAndNeverExposesIdentityOrAdminPath(t *testin
 		t.Fatal("unselected fields were returned", active, history)
 	}
 	for _, row := range active {
-		if len(row) != 2 || row["model"] != nil {
+		k, ok := row["_k"].(string)
+		if !ok || len(k) != 12 || k != row["id"] {
+			t.Fatal("missing or invalid anonymous internal key _k", row)
+		}
+		if len(row) != 3 || row["model"] != nil {
 			t.Fatal("unselected active fields returned", row)
 		}
 	}
@@ -173,7 +178,7 @@ func TestPublicStatusAllFieldsAreSelectableAndRevocationIsImmediate(t *testing.T
 	for _, a := range data.Active {
 		if a["request_id"] == "chosen-active" {
 			found = true
-			if len(a) != len(all(true)) || a["express_project"] != "chosen-effective" || a["node_rate_limits"] != float64(2) {
+			if k, ok := a["_k"].(string); !ok || len(k) != 12 || len(a) != len(all(true))+1 || a["express_project"] != "chosen-effective" || a["node_rate_limits"] != float64(2) {
 				t.Fatal(a)
 			}
 		}
@@ -301,8 +306,8 @@ func TestPublicAssetCachingUsesOnlyCurrentVersionedStaticURLs(t *testing.T) {
 	if w := fetch("/status/background.jpg?v=old"); w.Code != http.StatusNotFound || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("stale background URL accepted", w.Code, w.Header())
 	}
-	if w := fetch("/status/data?part=active"); w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("live statistics became cacheable")
+	if w := fetch("/status/data?part=active"); w.Header().Get("Cache-Control") != publicStatusCacheControl || w.Header().Get("ETag") == "" || w.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatal("unexpected live statistics caching headers", w.Header())
 	}
 }
 
@@ -878,6 +883,41 @@ func TestPublicLeaderboardUsesRequestedMetrics(t *testing.T) {
 			}
 		}
 	}
+	// rate_limits 榜仅统计 Total429 > 0 的选手（other/cheap 等 0 次 429 选手不入榜）
+	rlRows := boards["rate_limits"].([]map[string]any)
+	for _, r := range rlRows {
+		if r["total_429"].(int64) <= 0 {
+			t.Fatalf("rate_limits board must exclude players with total_429 == 0: %+v", rlRows)
+		}
+	}
+	// 前 10 名支持（共 12 名选手时输出 10 名）
+	var many []db.PublicPlayerStats
+	for i := 1; i <= 12; i++ {
+		many = append(many, db.PublicPlayerStats{
+			RawUser:      fmt.Sprintf("p%02d", i),
+			Requests:     int64(20 - i),
+			Success:      int64(20 - i),
+			Total429:     int64(12 - i), // p12 有 0 次 429，应被过滤
+			MaxSingle429: int64(12 - i),
+			MinFirstMs:   int64(i * 100),
+			MaxSuccessMs: int64((20 - i) * 1000),
+			HasCostUSD:   true,
+			CostUSD:      float64(20 - i),
+		})
+	}
+	boards10 := buildPublicLeaderboard(many, true, "", []byte("test"), nil)
+	if got := len(boards10["winners"].([]map[string]any)); got != 10 {
+		t.Fatalf("expected top 10 winners, got %d", got)
+	}
+	rl10 := boards10["rate_limits"].([]map[string]any)
+	if len(rl10) != 10 {
+		t.Fatalf("expected top 10 rate_limits (out of 11 with >0 429), got %d", len(rl10))
+	}
+	for _, r := range rl10 {
+		if r["total_429"].(int64) <= 0 {
+			t.Fatalf("zero 429 player leaked into top 10 rate_limits: %+v", r)
+		}
+	}
 }
 
 func TestPublicStatusHourlySuccess72hWindowCacheAndActiveIsolation(t *testing.T) {
@@ -919,17 +959,22 @@ func TestPublicStatusHourlySuccess72hWindowCacheAndActiveIsolation(t *testing.T)
 	}
 
 	var full struct {
-		Hourly struct {
-			Timezone string                        `json:"timezone"`
-			Hours    int                           `json:"hours"`
-			Buckets  []db.PublicHourlySuccessPoint `json:"buckets"`
+		Timezone      string `json:"timezone"`
+		TimezoneLabel string `json:"timezone_label"`
+		Hourly        struct {
+			Timezone      string                        `json:"timezone"`
+			TimezoneLabel string                        `json:"timezone_label"`
+			Hours         int                           `json:"hours"`
+			Buckets       []db.PublicHourlySuccessPoint `json:"buckets"`
 		} `json:"hourly_success_72h"`
 	}
 	if err := json.Unmarshal(app.publicStatusPageJSON(false, 1, 20), &full); err != nil {
 		t.Fatal(err)
 	}
-	if full.Hourly.Timezone != "UTC+8" || full.Hourly.Hours != 72 || len(full.Hourly.Buckets) != 72 {
-		t.Fatalf("unexpected hourly payload meta: %+v (len=%d)", full.Hourly, len(full.Hourly.Buckets))
+	if full.Timezone != "Asia/Shanghai" || full.TimezoneLabel != "UTC+8" ||
+		full.Hourly.Timezone != "Asia/Shanghai" || full.Hourly.TimezoneLabel != "UTC+8" ||
+		full.Hourly.Hours != 72 || len(full.Hourly.Buckets) != 72 {
+		t.Fatalf("unexpected hourly payload meta: tz=%q/%q hourly=%+v (len=%d)", full.Timezone, full.TimezoneLabel, full.Hourly, len(full.Hourly.Buckets))
 	}
 	b := full.Hourly.Buckets
 	if b[0].Hour != startHour || b[0].Requests != 1 || b[0].Success != 1 {
@@ -1107,5 +1152,347 @@ func TestPublicStatusRunYesterdayWindowAndPersonalIsolation(t *testing.T) {
 	}
 	if payload.RunToday.Since != dayStart*1000 || payload.RunToday.Requests != 1 || payload.RunToday.Success != 1 || payload.RunToday.Tokens != 100 {
 		t.Fatalf("unexpected run_today: %+v", payload.RunToday)
+	}
+}
+
+func TestPublicStatusSanitizeReturnToAndAppearanceFields(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", "/status"},
+		{"/status", "/status"},
+		{"/credentials", "/credentials"},
+		{"  /credentials  ", "/credentials"},
+		{"https://evil.example/credentials", "/status"},
+		{"//evil.example", "/status"},
+		{"/admin", "/status"},
+	} {
+		if got := sanitizeStatusPageReturnTo(tc.in); got != tc.want {
+			t.Fatalf("sanitizeStatusPageReturnTo(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	app := publicAppearance(config.StaticProvider(cfg))
+	for _, key := range []string{
+		"bg_focus_x", "bg_focus_y", "mobile_bg_custom", "mobile_bg_size",
+		"mobile_bg_focus_x", "mobile_bg_focus_y", "mobile_bg_zoom",
+		"mobile_bg_offset_x", "mobile_bg_offset_y",
+	} {
+		if _, ok := app[key]; !ok {
+			t.Fatalf("publicAppearance missing extra appearance field %q", key)
+		}
+	}
+}
+
+// TestPublicStatusNeverExposesClientIP 隐私硬红线回归测试：
+// 即使启用了全部公开字段并在数据库/在途快照中写入真实 client_ip，公开 /status/data 响应绝不泄露任何客户端 IP。
+func TestPublicStatusNeverExposesClientIP(t *testing.T) {
+	allFields := func(active bool) []string {
+		out := []string{}
+		for _, f := range config.PublicFieldCatalog(active) {
+			out = append(out, f.ID)
+		}
+		return out
+	}
+	fx := newTestServerCustomMock(t, func(http.ResponseWriter, *http.Request) {}, func(c *config.AppConfig) {
+		c.PublicService.Enabled = config.BoolPtr(true)
+		c.PublicService.StatusPageEnabled = config.BoolPtr(true)
+		active := allFields(true)
+		history := allFields(false)
+		c.PublicActiveFields = &active
+		c.PublicHistoryFields = &history
+	})
+
+	database, err := db.Open(filepath.Join(t.TempDir(), "public-ip-privacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = database.Close() }()
+	store := db.NewUsageStore(database)
+
+	const (
+		secretIPv4 = "203.0.113.244"
+		secretIPv6 = "2001:db8::cafe:beef"
+	)
+	if err := store.Insert(db.UsageRecord{
+		TS:         time.Now().Unix(),
+		ReqID:      "public-privacy-hist",
+		Model:      "gemini-2.5-pro",
+		UseID:      "proj-public-1",
+		ClientIP:   secretIPv4,
+		Success:    true,
+		StatusCode: 200,
+		TotalMs:    1200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stats.Close()
+	if err := stats.Init(store); err != nil {
+		t.Fatal(err)
+	}
+	defer stats.Close()
+
+	stats.StartReq("public-privacy-live", "gemini-2.5-pro", "proj-public-1", "key-pub", true)
+	defer stats.StopReq("public-privacy-live")
+	stats.SetReqClientIP("public-privacy-live", secretIPv6)
+
+	app := NewServer(ServerDeps{VC: fx.vc, Cfg: config.GetProvider(), Keys: fx.keys, Stats: store})
+	srv := httptest.NewServer(app.Handler())
+	defer srv.Close()
+
+	for _, endpoint := range []string{
+		"/status/data",
+		"/status/data?part=active",
+		"/status/data?fields=client_ip",
+	} {
+		resp, err := http.Get(srv.URL + endpoint)
+		if err != nil {
+			t.Fatalf("GET %s: %v", endpoint, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", endpoint, resp.StatusCode, string(raw))
+		}
+		bodyText := string(raw)
+		if strings.Contains(bodyText, secretIPv4) || strings.Contains(bodyText, secretIPv6) || strings.Contains(bodyText, `"client_ip"`) {
+			t.Fatalf("GET %s leaked client_ip in public response: %s", endpoint, bodyText)
+		}
+	}
+
+	// 尝试将 client_ip 加入公开字段白名单必须被后台设置接口拒绝。
+	for _, settingKey := range []string{"public_active_fields", "public_history_fields"} {
+		w := httptest.NewRecorder()
+		app.admin.adminPutSettings(w, httptest.NewRequest(http.MethodPut, "/api/admin/settings",
+			strings.NewReader(`{"settings":{"`+settingKey+`":["client_ip"]}}`)))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s accepted client_ip: status=%d body=%s", settingKey, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestPublicStatusCredentialsAndPersonalDynamicTimezone(t *testing.T) {
+	t.Cleanup(func() { _, _, _ = tz.Set(tz.DefaultTimezone) })
+	if _, _, err := tz.Set("Asia/Tokyo"); err != nil {
+		t.Fatal(err)
+	}
+	fx := newTestServerCustomMock(t, func(http.ResponseWriter, *http.Request) {}, func(c *config.AppConfig) {
+		c.PublicService.Enabled = config.BoolPtr(true)
+		c.PublicService.StatusPageEnabled = config.BoolPtr(true)
+		c.PublicService.PersonalStatsEnabled = config.BoolPtr(true)
+		c.PublicService.CredentialsPageEnabled = config.BoolPtr(true)
+	})
+	store, err := db.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	app := NewServer(ServerDeps{VC: fx.vc, Cfg: config.GetProvider(), Keys: fx.keys, Stats: store})
+	handler := app.Handler()
+
+	// 1. /status/data 返回动态 timezone / timezone_label 及 hourly_success_72h
+	wData := httptest.NewRecorder()
+	handler.ServeHTTP(wData, httptest.NewRequest(http.MethodGet, "/status/data", nil))
+	if wData.Code != http.StatusOK {
+		t.Fatalf("/status/data status=%d", wData.Code)
+	}
+	var statusData struct {
+		Timezone      string `json:"timezone"`
+		TimezoneLabel string `json:"timezone_label"`
+		Hourly        struct {
+			Timezone      string `json:"timezone"`
+			TimezoneLabel string `json:"timezone_label"`
+		} `json:"hourly_success_72h"`
+	}
+	if err := json.Unmarshal(wData.Body.Bytes(), &statusData); err != nil {
+		t.Fatal(err)
+	}
+	if statusData.Timezone != "Asia/Tokyo" || statusData.TimezoneLabel != "UTC+9" ||
+		statusData.Hourly.Timezone != "Asia/Tokyo" || statusData.Hourly.TimezoneLabel != "UTC+9" {
+		t.Fatalf("/status/data dynamic timezone mismatch: %+v", statusData)
+	}
+
+	// 2. /status SSR gate 与 /credentials SSR appearance、/auth/discord/me 均携带动态时区
+	wStatusPage := httptest.NewRecorder()
+	handler.ServeHTTP(wStatusPage, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if wStatusPage.Code != http.StatusOK || !strings.Contains(wStatusPage.Body.String(), `"timezone":"Asia/Tokyo"`) || !strings.Contains(wStatusPage.Body.String(), `"timezone_label":"UTC+9"`) {
+		t.Fatalf("/status SSR missing dynamic timezone: status=%d", wStatusPage.Code)
+	}
+
+	wCredPage := httptest.NewRecorder()
+	handler.ServeHTTP(wCredPage, httptest.NewRequest(http.MethodGet, "/credentials", nil))
+	if wCredPage.Code != http.StatusOK || !strings.Contains(wCredPage.Body.String(), `"timezone":"Asia/Tokyo"`) || !strings.Contains(wCredPage.Body.String(), `"timezone_label":"UTC+9"`) {
+		t.Fatalf("/credentials SSR missing dynamic timezone: status=%d", wCredPage.Code)
+	}
+
+	wMe := httptest.NewRecorder()
+	handler.ServeHTTP(wMe, httptest.NewRequest(http.MethodGet, "/auth/discord/me", nil))
+	if wMe.Code != http.StatusOK || !strings.Contains(wMe.Body.String(), `"timezone":"Asia/Tokyo"`) || !strings.Contains(wMe.Body.String(), `"timezone_label":"UTC+9"`) {
+		t.Fatalf("/auth/discord/me missing dynamic timezone: status=%d body=%s", wMe.Code, wMe.Body.String())
+	}
+
+	// 3. /status/personal 携带动态时区
+	wPersonal := httptest.NewRecorder()
+	handler.ServeHTTP(wPersonal, httptest.NewRequest(http.MethodPost, "/status/personal", strings.NewReader(`{"queries":["proj-tz"],"range":"today"}`)))
+	if wPersonal.Code != http.StatusOK || !strings.Contains(wPersonal.Body.String(), `"timezone":"Asia/Tokyo"`) || !strings.Contains(wPersonal.Body.String(), `"timezone_label":"UTC+9"`) {
+		t.Fatalf("/status/personal missing dynamic timezone: status=%d body=%s", wPersonal.Code, wPersonal.Body.String())
+	}
+
+	// 4. 在 5s 缓存窗口内直接切换 tz.Set("UTC")，不手动失效缓存，/status/data 缓存 key 含 tz.Name() 必须立刻返回 UTC
+	if _, _, err := tz.Set("UTC"); err != nil {
+		t.Fatal(err)
+	}
+	wDataUTC := httptest.NewRecorder()
+	handler.ServeHTTP(wDataUTC, httptest.NewRequest(http.MethodGet, "/status/data", nil))
+	var statusUTC struct {
+		Timezone      string `json:"timezone"`
+		TimezoneLabel string `json:"timezone_label"`
+		Hourly        struct {
+			Timezone      string `json:"timezone"`
+			TimezoneLabel string `json:"timezone_label"`
+		} `json:"hourly_success_72h"`
+	}
+	if err := json.Unmarshal(wDataUTC.Body.Bytes(), &statusUTC); err != nil {
+		t.Fatal(err)
+	}
+	if statusUTC.Timezone != "UTC" || statusUTC.TimezoneLabel != "UTC" ||
+		statusUTC.Hourly.Timezone != "UTC" || statusUTC.Hourly.TimezoneLabel != "UTC" {
+		t.Fatalf("/status/data cache key did not reflect tz hot-switch: %+v", statusUTC)
+	}
+}
+
+func TestPublicBattleYesterdayBoundaryAcrossDST(t *testing.T) {
+	t.Cleanup(func() { _, _, _ = tz.Set(tz.DefaultTimezone) })
+
+	cases := []struct {
+		name           string
+		tzName         string
+		now            func(loc *time.Location) time.Time
+		wantToday      func(loc *time.Location) time.Time
+		wantYesterday  func(loc *time.Location) time.Time
+		wantSpanSecond int64
+	}{
+		{
+			name:   "America/New_York 春季前拨 23 小时切换日（08:00 后）",
+			tzName: "America/New_York",
+			now: func(loc *time.Location) time.Time {
+				return time.Date(2026, 3, 8, 10, 0, 0, 0, loc)
+			},
+			wantToday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 3, 8, 8, 0, 0, 0, loc)
+			},
+			wantYesterday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 3, 7, 8, 0, 0, 0, loc)
+			},
+			wantSpanSecond: 23 * 3600,
+		},
+		{
+			name:   "America/New_York 秋季回拨 25 小时切换日（08:00 后）",
+			tzName: "America/New_York",
+			now: func(loc *time.Location) time.Time {
+				return time.Date(2026, 11, 1, 10, 0, 0, 0, loc)
+			},
+			wantToday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 11, 1, 8, 0, 0, 0, loc)
+			},
+			wantYesterday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 10, 31, 8, 0, 0, 0, loc)
+			},
+			wantSpanSecond: 25 * 3600,
+		},
+		{
+			name:   "Europe/London 春季前拨 23 小时切换日（08:00 前归属前一日）",
+			tzName: "Europe/London",
+			now: func(loc *time.Location) time.Time {
+				return time.Date(2026, 3, 30, 7, 30, 0, 0, loc)
+			},
+			wantToday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 3, 29, 8, 0, 0, 0, loc)
+			},
+			wantYesterday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 3, 28, 8, 0, 0, 0, loc)
+			},
+			wantSpanSecond: 23 * 3600,
+		},
+		{
+			name:   "Europe/London 秋季回拨 25 小时切换日（08:00 后）",
+			tzName: "Europe/London",
+			now: func(loc *time.Location) time.Time {
+				return time.Date(2026, 10, 25, 9, 0, 0, 0, loc)
+			},
+			wantToday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 10, 25, 8, 0, 0, 0, loc)
+			},
+			wantYesterday: func(loc *time.Location) time.Time {
+				return time.Date(2026, 10, 24, 8, 0, 0, 0, loc)
+			},
+			wantSpanSecond: 25 * 3600,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, _, err := tz.Set(tc.tzName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := tc.now(loc)
+			wantToday := tc.wantToday(loc)
+			wantYest := tc.wantYesterday(loc)
+
+			gotToday := publicBattleDayStart(now)
+			gotYest := publicBattleYesterdayStart(now)
+			if !gotToday.Equal(wantToday) || !gotYest.Equal(wantYest) {
+				t.Fatalf("battle day start mismatch: today=%v (want %v) yesterday=%v (want %v)",
+					gotToday, wantToday, gotYest, wantYest)
+			}
+			if span := gotToday.Unix() - gotYest.Unix(); span != tc.wantSpanSecond {
+				t.Fatalf("DST yesterday span=%ds, want %ds", span, tc.wantSpanSecond)
+			}
+
+			rk, fromTS, toTS, errMsg := parsePersonalRange("yesterday", now)
+			if errMsg != "" || rk != "yesterday" || fromTS != wantYest.Unix() || toTS != wantToday.Unix() {
+				t.Fatalf("parsePersonalRange(yesterday) mismatch: rk=%q from=%d(want %d) to=%d(want %d) err=%q",
+					rk, fromTS, wantYest.Unix(), toTS, wantToday.Unix(), errMsg)
+			}
+
+			// 验证 rebuildPublicSummarySlot 精确按 yesterdayStart..dayStart 聚合，且 run_yesterday.since == yesterdayStart*1000
+			store, err := db.NewMemoryStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			// 前日边界前 1 秒不计入昨日；昨日起点与昨日终点前 1 秒计入昨日；今日起点计入今日
+			for _, rec := range []db.UsageRecord{
+				{TS: wantYest.Unix() - 1, ReqID: "dst-prev", Model: "gemini-4-argon", Success: true, StatusCode: 200},
+				{TS: wantYest.Unix(), ReqID: "dst-y1", Model: "gemini-4-argon", Success: true, StatusCode: 200},
+				{TS: wantToday.Unix() - 1, ReqID: "dst-y2", Model: "gemini-4-argon", Success: true, StatusCode: 200},
+				{TS: wantToday.Unix(), ReqID: "dst-t1", Model: "gemini-4-argon", Success: true, StatusCode: 200},
+			} {
+				if err := store.Insert(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := config.DefaultConfig()
+			cfg.PublicService.Enabled = config.BoolPtr(true)
+			app := NewServer(ServerDeps{Cfg: config.StaticProvider(cfg), Stats: store})
+			ps := app.mw.cfg.PublicService()
+			ex := config.PublicExpressSettings(app.mw.cfg)
+			slot, _ := app.rebuildPublicSummarySlot(
+				1, 20, nil, "k", "full-dst", "", false, "",
+				wantToday.Unix(), wantYest.Unix(), (now.Unix()/3600)*3600,
+				store.StatsRevision(), ps, ex, "", nil, tc.tzName, tz.OffsetLabel(now),
+			)
+			if slot == nil || app.status.runYesterday.Since != wantYest.Unix()*1000 ||
+				app.status.runYesterday.Requests != 2 || app.status.runToday.Requests != 1 {
+				t.Fatalf("rebuildPublicSummarySlot DST summary mismatch: yest=%+v today=%+v",
+					app.status.runYesterday, app.status.runToday)
+			}
+		})
 	}
 }

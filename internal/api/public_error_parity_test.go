@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,8 +76,37 @@ func TestPublicHTTPAndEmbeddedErrorPolicyParity(t *testing.T) {
 						if calls.Load() != 2 || resp.StatusCode != 200 || !strings.Contains(string(raw), "parity success") {
 							t.Fatalf("HTTP %d, calls=%d, body=%s", resp.StatusCode, calls.Load(), raw)
 						}
-					} else if calls.Load() != 1 || resp.StatusCode != tc.status || strings.TrimSpace(string(raw)) != tc.body {
-						t.Fatalf("HTTP %d, calls=%d, body=%s", resp.StatusCode, calls.Load(), raw)
+					} else {
+						if calls.Load() != 1 || resp.StatusCode != tc.status {
+							t.Fatalf("HTTP %d, calls=%d, body=%s", resp.StatusCode, calls.Load(), raw)
+						}
+						var got struct {
+							Error struct {
+								Code    int    `json:"code"`
+								Status  string `json:"status"`
+								Message string `json:"message"`
+								Details []any  `json:"details"`
+							} `json:"error"`
+						}
+						var want struct {
+							Error struct {
+								Status  string `json:"status"`
+								Message string `json:"message"`
+								Details []any  `json:"details"`
+							} `json:"error"`
+						}
+						if err := json.Unmarshal(raw, &got); err != nil || json.Unmarshal([]byte(tc.body), &want) != nil {
+							t.Fatalf("invalid JSON error envelope: err=%v body=%s", err, raw)
+						}
+						parts := strings.Split(got.Error.Message, " | ")
+						if got.Error.Code != tc.status || got.Error.Status != want.Error.Status || len(parts) != 4 ||
+							!strings.HasPrefix(parts[0], fmt.Sprintf("HTTP %d", tc.status)) ||
+							!strings.Contains(parts[3], want.Error.Message) {
+							t.Fatalf("expected 4-part unified error with upstream passthrough, got: %s", raw)
+						}
+						if len(want.Error.Details) > 0 && len(got.Error.Details) != len(want.Error.Details) {
+							t.Fatalf("expected preserved Google details (%d), got %v in %s", len(want.Error.Details), got.Error.Details, raw)
+						}
 					}
 				})
 			}

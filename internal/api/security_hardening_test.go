@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -462,4 +463,133 @@ func TestMiscHardening_VX1Redaction_LoopbackStrict_InitialPW_AndConcurrentStatus
 		}()
 	}
 	wg.Wait()
+}
+
+func TestAdminClientIP_LoopbackTrustAndSpoofDefense(t *testing.T) {
+	// 1. 回环地址信任合法 X-Real-IP（去除空白、方括号与端口），非法值安全回退。
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xRealIP    string
+		want       string
+	}{
+		{"loopback_v4_trust_v4", "127.0.0.1:12345", "198.51.100.7", "198.51.100.7"},
+		{"loopback_v4_trust_v4_with_port_and_spaces", "127.0.0.1:12345", "  198.51.100.8:443  ", "198.51.100.8"},
+		{"loopback_v6_trust_v6_with_port", "[::1]:54321", " [2001:db8::9]:8443 ", "2001:db8::9"},
+		{"loopback_v6_trust_plain_v6", "[::1]:54321", "2001:db8::a", "2001:db8::a"},
+		{"loopback_v4mapped_trust", "[::ffff:127.0.0.1]:8080", "198.51.100.9", "198.51.100.9"},
+		{"loopback_invalid_header_fallback", "127.0.0.1:12345", "not-an-ip", "127.0.0.1"},
+		{"loopback_multi_value_header_fallback", "127.0.0.1:12345", "198.51.100.7, 198.51.100.8", "127.0.0.1"},
+		{"loopback_empty_header_fallback", "[::1]:54321", "   ", "::1"},
+		{"non_loopback_v4_reject_spoof", "203.0.113.55:12345", "198.51.100.7", "203.0.113.55"},
+		{"non_loopback_v6_reject_spoof", "[2001:db8::5]:12345", "198.51.100.7", "2001:db8::5"},
+		{"private_lan_reject_spoof", "10.0.0.5:9000", "198.51.100.7", "10.0.0.5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/admin/api/check-auth", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xRealIP != "" {
+				req.Header.Set("X-Real-IP", tc.xRealIP)
+			}
+			if got := adminClientIP(req); got != tc.want {
+				t.Fatalf("adminClientIP(remote=%q, xRealIP=%q) = %q, want %q", tc.remoteAddr, tc.xRealIP, got, tc.want)
+			}
+		})
+	}
+
+	// 2. peer_bridge 内部对等校验不受影响：即使来自回环，携带 X-Real-IP 仍必须被 isDirectLoopback 拒绝。
+	peerReq := httptest.NewRequest(http.MethodGet, internalPeerHealthPath, nil)
+	peerReq.RemoteAddr = "127.0.0.1:54321"
+	peerReq.Header.Set("X-Real-IP", "198.51.100.7")
+	if isDirectLoopback(peerReq) {
+		t.Fatal("isDirectLoopback must still reject requests carrying X-Real-IP")
+	}
+
+	// 3. 登录限流与日志输出在回环反代下使用真实 IP，在非回环直连下拒绝伪造头绕过。
+	fx := newTestServerCustomMock(t, func(http.ResponseWriter, *http.Request) {}, func(c *config.AppConfig) {
+		c.AdminPath = privateTestName
+	})
+	srv := NewServer(ServerDeps{VC: fx.vc, Keys: fx.keys, Cfg: config.GetProvider()})
+	resetAdminLoginLimiter()
+	t.Cleanup(resetAdminLoginLimiter)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	// 经回环反代传入真实 IP 198.51.100.10 连续失败 5 次 -> 锁定，而另一个真实 IP 198.51.100.20 仍可正常登录。
+	for i := 0; i < adminLoginMaxFailures; i++ {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = "127.0.0.1:40001"
+		r.Header.Set("X-Real-IP", "198.51.100.10")
+		srv.admin.adminLogin(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("loopback proxy attempt %d status=%d, want 401", i+1, w.Code)
+		}
+	}
+	wLocked := httptest.NewRecorder()
+	rLocked := httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"password":"test-admin-pw"}`))
+	rLocked.RemoteAddr = "127.0.0.1:40002"
+	rLocked.Header.Set("X-Real-IP", "198.51.100.10")
+	srv.admin.adminLogin(wLocked, rLocked)
+	if wLocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 198.51.100.10 locked with 429, got %d", wLocked.Code)
+	}
+
+	wOther := httptest.NewRecorder()
+	rOther := httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"password":"test-admin-pw"}`))
+	rOther.RemoteAddr = "127.0.0.1:40003"
+	rOther.Header.Set("X-Real-IP", "198.51.100.20")
+	srv.admin.adminLogin(wOther, rOther)
+	if wOther.Code != http.StatusOK {
+		t.Fatalf("expected distinct real IP 198.51.100.20 allowed, got %d", wOther.Code)
+	}
+
+	// 非回环攻击者每次更换伪造 X-Real-IP，仍按真实 RemoteAddr 被锁定。
+	for i := 0; i < adminLoginMaxFailures; i++ {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = "203.0.113.88:50000"
+		r.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", 100+i))
+		srv.admin.adminLogin(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("spoof attempt %d status=%d, want 401", i+1, w.Code)
+		}
+	}
+	wSpoofLocked := httptest.NewRecorder()
+	rSpoofLocked := httptest.NewRequest(http.MethodPost, "/api/admin/login", strings.NewReader(`{"password":"test-admin-pw"}`))
+	rSpoofLocked.RemoteAddr = "203.0.113.88:50009"
+	rSpoofLocked.Header.Set("X-Real-IP", "198.51.100.200")
+	srv.admin.adminLogin(wSpoofLocked, rSpoofLocked)
+	if wSpoofLocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("non-loopback spoofing X-Real-IP must still be locked 429, got %d", wSpoofLocked.Code)
+	}
+
+	// 改密码日志也应记录 adminClientIP(r)。
+	wChg := httptest.NewRecorder()
+	rChg := httptest.NewRequest(http.MethodPost, "/api/admin/change-password", strings.NewReader(`{"old_password":"test-admin-pw","new_password":"new-strong-pw"}`))
+	rChg.RemoteAddr = "127.0.0.1:40099"
+	rChg.Header.Set("X-Real-IP", "198.51.100.30")
+	srv.admin.adminChangePassword(wChg, rChg)
+	if wChg.Code != http.StatusOK {
+		t.Fatalf("adminChangePassword failed: %d %s", wChg.Code, wChg.Body.String())
+	}
+
+	logs := logBuf.String()
+	for _, wantLog := range []string{
+		"来源 IP: 198.51.100.10",
+		"来源 IP: 198.51.100.20",
+		"来源 IP: 203.0.113.88",
+		"来源 IP: 198.51.100.30",
+	} {
+		if !strings.Contains(logs, wantLog) {
+			t.Fatalf("expected admin auth log to contain %q, got:\n%s", wantLog, logs)
+		}
+	}
+	if strings.Contains(logs, "127.0.0.1:400") || strings.Contains(logs, "203.0.113.88:500") {
+		t.Fatalf("admin auth logs must print adminClientIP(r) instead of raw r.RemoteAddr:\n%s", logs)
+	}
 }

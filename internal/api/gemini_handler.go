@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -25,17 +26,26 @@ type GeminiHandler struct {
 }
 
 func (g *GeminiHandler) readGeminiBody(w http.ResponseWriter, r *http.Request) (*transform.GeminiRequest, string, bool) {
-	// 读取首个顶层 JSON 值，区分非 UTF-8 编码错误与 JSON 语法错误。
+	req, uid, _, ok := g.readGeminiBodyWithStatus(w, r)
+	return req, uid, ok
+}
+
+func (g *GeminiHandler) readGeminiBodyWithStatus(w http.ResponseWriter, r *http.Request) (*transform.GeminiRequest, string, int, bool) {
+	// 读取首个顶层 JSON 值，区分请求体过大（413）、非 UTF-8 编码错误与 JSON 语法错误。
 	var raw json.RawMessage
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&raw); err != nil {
 		diagnostics.InboundReader(r.Context(), decoder.Buffered())
+		if isMaxBytesError(err) {
+			writeGeminiError(w, r.Context(), payloadTooLargeVertexError(err, g.cfg))
+			return nil, "", http.StatusRequestEntityTooLarge, false
+		}
 		if _, ok := err.(*json.SyntaxError); ok && strings.Contains(err.Error(), "invalid UTF-8") {
 			writeGeminiError(w, r.Context(), vertex.NewInvalidParamError("请求体必须使用 UTF-8 编码", "", nil))
-			return nil, "", false
+			return nil, "", http.StatusBadRequest, false
 		}
 		writeGeminiError(w, r.Context(), vertex.NewInvalidParamError("请求体不是有效的 JSON", "", nil))
-		return nil, "", false
+		return nil, "", http.StatusBadRequest, false
 	}
 	diagnostics.InboundBody(r.Context(), raw)
 	trimmed := bytes.TrimSpace(raw)
@@ -50,7 +60,7 @@ func (g *GeminiHandler) readGeminiBody(w http.ResponseWriter, r *http.Request) (
 		// 顶层 null 视为空请求。
 	case len(trimmed) == 0 || trimmed[0] != '{':
 		writeGeminiError(w, r.Context(), vertex.NewInvalidParamError("请求体不是有效的 JSON", "", nil))
-		return nil, "", false
+		return nil, "", http.StatusBadRequest, false
 	default:
 		// 单次反序列化顶层请求与辅助字段。
 		type plainGeminiRequest transform.GeminiRequest
@@ -64,7 +74,7 @@ func (g *GeminiHandler) readGeminiBody(w http.ResponseWriter, r *http.Request) (
 		}
 		if err := json.Unmarshal(trimmed, &env); err != nil {
 			writeGeminiError(w, r.Context(), vertex.NewInvalidParamError("请求参数格式错误: "+err.Error(), "", nil))
-			return nil, "", false
+			return nil, "", http.StatusBadRequest, false
 		}
 		uid = bodyUserID(env.UserID, env.ClientInfo)
 		if len(env.Continuation) > 0 {
@@ -78,21 +88,15 @@ func (g *GeminiHandler) readGeminiBody(w http.ResponseWriter, r *http.Request) (
 			payload = unwrapped
 			if err := json.Unmarshal(payload, &req); err != nil {
 				writeGeminiError(w, r.Context(), vertex.NewInvalidParamError("请求参数格式错误: "+err.Error(), "", nil))
-				return nil, "", false
+				return nil, "", http.StatusBadRequest, false
 			}
 		} else if bytes.IndexByte(trimmed, '_') >= 0 {
 			if err := json.Unmarshal(trimmed, &req); err != nil {
 				writeGeminiError(w, r.Context(), vertex.NewInvalidParamError("请求参数格式错误: "+err.Error(), "", nil))
-				return nil, "", false
+				return nil, "", http.StatusBadRequest, false
 			}
 		} else {
 			req = transform.GeminiRequest(env.plainGeminiRequest)
-		}
-	}
-	if search, _ := r.Context().Value(publicSearchKey{}).(*transform.ResolvedModel); search != nil {
-		if err := preparePublicSearch(&req, search.ActualModel); err != nil {
-			writeGeminiError(w, r.Context(), vertex.NewInvalidArgumentError(err.Error(), nil))
-			return nil, "", false
 		}
 	}
 	if p := vertex.PublicRaceFrom(r.Context()); p != nil && !p.Adjust {
@@ -100,7 +104,7 @@ func (g *GeminiHandler) readGeminiBody(w http.ResponseWriter, r *http.Request) (
 		req.RawRequest = append(json.RawMessage(nil), payload...)
 	}
 	req.Continuation = continuation || requestType == "continue" || strings.EqualFold(r.Header.Get("X-Vertex-Continuation"), "suffix")
-	return &req, uid, true
+	return &req, uid, 0, true
 }
 
 // bodyUserID 从请求体顶层的 userId 或 clientInfo.userId 提取用户标识。
@@ -122,11 +126,65 @@ func bodyUserID(rawUserID, rawClientInfo json.RawMessage) string {
 	return ""
 }
 
+func geminiErrorBodyForKeepalive(clientCtx context.Context, e *vertex.VertexError) (int, any) {
+	e = normalizeDownstreamError(clientCtx, e)
+	if e == nil {
+		e = vertex.NewInternalError("服务内部异常", nil)
+	}
+	spec := buildProxyErrorFromVertex(clientCtx, e)
+	return spec.status(), spec.geminiPayload()
+}
+
+func (g *GeminiHandler) ensureErrorRenderCtx(ctx context.Context, rawModel string, isStream bool) context.Context {
+	rc, ok := errorRenderContextFrom(ctx)
+	if !ok {
+		rc = errorRenderContext{
+			MaskProjects: shouldMaskProjectsForContext(ctx),
+			TakeoverMode: config.IsTakeoverModeContext(ctx),
+		}
+	}
+	rc.Proto = errorProtoGemini
+	rc.IsGenerate = true
+	rc.IsStream = isStream
+	if rawModel != "" {
+		rc.Model = rawModel
+	}
+	if p := vertex.PublicRaceFrom(ctx); p != nil {
+		rc.MaskProjects = false
+		if !p.Adjust {
+			rc.NoChatReply = true
+		}
+	}
+	if rc.Cfg == nil {
+		rc.Cfg = g.cfg
+	}
+	return withErrorRenderContext(ctx, rc)
+}
+
 func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, rawModel string) {
-	r = r.WithContext(withAPIProtocol(vertex.WithoutExpressQueueTimeout(r.Context()), "Gemini"))
+	effCfg := g.effectiveCfg(r.Context())
+	policy := config.RequestPolicyFrom(effCfg)
+	unadjusted := false
+	if p := vertex.PublicRaceFrom(r.Context()); p != nil && !p.Adjust {
+		unadjusted = true
+	}
+	resolved := resolveRequestModel(r.Context(), rawModel, effCfg)
+	// 非流式返回方式（仅文本模型生效，绝不对 /express/no 生效）：强转假流式/真流式直接走流式管线。
+	if !unadjusted && resolved.Family == transform.FamilyText {
+		switch policy.NonStreamMode {
+		case config.NonStreamModeFakeStream:
+			g.handleGeminiStreamGenerate(w, r.WithContext(withForcedStreamMode(r.Context(), transform.StreamModeAggregate)), rawModel)
+			return
+		case config.NonStreamModeStream:
+			g.handleGeminiStreamGenerate(w, r.WithContext(withForcedStreamMode(r.Context(), transform.StreamModeTrue)), rawModel)
+			return
+		}
+	}
+
+	r = r.WithContext(g.ensureErrorRenderCtx(withAPIProtocol(vertex.WithoutExpressQueueTimeout(r.Context()), "Gemini"), rawModel, false))
 	start := reqStart(r.Context())
-	resolved := resolveRequestModel(r.Context(), rawModel, g.cfg)
 	success := false
+	localIntercept := false
 	statusCode := http.StatusInternalServerError
 	errorReason := ""
 	var promptTok, candTok, totalTok int
@@ -146,7 +204,7 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 
 	// 可取消的请求上下文：管理页"强制停止"据此中断本次请求（含上游流）。
 	// 取消的是派生 ctx 而非 r.Context()，所以被停止后仍能用 r.Context() 写回响应。
-	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), g.cfg)
+	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), effCfg)
 	defer cancel()
 	reqID := vertex.RequestIDFromContext(requestCtx)
 	startTrackedReq(requestCtx, reqID, resolved.ActualModel, resolveUseID(requestCtx), keyNameFromContext(requestCtx), false)
@@ -156,20 +214,33 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 	upstreamTiming.SetOnWinner(func() { pushUpstreamTTFB(reqID, requestCtx) })
 	defer func() {
 		total := time.Since(start)
-		g.recordUsageSimple(requestCtx, resolved, req, success, statusCode, errorReason,
-			promptTok, candTok, totalTok, total, 0, total, false, streamMode, finishReason, integrityOutcome)
+		g.recordUsageSimpleWithIntercept(requestCtx, resolved, req, success, statusCode, errorReason,
+			promptTok, candTok, totalTok, total, 0, total, false, streamMode, finishReason, integrityOutcome, localIntercept)
 		stats.StopReq(reqID)
 	}()
 
-	req, bodyUID, ok = g.readGeminiBody(w, r)
+	var failStatus int
+	req, bodyUID, failStatus, ok = g.readGeminiBodyWithStatus(w, r)
 	if !ok {
-		statusCode = http.StatusBadRequest
-		errorReason = "invalid request body"
+		localIntercept = true
+		statusCode = failStatus
+		if statusCode == http.StatusRequestEntityTooLarge {
+			errorReason = "request body too large"
+		} else {
+			statusCode = http.StatusBadRequest
+			errorReason = "invalid request body"
+		}
 		return
 	}
 	requestCtx = withBodyUseID(requestCtx, bodyUID)
-	// 强制工具调用上下文必须在任何上游尝试之前固化（竞速并发 + RT 补偿双发均依赖名字稳定）。
-	g.prepareForcedTool(resolved, req)
+	// 工具与容错策略（含抗截断遇其它工具、搜索冲突校验、合成工具注入与混合工具策略）统一在任何上游尝试前固化。
+	if err := g.prepareRequestToolsAndPolicy(requestCtx, resolved, req); err != nil {
+		localIntercept = true
+		writeGeminiError(w, r.Context(), vertex.NewInvalidArgumentError(err.Error(), nil))
+		statusCode = http.StatusBadRequest
+		errorReason = err.Error()
+		return
+	}
 	// 回显将被剥离的不支持参数（文本家族）。
 	applyDroppedParamsHeader(w, resolved, req)
 	// 追踪三元组在此刻才全部可知：强制工具调用上下文刚固化（决定抗截断链路）。
@@ -186,16 +257,42 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 
 	log.Printf("[Server] [GeminiGenerate] 收到请求: 模型=%s, 实际模型=%s, 家族=%v", rawModel, resolved.ActualModel, resolved.Family)
 
+	var keepalive *jsonKeepaliveWriter
+	if !req.Unadjusted && resolved.Family == transform.FamilyText && policy.NonStreamMode == config.NonStreamModeUpstreamStream {
+		keepalive = newJSONKeepaliveWriter(w)
+		initialDelay, interval := resolveJSONKeepaliveTiming(effCfg)
+		keepalive.start(requestCtx, initialDelay, interval, cancel)
+		defer keepalive.stop()
+	}
+
 	resp, ve := g.executePipelineChat(requestCtx, resolved, req)
+	if keepalive != nil {
+		keepalive.stop()
+	}
 
 	if ve == nil || isSafetyBlock(ve) {
 		claimUpdateOutput(requestCtx)
 	}
 	ve, terminalDetail := geminiTerminalResult(r.Context(), requestCtx, reqID, ve)
 
+	if keepalive != nil && keepalive.hasFailed() {
+		cancel()
+		statusCode, errorReason = downstreamFailureStatus(r.Context())
+		return
+	}
+
 	if ve != nil {
+		if errors.Is(ve, errLocalStrategyValidation) {
+			localIntercept = true
+		}
 		if isSafetyBlock(ve) {
-			if writeErr := writeJSON(w, http.StatusOK, geminiSafetyResponse(ve)); writeErr != nil {
+			var writeErr error
+			if keepalive != nil {
+				writeErr = keepalive.writeFinalJSON(http.StatusOK, geminiSafetyResponse(ve))
+			} else {
+				writeErr = writeJSON(w, http.StatusOK, geminiSafetyResponse(ve))
+			}
+			if writeErr != nil {
 				cancel()
 				statusCode, errorReason = downstreamFailureStatus(r.Context())
 				return
@@ -217,8 +314,18 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 		// 管理员强制停止优先判定：替换为可区分的明确错误（503），
 		// 使状态码、错误文案与统计口径三者一致。
 		ve = substituteAdminStop(reqID, ve)
-		writeGeminiError(w, r.Context(), ve)
-		statusCode = httpStatusFor(ve.Code)
+		if keepalive != nil && keepalive.hasStarted() {
+			wireStatus, payload := geminiErrorBodyForKeepalive(r.Context(), ve)
+			if writeErr := keepalive.writeFinalJSON(wireStatus, payload); writeErr != nil {
+				cancel()
+				statusCode, errorReason = downstreamFailureStatus(r.Context())
+				return
+			}
+			statusCode = wireStatus
+			errorReason = terminalDetail
+			return
+		}
+		statusCode = writeGeminiError(w, r.Context(), ve)
 		errorReason = terminalDetail
 		return
 	}
@@ -236,7 +343,13 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 		a.CandTok = candTok
 		a.TotalTok = totalTok
 	})
-	if writeErr := writeJSON(w, http.StatusOK, resp); writeErr != nil {
+	var writeErr error
+	if keepalive != nil {
+		writeErr = keepalive.writeFinalJSON(http.StatusOK, resp)
+	} else {
+		writeErr = writeJSON(w, http.StatusOK, resp)
+	}
+	if writeErr != nil {
 		cancel()
 		statusCode, errorReason = downstreamFailureStatus(r.Context())
 		return
@@ -251,10 +364,12 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 }
 
 func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *http.Request, rawModel string) {
-	r = r.WithContext(withAPIProtocol(r.Context(), "Gemini"))
+	effCfg := g.effectiveCfg(r.Context())
+	r = r.WithContext(g.ensureErrorRenderCtx(withAPIProtocol(r.Context(), "Gemini"), rawModel, true))
 	start := reqStart(r.Context())
-	resolved := resolveRequestModel(r.Context(), rawModel, g.cfg)
+	resolved := resolveRequestModel(r.Context(), rawModel, effCfg)
 	success := false
+	localIntercept := false
 	statusCode := http.StatusInternalServerError
 	errorReason := ""
 	var promptTok, candTok, totalTok int
@@ -274,7 +389,7 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 	upstreamTiming := vertex.NewUpstreamTiming()
 
 	// 可取消的请求上下文：管理页"强制停止"据此中断本次请求（含上游流）。
-	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), g.cfg)
+	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), effCfg)
 	defer cancel()
 	reqID := vertex.RequestIDFromContext(requestCtx)
 	startTrackedReq(requestCtx, reqID, resolved.ActualModel, resolveUseID(requestCtx), keyNameFromContext(requestCtx), true)
@@ -287,21 +402,34 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		if sw != nil && sw.hasFailed() {
 			statusCode, errorReason = downstreamFailureStatus(r.Context())
 		}
-		g.recordUsageSimple(requestCtx, resolved, req, success, statusCode, errorReason,
-			promptTok, candTok, totalTok, ttfb, output, total, true, streamMode, finishReason, integrityOutcome)
+		g.recordUsageSimpleWithIntercept(requestCtx, resolved, req, success, statusCode, errorReason,
+			promptTok, candTok, totalTok, ttfb, output, total, true, streamMode, finishReason, integrityOutcome, localIntercept)
 		stats.StopReq(reqID)
 	}()
 
 	var ok bool
-	req, bodyUID, ok = g.readGeminiBody(w, r)
+	var failStatus int
+	req, bodyUID, failStatus, ok = g.readGeminiBodyWithStatus(w, r)
 	if !ok {
-		statusCode = http.StatusBadRequest
-		errorReason = "invalid request body"
+		localIntercept = true
+		statusCode = failStatus
+		if statusCode == http.StatusRequestEntityTooLarge {
+			errorReason = "request body too large"
+		} else {
+			statusCode = http.StatusBadRequest
+			errorReason = "invalid request body"
+		}
 		return
 	}
 	requestCtx = withBodyUseID(requestCtx, bodyUID)
-	// 强制工具调用上下文必须在任何上游尝试之前固化（竞速并发 + RT 补偿双发均依赖名字稳定）。
-	g.prepareForcedTool(resolved, req)
+	// 统一执行工具与容错策略（含抗截断遇其它工具、搜索冲突校验、合成工具注入与混合工具策略）。
+	if err := g.prepareRequestToolsAndPolicy(requestCtx, resolved, req); err != nil {
+		localIntercept = true
+		writeGeminiError(w, r.Context(), vertex.NewInvalidArgumentError(err.Error(), nil))
+		statusCode = http.StatusBadRequest
+		errorReason = err.Error()
+		return
+	}
 	// 回显将被剥离的不支持参数（文本家族）。
 	applyDroppedParamsHeader(w, resolved, req)
 
@@ -313,7 +441,7 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		a.UseID = resolveUseID(requestCtx)
 	})
 
-	streamMode = ResolveStreamMode(resolved)
+	streamMode = ResolveStreamModeForContext(r.Context(), resolved)
 	// 追踪三元组在流模式算出后才全部可知（回应形态取决于 streamMode）。
 	g.writeReqTrace(reqID, resolved, req, ResponseModeOf(true, streamMode))
 
@@ -321,7 +449,7 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 
 	sw = newSSEWriter(w, "text/event-stream")
 	stopHeartbeat := func() {}
-	if hb := g.cfg.StreamHeartbeatSeconds(); hb > 0 {
+	if hb := effCfg.StreamHeartbeatSeconds(); hb > 0 {
 		stopHeartbeat = sw.idleHeartbeat(requestCtx, config.Duration(hb, time.Second), cancel)
 	}
 	defer stopHeartbeat()
@@ -357,6 +485,9 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		}
 		ve, terminalDetail := geminiTerminalResult(r.Context(), requestCtx, reqID, ve)
 		if ve != nil {
+			if errors.Is(ve, errLocalStrategyValidation) {
+				localIntercept = true
+			}
 			if isSafetyBlock(ve) {
 				if !sw.writeJSON(geminiSafetyChunk(ve)) {
 					cancel()
@@ -376,13 +507,11 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 				return
 			}
 			if !sw.hasWritten() {
-				writeGeminiError(w, r.Context(), ve)
-				statusCode = httpStatusFor(ve.Code)
+				statusCode = writeGeminiError(w, r.Context(), ve)
 				errorReason = terminalDetail
 				return
 			}
-			_ = writeGeminiStreamError(sw, r.Context(), ve)
-			statusCode = httpStatusFor(ve.Code)
+			statusCode, _ = writeGeminiStreamError(sw, r.Context(), ve)
 			errorReason = terminalDetail
 			return
 		}
@@ -418,6 +547,9 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 	g.ExecuteTextStream(requestCtx, resolved, req, func(chunk *transform.GeminiChunk, err *vertex.VertexError) bool {
 		if err != nil {
 			stopHeartbeat()
+			if errors.Is(err, errLocalStrategyValidation) {
+				localIntercept = true
+			}
 			if isSafetyBlock(err) {
 				claimUpdateOutput(requestCtx)
 			}
@@ -440,13 +572,11 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 				errorReason = "safety block: " + err.Message
 				markFirst()
 			} else if !sw.hasWritten() {
-				writeGeminiError(w, r.Context(), err)
-				statusCode = httpStatusFor(err.Code)
+				statusCode = writeGeminiError(w, r.Context(), err)
 				errorReason = terminalDetail
 			} else {
 				// 已输出部分内容后断流时写出错误帧，使客户端能区分网络中断与安全拦截。
-				_ = writeGeminiStreamError(sw, r.Context(), err)
-				statusCode = httpStatusFor(err.Code)
+				statusCode, _ = writeGeminiStreamError(sw, r.Context(), err)
 				errorReason = terminalDetail
 			}
 			streamErrWritten = true
@@ -567,8 +697,7 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		if !firstWrite.IsZero() {
 			e = e.WithTruncated()
 		}
-		_ = writeGeminiStreamError(sw, r.Context(), e)
-		statusCode = httpStatusFor(e.Code)
+		statusCode, _ = writeGeminiStreamError(sw, r.Context(), e)
 		errorReason = e.Message
 		return
 	}
@@ -579,27 +708,21 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 }
 
 func (g *GeminiHandler) geminiError(w http.ResponseWriter, status int, msg, geminiStatus string) {
-	writeJSON(w, status, map[string]any{"error": map[string]any{
-		"code": status, "message": msg, "status": geminiStatus,
-	}})
+	_, sg := defaultTranslationAndSuggestion(status)
+	spec := proxyError{
+		HTTPStatus:   status,
+		ErrorCode:    defaultErrorCodeForHTTP(status),
+		OpenAIType:   defaultOpenAITypeForHTTP(status),
+		GeminiStatus: geminiStatus,
+		Translation:  msg,
+		Suggestion:   sg,
+	}
+	applyCommonErrorHeaders(w, spec, false)
+	_ = writeJSON(w, spec.status(), spec.geminiPayload())
 }
 
 func vertexErrorToGemini(e *vertex.VertexError) map[string]any {
-	msg := vertex.FriendlyErrorMessage(e)
-	if e.Message != "" {
-		msg += " | Raw: " + e.Message
-	}
-	if e.UpstreamResponse != "" {
-		msg += " | Upstream: " + e.UpstreamResponse
-	}
-	errObj := map[string]any{
-		"code": e.Code, "message": msg, "status": geminiStatusOf(e),
-	}
-	// 透传上游结构化 details（Gemini/google.rpc.Status 规范：details 为数组，单元素为原始对象）。
-	if len(e.Details) > 0 {
-		errObj["details"] = []any{e.Details}
-	}
-	return map[string]any{"error": errObj}
+	return buildProxyErrorFromVertex(context.Background(), e).geminiPayload()
 }
 
 func geminiStatusOf(e *vertex.VertexError) string {

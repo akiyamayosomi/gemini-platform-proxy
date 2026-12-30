@@ -11,6 +11,7 @@ import (
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 )
 
 type Server struct {
@@ -25,6 +26,9 @@ type Server struct {
 	mw            *middleware
 	update        *updateDrain
 	peer          *PeerBridge
+	discordAuth   *discordAuthService
+	ipBlacklist   *ipBlacklistManager
+	gatewayBlocks *gatewayBlockRecorder
 }
 
 func NewServer(deps ServerDeps) *Server {
@@ -46,8 +50,15 @@ func NewServer(deps ServerDeps) *Server {
 	update := &updateDrain{}
 	viewers := &publicViewers{}
 	status := newPublicStatusCache()
+	discordAuth := newDiscordAuthService(deps)
+	ipBlacklist := newIPBlacklistManager(deps.Stats)
+	gatewayBlocks := newGatewayBlockRecorder(deps.Stats)
 	peer := newPeerBridge(base, deps.Cfg, update)
 	peer.onStateChange = status.invalidate
+	onSettingsSaved := func() {
+		status.invalidateAll()
+		discordAuth.evictAll()
+	}
 	return &Server{
 		status:        status,
 		viewers:       viewers,
@@ -56,10 +67,13 @@ func NewServer(deps ServerDeps) *Server {
 		publicDirect:  pubDirect,
 		gemini:        &GeminiHandler{h},
 		openai:        &OpenAIHandler{h},
-		admin:         &AdminHandler{handler: h, subscriptions: newSubscriptionCoordinator(), update: update, viewers: viewers, peer: peer, onSettingsSaved: status.invalidateAll},
-		mw:            &middleware{cfg: deps.Cfg, keys: deps.Keys, adminBase: base},
+		admin:         &AdminHandler{handler: h, subscriptions: newSubscriptionCoordinator(), update: update, viewers: viewers, peer: peer, discordAuth: discordAuth, ipBlacklist: ipBlacklist, gatewayBlocks: gatewayBlocks, onSettingsSaved: onSettingsSaved},
+		mw:            &middleware{cfg: deps.Cfg, keys: deps.Keys, adminBase: base, gatewayBlocks: gatewayBlocks},
 		update:        update,
 		peer:          peer,
+		discordAuth:   discordAuth,
+		ipBlacklist:   ipBlacklist,
+		gatewayBlocks: gatewayBlocks,
 	}
 }
 
@@ -126,7 +140,8 @@ func (s *Server) Handler() http.Handler {
 			s.handlePersonalGateway(w, r)
 			return
 		}
-		writeJSON(w, 404, adminErr("not found"))
+		s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "请求路径不存在")
+		writeNotFoundError(w, r)
 	})
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/express/", s.handlePublicRace)
@@ -141,7 +156,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/status/background", s.handlePublicStatus)
 	mux.HandleFunc("/status/background.jpg", s.handlePublicStatus)
 	mux.HandleFunc("/status/data", s.handlePublicStatus)
-	mux.HandleFunc("/status/personal", s.handlePublicPersonalStatus)
+	mux.HandleFunc("/status/personal", s.handlePublicPersonalStatusGated)
+	mux.HandleFunc("/auth/discord/login", s.handleDiscordAuthLogin)
+	mux.HandleFunc("/auth/discord/callback", s.handleDiscordAuthCallback)
+	mux.HandleFunc("/auth/discord/logout", s.handleDiscordAuthLogout)
+	mux.HandleFunc("/auth/discord/me", s.handleDiscordAuthMe)
+	mux.HandleFunc("/auth/discord/rotate-pass", s.handleDiscordAuthRotatePass)
 
 	chain := s.mw.withRecover(s.mw.withCORS(s.mw.withConcurrencyLimit(s.mw.withMetrics(s.mw.withBodyLimit(mux)))))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +172,8 @@ func (s *Server) Handler() http.Handler {
 			expected = "/"
 		}
 		if clean != expected {
-			writeJSON(w, 404, adminErr("not found"))
+			s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "请求路径格式无效")
+			writeNotFoundError(w, r)
 			return
 		}
 		ps := s.mw.cfg.PublicService()
@@ -160,18 +181,32 @@ func (s *Server) Handler() http.Handler {
 			chain.ServeHTTP(w, r)
 			return
 		}
+		clientIP := requestClientIP(r)
+		if clientIP != "" {
+			r = r.WithContext(withRequestClientIP(r.Context(), clientIP))
+		}
+		// 入口最外层 IP 黑名单检查：/healthz、内部蓝绿对等路径、管理后台路径绝对豁免防自锁。
+		if !s.isIPBlacklistExemptPath(r.URL.Path) && s.ipBlacklist != nil && clientIP != "" {
+			if target, blocked := s.ipBlacklist.CheckAndRecord(clientIP); blocked {
+				s.recordGatewayBlock(r, db.GatewayBlockCatIPBlacklist, "ip_blocked", http.StatusForbidden, ipBlacklistBlockSummary(target))
+				writeIPBlockedResponse(w, r)
+				return
+			}
+		}
 		if r.URL.Path == "/" {
 			if ps.RootRedirectToStatus && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 				http.Redirect(w, r, "/status", http.StatusFound)
 				return
 			}
-			writeJSON(w, 404, adminErr("not found"))
+			s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "根路径未开放")
+			writeNotFoundError(w, r)
 			return
 		}
 		parts, private := s.publicRacePath(r.URL.Path)
 		if parts != nil {
 			if !private && !ps.Enabled {
-				writeJSON(w, 404, adminErr("not found"))
+				s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "公共服务未启用")
+				writeNotFoundError(w, r)
 				return
 			}
 			r = r.WithContext(context.WithValue(r.Context(), publicRaceMatchKey{}, publicRaceMatch{parts: parts, private: private}))
@@ -185,11 +220,13 @@ func (s *Server) Handler() http.Handler {
 		if isCredentialPage(r.URL.Path) {
 			if r.URL.Path == "/credentials" && r.Method == http.MethodPost {
 				if !ps.NicknameBindingEnabled {
-					writeJSON(w, 404, adminErr("not found"))
+					s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "昵称绑定功能未启用")
+					writeNotFoundError(w, r)
 					return
 				}
 			} else if !ps.CredentialsPageEnabled {
-				writeJSON(w, 404, adminErr("not found"))
+				s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "凭据生成页未启用")
+				writeNotFoundError(w, r)
 				return
 			}
 			chain.ServeHTTP(w, r)
@@ -199,19 +236,31 @@ func (s *Server) Handler() http.Handler {
 			switch r.URL.Path {
 			case "/status/background", "/status/background.jpg":
 				if !ps.StatusPageEnabled && !ps.CredentialsPageEnabled {
-					writeJSON(w, 404, adminErr("not found"))
+					s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "状态页背景未启用")
+					writeNotFoundError(w, r)
 					return
 				}
 			case "/status/personal":
 				if !ps.PersonalStatsEnabled {
-					writeJSON(w, 404, adminErr("not found"))
+					s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "个人统计未启用")
+					writeNotFoundError(w, r)
 					return
 				}
 			default:
 				if !ps.StatusPageEnabled {
-					writeJSON(w, 404, adminErr("not found"))
+					s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "状态页未启用")
+					writeNotFoundError(w, r)
 					return
 				}
+			}
+			chain.ServeHTTP(w, r)
+			return
+		}
+		if isDiscordAuthPath(r.URL.Path) {
+			if !ps.Enabled {
+				s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "公共服务未启用")
+				writeNotFoundError(w, r)
+				return
 			}
 			chain.ServeHTTP(w, r)
 			return
@@ -220,14 +269,21 @@ func (s *Server) Handler() http.Handler {
 			chain.ServeHTTP(w, r)
 			return
 		}
-		writeJSON(w, 404, adminErr("not found"))
+		// 外部探测与查额度路径拦截（仅在全部合法白名单路径放行之后执行，绝不触达上游）。
+		if probe := matchProbePath(r.URL.Path, s.mw.cfg.ExpressSettings().PrivatePath); probe.Matched {
+			s.recordGatewayBlock(r, db.GatewayBlockCatProbe, "probe_blocked", http.StatusForbidden, probeBlockSummary(probe))
+			writeProbeBlockedResponse(w, r, probe)
+			return
+		}
+		s.recordGatewayBlockNoise(r, "not_found", http.StatusNotFound, "请求路径不存在")
+		writeNotFoundError(w, r)
 	})
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		w.WriteHeader(http.StatusMethodNotAllowed)
+		s.recordGatewayBlockNoise(r, "method_not_allowed", http.StatusMethodNotAllowed, "健康检查仅允许 GET/HEAD")
+		writeMethodNotAllowedError(w, errorProtoGemini, "GET, HEAD")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

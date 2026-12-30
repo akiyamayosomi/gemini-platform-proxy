@@ -80,6 +80,7 @@ func resolveRequestOutboundMode(ctx context.Context, cfg config.ConfigProvider) 
 }
 
 func (h *handler) initActiveReqExtras(ctx context.Context, reqID string, resolved *transform.ResolvedModel, streaming bool) {
+	effCfg := h.effectiveCfg(ctx)
 	apiProto := apiProtocolFromContext(ctx)
 	prio := express.PriorityHeadersEnabled(ctx)
 	family := "text"
@@ -92,30 +93,36 @@ func (h *handler) initActiveReqExtras(ctx context.Context, reqID string, resolve
 	} else if h.vc != nil {
 		credCount = h.vc.ExpressRaceAccountCount()
 	}
-	outbound := resolveRequestOutboundMode(ctx, h.cfg)
+	outbound := resolveRequestOutboundMode(ctx, effCfg)
 	nodeProto := ""
 	if outbound == "直连" {
 		nodeProto = "direct"
 	}
 	location := ""
-	if h.cfg != nil {
-		location = h.cfg.ExpressSettings().Location
+	if effCfg != nil {
+		location = effCfg.ExpressSettings().Location
 	}
 	if resolved != nil {
 		if spec, _ := config.ResolveModelSpec(resolved.ActualModel); spec.GlobalEndpointOnly {
 			location = "global"
 		}
 	}
-	queueSec := resolveEffectiveQueueTimeoutSec(ctx, resolved, h.cfg, streaming)
+	queueSec := resolveEffectiveQueueTimeoutSec(ctx, resolved, effCfg, streaming)
 	search := resolved != nil && resolved.IsSearch
+	takeover := config.IsTakeoverModeContext(ctx)
+	clientIP := clientIPFromContext(ctx)
 	stats.UpdateReq(reqID, func(a *stats.ActiveRequest) {
 		a.Family = family
 		a.APIProtocol = apiProto
 		p := prio
 		a.PriorityHeaders = &p
 		a.SearchGrounding = search
+		a.TakeoverMode = takeover
 		a.QueueTimeoutSec = queueSec
 		a.QueueTimeoutSet = true
+		if clientIP != "" && a.ClientIP == "" {
+			a.ClientIP = clientIP
+		}
 		if location != "" && a.ExpressLocation == "" {
 			a.ExpressLocation = location
 		}
@@ -150,6 +157,14 @@ func ResolveStreamMode(resolved *transform.ResolvedModel) transform.StreamMode {
 		return transform.StreamModeAggregate
 	}
 	return resolved.Strategy.FamilyStreamMode()
+}
+
+// ResolveStreamModeForContext 结合非流式强转覆盖标记返回实际流模式。
+func ResolveStreamModeForContext(ctx context.Context, resolved *transform.ResolvedModel) transform.StreamMode {
+	if forced, ok := forcedStreamModeFrom(ctx); ok {
+		return forced
+	}
+	return ResolveStreamMode(resolved)
 }
 
 // ResponseModeOf 根据是否为流式端点及流模式推导客户端响应形态。

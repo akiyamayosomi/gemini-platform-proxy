@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 const (
@@ -130,18 +131,54 @@ func (l *loginRateLimiter) reset(ip string) {
 	l.mu.Unlock()
 }
 
+// parseHeaderClientIP 从反向代理转发头（如 X-Real-IP）提取合法的纯 IP 字符串，自动去除空白、方括号与端口。
+func parseHeaderClientIP(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	candidate := trimmed
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		candidate = host
+	}
+	candidate = strings.Trim(strings.TrimSpace(candidate), "[]")
+	if ip := net.ParseIP(candidate); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+// splitRemoteHost 解析 r.RemoteAddr 中的主机部分及对应 IP（若可解析）。
+func splitRemoteHost(remoteAddr string) (string, net.IP) {
+	remote := strings.TrimSpace(remoteAddr)
+	if remote == "" {
+		return "unknown", nil
+	}
+	host := remote
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return "unknown", nil
+	}
+	return host, net.ParseIP(host)
+}
+
+// adminClientIP 返回管理端请求的真实客户端 IP：
+// 仅当 r.RemoteAddr 解析为回环地址（127.0.0.1 / ::1 / ::ffff:127.0.0.1 等）时，
+// 信任并提取合法的 X-Real-IP 请求头，否则直接回退到 r.RemoteAddr 的主机部分，防止公网直连伪造转发头。
 func adminClientIP(r *http.Request) string {
 	if r == nil {
 		return "unknown"
 	}
-	remote := strings.TrimSpace(r.RemoteAddr)
-	if remote == "" {
-		return "unknown"
+	host, remoteIP := splitRemoteHost(r.RemoteAddr)
+	if remoteIP != nil && remoteIP.IsLoopback() {
+		if realIP := parseHeaderClientIP(r.Header.Get("X-Real-IP")); realIP != "" {
+			return realIP
+		}
 	}
-	if host, _, err := net.SplitHostPort(remote); err == nil {
-		return strings.Trim(host, "[]")
-	}
-	return strings.Trim(remote, "[]")
+	return host
 }
 
 func isHTTPSRequest(r *http.Request) bool {
@@ -613,12 +650,12 @@ func (adm *AdminHandler) adminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(body.Password)), []byte(expected)) != 1 {
 		adminLoginLimiter.recordFailure(clientIP, now)
-		log.Printf("[Security] 管理后台登录失败：密码错误（来源 IP: %s）", r.RemoteAddr)
+		log.Printf("[Security] 管理后台登录失败：密码错误（来源 IP: %s）", clientIP)
 		writeJSON(w, http.StatusUnauthorized, adminErr("密码错误"))
 		return
 	}
 	adminLoginLimiter.reset(clientIP)
-	log.Printf("[Admin] 管理后台登录成功（来源 IP: %s）", r.RemoteAddr)
+	log.Printf("[Admin] 管理后台登录成功（来源 IP: %s）", clientIP)
 	cleanupAdminSessions()
 	tok := issueAdminToken()
 	setAdminSessionCookie(w, r, tok, int(adminSessionTTL/time.Second))
@@ -640,8 +677,10 @@ func (adm *AdminHandler) adminCheckAuth(w http.ResponseWriter, r *http.Request) 
 		bgValue = privateBackground(r, adm.cfg.BackgroundImage())
 		presets = privateBackgrounds(r, adm.cfg.CustomBgPresets())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"authenticated":      authenticated,
+		"timezone":           tz.Name(),
+		"timezone_label":     tz.OffsetLabel(tz.Now()),
 		"background_image":   bgValue,
 		"background_display": bgDisplay,
 		"font_size":          adm.cfg.FontSize(),
@@ -661,7 +700,9 @@ func (adm *AdminHandler) adminCheckAuth(w http.ResponseWriter, r *http.Request) 
 		"bg_position_x":      adm.cfg.BgPositionX(),
 		"bg_position":        adm.cfg.BgPosition(),
 		"card_radius":        adm.cfg.CardRadius(),
-	})
+	}
+	appendExtraBgAppearanceFields(resp, adm.cfg)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (adm *AdminHandler) adminChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -693,6 +734,6 @@ func (adm *AdminHandler) adminChangePassword(w http.ResponseWriter, r *http.Requ
 	cleanupAdminSessions()
 
 	setAdminSessionCookie(w, r, "", -1)
-	log.Printf("[Security] 管理员密码已修改，已有登录会话已失效（来源 IP: %s）", r.RemoteAddr)
+	log.Printf("[Security] 管理员密码已修改，已有登录会话已失效（来源 IP: %s）", adminClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

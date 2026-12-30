@@ -62,6 +62,31 @@ func (s *Server) bindProjectNickname(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, adminErr("昵称最多 32 个字符，且不能包含控制字符"))
 		return
 	}
+	var discordUserID string
+	if ps.DiscordAuth.Enabled && s.discordAuth != nil {
+		authState := s.discordAuth.resolveBrowserState(nil, r, ps, "/credentials", false, false, false)
+		if authState.Verified && authState.User != nil {
+			discordUserID = authState.User.ID
+		} else if bundle.DiscordPass != "" {
+			if verified, passErr := s.discordAuth.verifyPassLocal(r.Context(), bundle.DiscordPass, ps.DiscordAuth); passErr == nil {
+				discordUserID = verified.UserID
+			} else if ps.DiscordAuth.RequireOnNicknameBinding {
+				writeJSON(w, passErr.HTTPStatus, adminErr(passErr.Message))
+				return
+			}
+		} else if ps.DiscordAuth.RequireOnNicknameBinding {
+			status := http.StatusUnauthorized
+			if authState.ReasonCode == "banned" {
+				status = http.StatusForbidden
+			}
+			msg := authState.Reason
+			if msg == "" {
+				msg = "绑定昵称前请先完成 Discord 社区身份验证"
+			}
+			writeJSON(w, status, adminErr(msg))
+			return
+		}
+	}
 	account := bundle.Accounts[0]
 	store := s.admin.deps.Stats
 	pool := s.activePublicPool(ps)
@@ -95,7 +120,7 @@ func (s *Server) bindProjectNickname(w http.ResponseWriter, r *http.Request) {
 	})
 	if ok && ctx.Err() == nil {
 		saveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := store.SetProjectNickname(saveCtx, account.ProjectID, input.Nickname)
+		err := store.SetProjectNicknameWithDiscord(saveCtx, account.ProjectID, input.Nickname, discordUserID)
 		cancel()
 		ok = err == nil
 		if ok {

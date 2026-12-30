@@ -8,6 +8,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/transport"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/exitpool"
 	"log"
 	"slices"
@@ -16,17 +17,41 @@ import (
 )
 
 type subscriptionCoordinator struct {
-	mu         sync.Mutex
-	sourceMu   sync.Mutex
-	ctx        context.Context
-	closed     bool
-	started    bool
-	autoCancel context.CancelFunc
-	wg         sync.WaitGroup
+	mu              sync.Mutex
+	sourceMu        sync.Mutex
+	ctx             context.Context
+	closed          bool
+	started         bool
+	autoCancel      context.CancelFunc
+	wakeCh          chan struct{}
+	scheduleTZ      string
+	scheduleNextRun time.Time
+	wg              sync.WaitGroup
 }
 
 func newSubscriptionCoordinator() *subscriptionCoordinator {
-	return &subscriptionCoordinator{ctx: context.Background()}
+	return &subscriptionCoordinator{
+		ctx:    context.Background(),
+		wakeCh: make(chan struct{}, 1),
+	}
+}
+
+// notifySubscriptionSchedule 在时区或配置热更新生效后主动唤醒订阅调度协程，避免与 WriteSettings 先广播产生竞态窗口。
+func (adm *AdminHandler) notifySubscriptionSchedule() {
+	if adm == nil || adm.subscriptions == nil {
+		return
+	}
+	c := adm.subscriptions
+	c.mu.Lock()
+	ch := c.wakeCh
+	c.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 func (adm *AdminHandler) subscriptionContext() context.Context {
 	if adm.subscriptions == nil {
@@ -79,26 +104,26 @@ func batchTestBudget(count int, s config.BatchTestSettings) time.Duration {
 	return budget
 }
 
-var subscriptionTimeZone = time.FixedZone("UTC+8", 8*60*60)
-
 func nextSubscriptionRun(now time.Time, dailyTimes []string) time.Time {
 	normalized := config.NormalizeSubscriptionDailyTimes(dailyTimes, "")
-	local := now.In(subscriptionTimeZone)
+	loc := tz.Location()
+	local := now.In(loc)
 	for _, slot := range normalized {
 		hm, _ := time.Parse("15:04", slot)
 		candidate := time.Date(local.Year(), local.Month(), local.Day(),
-			hm.Hour(), hm.Minute(), 0, 0, subscriptionTimeZone)
+			hm.Hour(), hm.Minute(), 0, 0, loc)
 		if candidate.After(local) {
 			return candidate
 		}
 	}
 	firstHM, _ := time.Parse("15:04", normalized[0])
 	return time.Date(local.Year(), local.Month(), local.Day(),
-		firstHM.Hour(), firstHM.Minute(), 0, 0, subscriptionTimeZone).AddDate(0, 0, 1)
+		firstHM.Hour(), firstHM.Minute(), 0, 0, loc).AddDate(0, 0, 1)
 }
 
 type subscriptionSchedule struct {
 	dailyTimes []string
+	timezone   string
 	nextRun    time.Time
 	pending    []db.SubscriptionSource
 }
@@ -109,9 +134,11 @@ func (schedule *subscriptionSchedule) update(now time.Time, settings config.Subs
 		return
 	}
 	times := config.NormalizeSubscriptionDailyTimes(settings.DailyTimes, settings.DailyTime)
-	if !slices.Equal(schedule.dailyTimes, times) || schedule.nextRun.IsZero() {
+	curTZ := tz.Name()
+	if !slices.Equal(schedule.dailyTimes, times) || schedule.timezone != curTZ || schedule.nextRun.IsZero() {
 		*schedule = subscriptionSchedule{
 			dailyTimes: slices.Clone(times),
+			timezone:   curTZ,
 			nextRun:    nextSubscriptionRun(now, times),
 		}
 	}
@@ -163,7 +190,17 @@ func (s *Server) StartSubscriptionWorker(parent context.Context) func() {
 	c.started = true
 	c.ctx = ctx
 	c.closed = false
+	if c.wakeCh == nil {
+		c.wakeCh = make(chan struct{}, 1)
+	}
+	wakeCh := c.wakeCh
 	c.mu.Unlock()
+	recordSchedule := func(sc subscriptionSchedule) {
+		c.mu.Lock()
+		c.scheduleTZ = sc.timezone
+		c.scheduleNextRun = sc.nextRun
+		c.mu.Unlock()
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -172,22 +209,26 @@ func (s *Server) StartSubscriptionWorker(parent context.Context) func() {
 		var schedule subscriptionSchedule
 		changes := configChangeSignal(s.admin.cfg)
 		schedule.update(time.Now(), config.Subscription(s.admin.cfg))
+		recordSchedule(schedule)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-changes:
 				changes = configChangeSignal(s.admin.cfg)
+			case <-wakeCh:
 			case <-ticker.C:
 			}
 			settings := config.Subscription(s.admin.cfg)
 			now := time.Now()
 			schedule.update(now, settings)
+			recordSchedule(schedule)
 			if !settings.AutoRefresh {
 				s.admin.cancelAutomaticSubscription()
 				continue
 			}
 			schedule.runDue(s.admin, now)
+			recordSchedule(schedule)
 		}
 	}()
 	var once sync.Once

@@ -8,6 +8,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/transport"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/exitpool"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/importer"
 	"net/http"
@@ -609,5 +610,97 @@ func TestSubscriptionMultiDailyTimesScheduleAndAPIRoundTrip(t *testing.T) {
 	effSub := config.Subscription(fx.server.admin.cfg)
 	if effSub.DailyTime != "09:45" || !slices.Equal(effSub.DailyTimes, []string{"09:45"}) {
 		t.Fatalf("backward-compat single daily_time mismatch: %+v", effSub)
+	}
+}
+
+func TestSubscriptionScheduleRecomputesOnTimezoneChange(t *testing.T) {
+	t.Cleanup(func() { _, _, _ = tz.Set(tz.DefaultTimezone) })
+	shLoc, _, err := tz.Set("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC) // 上海 09:00，UTC 01:00
+	settings := config.SubscriptionSettings{AutoRefresh: true, DailyTimes: []string{"08:00"}}
+
+	var sched subscriptionSchedule
+	sched.update(now, settings)
+	wantSH := time.Date(2026, 12, 18, 8, 0, 0, 0, shLoc)
+	if sched.timezone != "Asia/Shanghai" || !sched.nextRun.Equal(wantSH) {
+		t.Fatalf("Shanghai schedule mismatch: tz=%q nextRun=%v want=%v", sched.timezone, sched.nextRun, wantSH)
+	}
+
+	// 热切到 UTC，即使 dailyTimes 未变，update 也必须立即重算为当日 UTC 08:00
+	if _, _, err := tz.Set("UTC"); err != nil {
+		t.Fatal(err)
+	}
+	sched.update(now, settings)
+	wantUTC := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	if sched.timezone != "UTC" || !sched.nextRun.Equal(wantUTC) {
+		t.Fatalf("UTC schedule did not recompute on tz change: tz=%q nextRun=%v want=%v", sched.timezone, sched.nextRun, wantUTC)
+	}
+}
+
+func TestSubscriptionWorkerHotTimezoneChangeRecomputesImmediately(t *testing.T) {
+	t.Cleanup(func() { _, _, _ = tz.Set(tz.DefaultTimezone) })
+	if _, _, err := tz.Set("Asia/Shanghai"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.SubscriptionAutoRefresh = true
+	cfg.SubscriptionDailyTimes = []string{"09:30"}
+	cfg.SubscriptionDailyTime = "09:30"
+	fx := newSubscriptionFixture(t, cfg, nil)
+
+	stopWorker := fx.server.StartSubscriptionWorker(t.Context())
+	defer stopWorker()
+
+	waitForScheduleTZ := func(wantTZ string) time.Time {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			fx.server.admin.subscriptions.mu.Lock()
+			gotTZ := fx.server.admin.subscriptions.scheduleTZ
+			gotNext := fx.server.admin.subscriptions.scheduleNextRun
+			fx.server.admin.subscriptions.mu.Unlock()
+			if gotTZ == wantTZ && !gotNext.IsZero() {
+				return gotNext
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		fx.server.admin.subscriptions.mu.Lock()
+		defer fx.server.admin.subscriptions.mu.Unlock()
+		t.Fatalf("subscription worker did not switch schedule timezone to %q within 2s (got %q, nextRun=%v)",
+			wantTZ, fx.server.admin.subscriptions.scheduleTZ, fx.server.admin.subscriptions.scheduleNextRun)
+		return time.Time{}
+	}
+
+	shNext := waitForScheduleTZ("Asia/Shanghai")
+	if shNext.Location().String() != "Asia/Shanghai" {
+		t.Fatalf("initial nextRun location=%q, want Asia/Shanghai", shNext.Location().String())
+	}
+
+	// 通过 adminPutSettings 热切时区到 UTC，必须在远小于 10s ticker 内零竞态立即重算。
+	w := httptest.NewRecorder()
+	fx.server.admin.adminPutSettings(w, httptest.NewRequest(http.MethodPut, "/api/admin/settings",
+		strings.NewReader(`{"settings":{"timezone":"UTC"}}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT timezone=UTC status=%d body=%s", w.Code, w.Body.String())
+	}
+	utcNext := waitForScheduleTZ("UTC")
+	if utcNext.Location().String() != "UTC" || utcNext.Hour() != 9 || utcNext.Minute() != 30 {
+		t.Fatalf("UTC nextRun mismatch: %v (loc=%s)", utcNext, utcNext.Location())
+	}
+
+	// 连续热切至 America/New_York，确认再次零竞态重算。
+	w2 := httptest.NewRecorder()
+	fx.server.admin.adminPutSettings(w2, httptest.NewRequest(http.MethodPut, "/api/admin/settings",
+		strings.NewReader(`{"settings":{"timezone":"America/New_York"}}`)))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("PUT timezone=America/New_York status=%d body=%s", w2.Code, w2.Body.String())
+	}
+	nyNext := waitForScheduleTZ("America/New_York")
+	if nyNext.Location().String() != "America/New_York" || nyNext.Hour() != 9 || nyNext.Minute() != 30 {
+		t.Fatalf("America/New_York nextRun mismatch: %v (loc=%s)", nyNext, nyNext.Location())
 	}
 }

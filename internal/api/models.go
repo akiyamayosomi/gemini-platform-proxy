@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/transform"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/vertex"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 )
 
@@ -58,7 +59,7 @@ func openaiModelEntry(name string) map[string]any {
 		"id":       name,
 		"object":   "model",
 		"created":  modelsListCreated,
-		"owned_by": "vertex-ai-proxy",
+		"owned_by": "gemini-platform-proxy",
 	}
 }
 
@@ -95,9 +96,17 @@ func writeModelsList(w http.ResponseWriter, cfg config.ConfigProvider, adjust, h
 func writeModelInfo(w http.ResponseWriter, cfg config.ConfigProvider, modelName string, adjust, hybrid bool) {
 	name := strings.TrimPrefix(modelName, "models/")
 	notFound := func() {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{
-			"code": http.StatusNotFound, "message": "Model '" + modelName + "' not found.", "status": "NOT_FOUND",
-		}})
+		safeName := truncateRunes(sanitizeOutboundErrorText(modelName, true), 120)
+		spec := proxyError{
+			HTTPStatus:   http.StatusNotFound,
+			ErrorCode:    "model_not_found",
+			OpenAIType:   transform.OpenAIErrTypeInvalidRequest,
+			GeminiStatus: vertex.StatusNotFound,
+			Translation:  "模型 '" + safeName + "' 不存在或当前入口不支持该变体",
+			Suggestion:   "请调用 /models 接口查看当前可用模型列表并核对模型名称",
+		}
+		applyCommonErrorHeaders(w, spec, false)
+		_ = writeJSON(w, http.StatusNotFound, spec.geminiPayload())
 	}
 	resolved := transform.ResolveModel(name, cfg)
 	if validateResolvedModelVariants(resolved, adjust) != nil {
@@ -128,7 +137,7 @@ func writeModelInfo(w http.ResponseWriter, cfg config.ConfigProvider, modelName 
 		info["id"] = name
 		info["object"] = "model"
 		info["created"] = modelsListCreated
-		info["owned_by"] = "vertex-ai-proxy"
+		info["owned_by"] = "gemini-platform-proxy"
 	}
 	writeJSON(w, http.StatusOK, info)
 }

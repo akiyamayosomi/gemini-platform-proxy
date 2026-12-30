@@ -24,7 +24,7 @@ func TestPublicSafetyReturnsAndEndsNativeAndOpenAIRequests(t *testing.T) {
 			{"gemini-unary", "/v1beta/models/gemini-4-carbon:generateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, "SAFETY", 200},
 			{"gemini-stream", "/v1beta/models/gemini-4-carbon:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, "SAFETY", 200},
 			{"gemini-aggregate", "/v1beta/models/" + url.PathEscape("假非流-gemini-4-carbon") + ":streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, "SAFETY", 200},
-			{"openai-unary", "/v1/chat/completions", `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"test"}]}`, "blocked", 400},
+			{"openai-unary", "/v1/chat/completions", `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"test"}]}`, "content_filter", 200},
 			{"openai-stream", "/v1/chat/completions", `{"model":"gemini-4-carbon","stream":true,"messages":[{"role":"user","content":"test"}]}`, "content_filter", 200},
 		} {
 			for _, prompt := range []bool{false, true} {
@@ -147,7 +147,7 @@ func TestOpenAIAndGeminiSafetyAccountingPreservesReasonAndIntegrity(t *testing.T
 	}{
 		{"openai-true-stream", "/express/yes/v1/chat/completions", `{"model":"gemini-4-carbon","stream":true,"messages":[{"role":"user","content":"test"}]}`, 200},
 		{"openai-fake-stream", "/express/yes/v1/chat/completions", `{"model":"gemini-4-carbon-假流式","stream":true,"messages":[{"role":"user","content":"test"}]}`, 200},
-		{"openai-unary", "/express/yes/v1/chat/completions", `{"model":"gemini-4-carbon","stream":false,"messages":[{"role":"user","content":"test"}]}`, 400},
+		{"openai-unary", "/express/yes/v1/chat/completions", `{"model":"gemini-4-carbon","stream":false,"messages":[{"role":"user","content":"test"}]}`, 200},
 		{"gemini-true-stream", "/express/yes/v1beta/models/gemini-4-carbon:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, 200},
 		{"gemini-fake-stream", "/express/yes/v1beta/models/" + url.PathEscape("gemini-4-carbon-假流式") + ":streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, 200},
 		{"gemini-unary", "/express/yes/v1beta/models/gemini-4-carbon:generateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, 200},
@@ -163,10 +163,13 @@ func TestOpenAIAndGeminiSafetyAccountingPreservesReasonAndIntegrity(t *testing.T
 		if resp.StatusCode != tc.wantHTTP {
 			t.Fatalf("%s status=%d, want %d (body=%s)", tc.name, resp.StatusCode, tc.wantHTTP, raw)
 		}
-		if strings.HasPrefix(tc.name, "openai-") && tc.wantHTTP == 200 {
+		if strings.HasPrefix(tc.name, "openai-") && tc.name != "openai-unary" && tc.wantHTTP == 200 {
 			if strings.Count(string(raw), "data: [DONE]") != 1 || strings.Contains(string(raw), `"finish_reason":"length"`) {
 				t.Fatalf("%s unexpected OpenAI safety SSE:\n%s", tc.name, raw)
 			}
+		}
+		if tc.name == "openai-unary" && !strings.Contains(string(raw), `"finish_reason":"content_filter"`) {
+			t.Fatalf("openai-unary safety expected finish_reason=content_filter, got %s", raw)
 		}
 	}
 

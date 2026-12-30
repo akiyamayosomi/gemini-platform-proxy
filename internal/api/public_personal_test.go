@@ -15,6 +15,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 func clearActiveRequestsForPersonalTest() {
@@ -290,13 +291,14 @@ func TestPublicPersonalStatusMergeNicknamePrivacyRanksAndActive(t *testing.T) {
 }
 
 func TestPublicPersonalYesterdayRangeAndWindowIsolation(t *testing.T) {
-	// 1. 校验 parsePersonalRange 在北京时间 08:00 切日前后的精确区间与错误提示
-	beforeCut := time.Date(2026, 11, 15, 7, 59, 59, 0, publicBattleTimeZone)
-	wantCutBefore := time.Date(2026, 11, 14, 8, 0, 0, 0, publicBattleTimeZone).Unix()
+	// 1. 校验 parsePersonalRange 在配置时区 08:00 切日前后的精确区间与错误提示
+	loc := tz.Location()
+	beforeCut := time.Date(2026, 11, 15, 7, 59, 59, 0, loc)
+	wantCutBefore := time.Date(2026, 11, 14, 8, 0, 0, 0, loc).Unix()
 	if rk, fromTS, toTS, errMsg := parsePersonalRange(" yesterday ", beforeCut); errMsg != "" || rk != "yesterday" || fromTS != wantCutBefore-86400 || toTS != wantCutBefore {
 		t.Fatalf("before 08:00 yesterday mismatch: rk=%q from=%d to=%d err=%q", rk, fromTS, toTS, errMsg)
 	}
-	afterCut := time.Date(2026, 11, 15, 8, 0, 0, 0, publicBattleTimeZone)
+	afterCut := time.Date(2026, 11, 15, 8, 0, 0, 0, loc)
 	wantCutAfter := afterCut.Unix()
 	if rk, fromTS, toTS, errMsg := parsePersonalRange("YESTERDAY", afterCut); errMsg != "" || rk != "yesterday" || fromTS != wantCutAfter-86400 || toTS != wantCutAfter {
 		t.Fatalf("at 08:00 yesterday mismatch: rk=%q from=%d to=%d err=%q", rk, fromTS, toTS, errMsg)
@@ -320,8 +322,9 @@ func TestPublicPersonalYesterdayRangeAndWindowIsolation(t *testing.T) {
 	}
 	defer store.Close()
 
-	dayStart := publicBattleDayStart(time.Now()).Unix()
-	yesterdayStart := dayStart - 86400
+	dayStartTime := publicBattleDayStart(time.Now())
+	dayStart := dayStartTime.Unix()
+	yesterdayStart := dayStartTime.AddDate(0, 0, -1).Unix()
 	usdY1, usdY2, usdToday, usdPersonal := 0.4, 0.6, 5.0, 50.0
 
 	for _, rec := range []db.UsageRecord{

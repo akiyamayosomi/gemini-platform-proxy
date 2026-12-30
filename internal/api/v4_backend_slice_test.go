@@ -189,26 +189,29 @@ func TestV4BgZoomAndOffsetsEndToEndAndBoundsValidation(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	// 越界值返回 400
+	// 越界值返回 400（缩放 10..500、偏移 -100..100、卡片圆角 0..32）
 	for _, invalid := range []map[string]any{
-		{"bg_zoom": 49},
-		{"bg_zoom": 251},
-		{"bg_offset_x": -51},
-		{"bg_offset_x": 51},
-		{"bg_offset_y": -51},
-		{"bg_offset_y": 51},
+		{"bg_zoom": 9},
+		{"bg_zoom": 501},
+		{"bg_offset_x": -100.1},
+		{"bg_offset_x": 100.1},
+		{"bg_offset_y": -100.1},
+		{"bg_offset_y": 100.1},
+		{"card_radius": -1},
+		{"card_radius": 33},
 	} {
 		if code := putSettings(invalid); code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for %v, got %d", invalid, code)
 		}
 	}
 
-	// 1) bg_blur = 0, bg_zoom = 150, bg_offset_x = -25, bg_offset_y = 35
+	// 1) bg_blur = 0, bg_zoom = 150, bg_offset_x = -25.5, bg_offset_y = 35.2, card_radius = 0
 	if code := putSettings(map[string]any{
+		"card_radius": 0,
 		"bg_blur":     0,
 		"bg_zoom":     150,
-		"bg_offset_x": -25,
-		"bg_offset_y": 35,
+		"bg_offset_x": -25.5,
+		"bg_offset_y": 35.2,
 	}); code != http.StatusOK {
 		t.Fatalf("PUT bg transform (blur=0) got %d", code)
 	}
@@ -221,10 +224,11 @@ func TestV4BgZoomAndOffsetsEndToEndAndBoundsValidation(t *testing.T) {
 		resp.Body.Close()
 		html := string(htmlBytes)
 		for _, want := range []string{
+			"--radius:0px",
 			"--bg-zoom:1.50",
 			"--bg-scale:1.5000",
-			"--bg-offset-x:-25%",
-			"--bg-offset-y:35%",
+			"--bg-offset-x:-25.5%",
+			"--bg-offset-y:35.2%",
 		} {
 			if !strings.Contains(html, want) {
 				t.Fatalf("route %s missing %q in HTML", route, want)
@@ -232,12 +236,12 @@ func TestV4BgZoomAndOffsetsEndToEndAndBoundsValidation(t *testing.T) {
 		}
 	}
 
-	// 2) bg_blur = 8 (>0) -> scale = 1.50 * 1.03 = 1.5450
+	// 2) bg_blur = 8 (>0), bg_zoom = 500 -> scale = 5.00 * 1.03 = 5.1500
 	if code := putSettings(map[string]any{
 		"bg_blur":     8,
-		"bg_zoom":     150,
-		"bg_offset_x": 12,
-		"bg_offset_y": -18,
+		"bg_zoom":     500,
+		"bg_offset_x": 82.4,
+		"bg_offset_y": -98.6,
 	}); code != http.StatusOK {
 		t.Fatalf("PUT bg transform (blur=8) got %d", code)
 	}
@@ -248,17 +252,17 @@ func TestV4BgZoomAndOffsetsEndToEndAndBoundsValidation(t *testing.T) {
 	statusHTML, _ := io.ReadAll(statusHTMLResp.Body)
 	statusHTMLResp.Body.Close()
 	for _, want := range []string{
-		"--bg-zoom:1.50",
-		"--bg-scale:1.5450",
-		"--bg-offset-x:12%",
-		"--bg-offset-y:-18%",
+		"--bg-zoom:5.00",
+		"--bg-scale:5.1500",
+		"--bg-offset-x:82.4%",
+		"--bg-offset-y:-98.6%",
 	} {
 		if !strings.Contains(string(statusHTML), want) {
 			t.Fatalf("/status with blur=8 missing %q", want)
 		}
 	}
 
-	// 3) 验证 check-auth 与 /status/data appearance 同步返回新字段
+	// 3) 验证 check-auth 与 /status/data appearance 同步返回新字段（含 0.1% 小数偏移）
 	caReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/"+privateTestName+"/api/check-auth", nil)
 	caReq.AddCookie(&http.Cookie{Name: adminCookieName, Value: adminCookie})
 	caResp, err := http.DefaultClient.Do(caReq)
@@ -268,7 +272,7 @@ func TestV4BgZoomAndOffsetsEndToEndAndBoundsValidation(t *testing.T) {
 	var caData map[string]any
 	_ = json.NewDecoder(caResp.Body).Decode(&caData)
 	caResp.Body.Close()
-	if caData["bg_zoom"] != float64(150) || caData["bg_offset_x"] != float64(12) || caData["bg_offset_y"] != float64(-18) {
+	if caData["bg_zoom"] != float64(500) || caData["bg_offset_x"] != float64(82.4) || caData["bg_offset_y"] != float64(-98.6) {
 		t.Fatalf("check-auth bg transform mismatch: %+v", caData)
 	}
 
@@ -281,9 +285,9 @@ func TestV4BgZoomAndOffsetsEndToEndAndBoundsValidation(t *testing.T) {
 	}
 	_ = json.NewDecoder(sdResp.Body).Decode(&sdData)
 	sdResp.Body.Close()
-	if sdData.Appearance["bg_zoom"] != float64(150) ||
-		sdData.Appearance["bg_offset_x"] != float64(12) ||
-		sdData.Appearance["bg_offset_y"] != float64(-18) {
+	if sdData.Appearance["bg_zoom"] != float64(500) ||
+		sdData.Appearance["bg_offset_x"] != float64(82.4) ||
+		sdData.Appearance["bg_offset_y"] != float64(-98.6) {
 		t.Fatalf("/status/data appearance mismatch: %+v", sdData.Appearance)
 	}
 }

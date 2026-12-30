@@ -41,16 +41,50 @@ func familyName(f transform.ModelFamily) string {
 	}
 }
 
+// sanitizeLocalInterceptReason 对已鉴权本地业务层拦截原因进行规范化脱敏，
+// 避免落库敏感凭据、原始请求体或内部堆栈细节。
+func sanitizeLocalInterceptReason(ctx context.Context, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "请求参数或策略校验未通过"
+	}
+	s = sanitizeOutboundErrorText(s, shouldMaskProjectsForContext(ctx))
+	s = publicJSONBlobPat.ReplaceAllString(s, "[已省略请求体片段]")
+	s = strings.ReplaceAll(s, "本地拦截", "请求非法")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = collapseSpaces(s)
+	if s == "" {
+		return "请求参数或策略校验未通过"
+	}
+	return truncateRunes(s, 240)
+}
+
 // recordUsage 汇总单次请求的指标、用量与审计信息并异步写入统计存储。
 func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedModel,
 	req *transform.GeminiRequest, success bool, statusCode int, errorReason string,
 	promptTok, candTok, totalTok int, ttfb, output, total time.Duration,
 	reqStreaming bool, mode ResponseMode, finishReason, integrity string) {
+	h.recordUsageWithIntercept(ctx, resolved, req, success, statusCode, errorReason,
+		promptTok, candTok, totalTok, ttfb, output, total, reqStreaming, mode, finishReason, integrity, false)
+}
+
+func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transform.ResolvedModel,
+	req *transform.GeminiRequest, success bool, statusCode int, errorReason string,
+	promptTok, candTok, totalTok int, ttfb, output, total time.Duration,
+	reqStreaming bool, mode ResponseMode, finishReason, integrity string, localIntercept bool) {
 	if resolved == nil {
 		return
 	}
 	reqID := vertex.RequestIDFromContext(ctx)
-	if errorReason == downstreamWriteFailed {
+	if localIntercept {
+		success = false
+		errorReason = sanitizeLocalInterceptReason(ctx, errorReason)
+	} else if errorReason == downstreamWriteFailed {
 		success = false
 		statusCode = http.StatusBadGateway
 		integrity = "incomplete"
@@ -70,14 +104,18 @@ func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedM
 	} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		success = false
 		statusCode = http.StatusGatewayTimeout
-		errorReason = "request deadline exceeded"
+		if errorReason == "" || errorReason == cancellationMessage {
+			errorReason = "request deadline exceeded"
+		} else if !strings.HasPrefix(errorReason, "request deadline exceeded") {
+			errorReason = "request deadline exceeded: " + errorReason
+		}
 		integrity = "incomplete"
 	}
 	outputWritten, recordID := stats.RequestOutput(reqID)
 	diagnostics.Finalize(ctx, success, statusCode, finishReason, integrity, recordID,
 		strings.HasPrefix(errorReason, "safety block:") || integrity == "content_filter" || integrity == "incomplete")
 	if fallback := diagnostics.ThoughtSignatureFallback(ctx); fallback != "" && (!success || errorReason != "" || integrity == "incomplete") {
-		note := "Arena 曾补过 " + fallback
+		note := "代理曾自动补签 " + fallback
 		if errorReason != "" {
 			note = errorReason + " | " + note
 		}
@@ -109,6 +147,7 @@ func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedM
 		prioHeaders = *activeSnap.PriorityHeaders
 	}
 	searchGrounding := (hasSnap && activeSnap.SearchGrounding) || hasSearchGrounding(resolved, req)
+	takeoverMode := (hasSnap && activeSnap.TakeoverMode) || config.IsTakeoverModeContext(ctx)
 	thoughtKeepalive := hasSnap && activeSnap.ThoughtKeepalive
 	sigFallback := (hasSnap && activeSnap.SignatureFallback) || diagnostics.ThoughtSignatureFallback(ctx) != ""
 	queueSec := resolveEffectiveQueueTimeoutSec(ctx, resolved, h.cfg, reqStreaming)
@@ -154,6 +193,7 @@ func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedM
 	fields["api_protocol"] = apiProto
 	fields["priority_headers"] = prioHeaders
 	fields["search_grounding"] = searchGrounding
+	fields["takeover_mode"] = takeoverMode
 	fields["thought_keepalive"] = thoughtKeepalive
 	fields["signature_fallback"] = sigFallback
 	fields["queue_timeout_sec"] = queueSec
@@ -208,6 +248,10 @@ func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedM
 		return
 	}
 	contTriggered, contSegments := vertex.TimingFromContext(ctx).WinnerContinuation()
+	clientIP := clientIPFromContext(ctx)
+	if clientIP == "" && hasSnap {
+		clientIP = activeSnap.ClientIP
+	}
 	rec := db.UsageRecord{
 		TS:             time.Now().Unix(),
 		ReqID:          reqID,
@@ -232,6 +276,7 @@ func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedM
 		Success:               success,
 		StatusCode:            statusCode,
 		ErrorReason:           errorReason,
+		LocalIntercept:        localIntercept,
 		PromptTokens:          promptTok,
 		CandidatesTokens:      candTok,
 		TotalTokens:           totalTok,
@@ -242,8 +287,14 @@ func (h *handler) recordUsage(ctx context.Context, resolved *transform.ResolvedM
 		AttemptTTFBMs:  vertex.TimingFromContext(ctx).AttemptTTFB().Milliseconds(),
 		OutputMs:       output.Milliseconds(),
 		PersonalDirect: isPersonalDirectFromContext(ctx),
+		DiscordUserID:  discordUserIDFromContext(ctx),
+		ClientIP:       clientIP,
 	}
-	if express {
+	if localIntercept {
+		if rec.Channel == "" && !rec.PersonalDirect {
+			rec.Channel = "express"
+		}
+	} else if express {
 		applyExpressAccounting(&rec, h.cfg, usage)
 	} else if lastExpressNode || nodeName != "" {
 		rec.Channel, rec.UsageSource = "express", "unavailable"
@@ -314,8 +365,48 @@ func (h *handler) recordUsageSimple(ctx context.Context, resolved *transform.Res
 	req *transform.GeminiRequest, success bool, statusCode int, errorReason string,
 	promptTok, candTok, totalTok int, ttfb, output, total time.Duration,
 	reqStreaming bool, streamMode transform.StreamMode, finishReason, integrity string) {
-	h.recordUsage(ctx, resolved, req, success, statusCode, errorReason, promptTok, candTok, totalTok,
-		ttfb, output, total, reqStreaming, ResponseModeOf(reqStreaming, streamMode), finishReason, integrity)
+	h.recordUsageSimpleWithIntercept(ctx, resolved, req, success, statusCode, errorReason,
+		promptTok, candTok, totalTok, ttfb, output, total, reqStreaming, streamMode, finishReason, integrity, false)
+}
+
+func (h *handler) recordUsageSimpleWithIntercept(ctx context.Context, resolved *transform.ResolvedModel,
+	req *transform.GeminiRequest, success bool, statusCode int, errorReason string,
+	promptTok, candTok, totalTok int, ttfb, output, total time.Duration,
+	reqStreaming bool, streamMode transform.StreamMode, finishReason, integrity string, localIntercept bool) {
+	h.recordUsageWithIntercept(ctx, resolved, req, success, statusCode, errorReason, promptTok, candTok, totalTok,
+		ttfb, output, total, reqStreaming, ResponseModeOf(reqStreaming, streamMode), finishReason, integrity, localIntercept)
+}
+
+// recordLocalIntercept 记录已通过鉴权、但在发起上游尝试前被项目业务层拦截的请求（LocalIntercept=true, Success=false）。
+func (h *handler) recordLocalIntercept(ctx context.Context, rawModel string, resolved *transform.ResolvedModel,
+	req *transform.GeminiRequest, statusCode int, errorReason string, reqStreaming bool, apiProto string) {
+	if !stats.Enabled() {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if apiProto != "" && apiProtocolFromContext(ctx) == "" {
+		ctx = withAPIProtocol(ctx, apiProto)
+	}
+	if vertex.RequestIDFromContext(ctx) == "" {
+		ctx = context.WithValue(ctx, vertex.RequestIDKey{}, reqID24())
+	}
+	if resolved == nil {
+		cleanModel := strings.TrimSpace(rawModel)
+		if cleanModel != "" {
+			resolved = transform.ResolveModel(cleanModel, h.effectiveCfg(ctx))
+		} else {
+			resolved = &transform.ResolvedModel{Family: transform.FamilyText}
+		}
+	}
+	total := max(time.Duration(0), time.Since(reqStart(ctx)))
+	streamMode := transform.StreamModeAggregate
+	if reqStreaming {
+		streamMode = transform.StreamModeTrue
+	}
+	h.recordUsageSimpleWithIntercept(ctx, resolved, req, false, statusCode, errorReason,
+		0, 0, 0, total, 0, total, reqStreaming, streamMode, "", "", true)
 }
 
 // streamTimings 计算流式请求的客户端侧 TTFB、输出耗时与总耗时。

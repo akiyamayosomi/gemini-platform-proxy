@@ -20,6 +20,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/transport"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 type personalDataCacheEntry struct {
@@ -94,6 +95,19 @@ func formatPublicActiveRow(item stats.ActiveRequest, id string, activeColumns []
 			row[k] = nicknames[item.UseID]
 		}
 	}
+	if item.Status == "请求非法" {
+		row["local_intercept"] = true
+		if _, ok := row["state"]; ok {
+			row["state"] = "请求非法"
+		}
+		if _, ok := row["raw_status"]; ok {
+			row["raw_status"] = "请求非法"
+		}
+		if rawErr, ok := row["error_reason"]; ok {
+			row["error_reason"] = sanitizePublicLocalInterceptReason(fmt.Sprint(rawErr))
+		}
+	}
+	row["_k"] = id
 	return row
 }
 
@@ -108,12 +122,50 @@ func parsePublicAuditJSON(raw string) (map[string]any, bool) {
 	return audit, true
 }
 
+func withPublicInterceptQueryField(fields []string) ([]string, bool) {
+	if slices.Contains(fields, "local_intercept") {
+		return fields, true
+	}
+	out := make([]string, len(fields)+1)
+	copy(out, fields)
+	out[len(fields)] = "local_intercept"
+	return out, false
+}
+
+func isPublicRowLocalIntercept(row map[string]any) bool {
+	if row == nil {
+		return false
+	}
+	switch v := row["local_intercept"].(type) {
+	case bool:
+		return v
+	case int64:
+		return v != 0
+	case int:
+		return v != 0
+	case float64:
+		return v != 0
+	default:
+		return false
+	}
+}
+
 func formatPublicHistoryRows(rows []map[string]any, nodeFilter string, nicknames map[string]string, irCaches ...*transport.IRCache) {
+	formatPublicHistoryRowsWithIntercept(rows, nodeFilter, nicknames, true, irCaches...)
+}
+
+func formatPublicHistoryRowsWithIntercept(rows []map[string]any, nodeFilter string, nicknames map[string]string, keepFalseLocalIntercept bool, irCaches ...*transport.IRCache) {
 	var ir *transport.IRCache
 	if len(irCaches) > 0 {
 		ir = irCaches[0]
 	}
 	for _, row := range rows {
+		isIntercept := isPublicRowLocalIntercept(row)
+		if !isIntercept && !keepFalseLocalIntercept {
+			delete(row, "local_intercept")
+		} else if isIntercept {
+			row["local_intercept"] = true
+		}
 		var (
 			parsedAuditRaw   string
 			parsedAudit      map[string]any
@@ -129,6 +181,9 @@ func formatPublicHistoryRows(rows []map[string]any, nodeFilter string, nicknames
 			return parsedAudit, parsedAudit != nil
 		}
 		for key, value := range row {
+			if key == "local_intercept" {
+				continue
+			}
 			if raw, ok := value.(string); ok {
 				if extracted, handled := extractPublicAuditField(key, raw, getAudit, ir); handled {
 					row[key] = extracted
@@ -138,6 +193,29 @@ func formatPublicHistoryRows(rows []map[string]any, nodeFilter string, nicknames
 			row[key] = publicDisplayValue(key, value, nodeFilter)
 			if raw, ok := value.(string); key == "username" && ok && nicknames[raw] != "" {
 				row[key] = nicknames[raw]
+			}
+		}
+		if isIntercept {
+			if _, ok := row["result"]; ok {
+				row["result"] = "请求非法"
+			}
+			if _, ok := row["raw_status"]; ok {
+				row["raw_status"] = "请求非法"
+			}
+			if rawErr, ok := row["error_reason"]; ok {
+				row["error_reason"] = sanitizePublicLocalInterceptReason(fmt.Sprint(rawErr))
+			}
+			if rawFinish, ok := row["finish_reason"]; ok {
+				detail := ""
+				if m, okMap := rawFinish.(map[string]any); okMap {
+					if d, okStr := m["detail"].(string); okStr {
+						detail = sanitizePublicLocalInterceptReason(d)
+					}
+				}
+				row["finish_reason"] = map[string]any{
+					"label":  "请求非法",
+					"detail": detail,
+				}
 			}
 		}
 	}
@@ -368,8 +446,8 @@ func parsePersonalRange(raw string, now time.Time) (rangeKey string, fromTS int6
 		todayStart := publicBattleDayStart(now).Unix()
 		return "today", todayStart, 0, ""
 	case "yesterday":
-		todayStart := publicBattleDayStart(now).Unix()
-		return "yesterday", todayStart - 86400, todayStart, ""
+		todayStartTime := publicBattleDayStart(now)
+		return "yesterday", todayStartTime.AddDate(0, 0, -1).Unix(), todayStartTime.Unix(), ""
 	case "7d":
 		return "7d", now.Unix() - 7*86400, 0, ""
 	case "30d":
@@ -594,6 +672,7 @@ func aggregatePersonalModelsForPublic(models []db.PublicPersonalModelStat) []db.
 			b.stat.Success += m.Success
 			b.stat.Errors += m.Errors
 			b.stat.Canceled += m.Canceled
+			b.stat.Intercepted += m.Intercepted
 			b.stat.PromptTokens += m.PromptTokens
 			b.stat.OutputTokens += m.OutputTokens
 			b.stat.CachedTokens += m.CachedTokens
@@ -773,7 +852,7 @@ func computePersonalTodayRanks(players []db.PublicPlayerStats, resolvedUseIDs []
 	}
 
 	wRank, wTotal := rankBoard(func(p db.PublicPlayerStats) bool { return p.Success > 0 }, func(p db.PublicPlayerStats) float64 { return float64(p.Success) }, false)
-	rRank, rTotal := rankBoard(func(p db.PublicPlayerStats) bool { return true }, func(p db.PublicPlayerStats) float64 { return float64(p.Total429) }, false)
+	rRank, rTotal := rankBoard(func(p db.PublicPlayerStats) bool { return p.Total429 > 0 }, func(p db.PublicPlayerStats) float64 { return float64(p.Total429) }, false)
 	fRank, fTotal := rankBoard(func(p db.PublicPlayerStats) bool { return p.MinFirstMs > 0 }, func(p db.PublicPlayerStats) float64 { return float64(p.MinFirstMs) }, true)
 	hRank, hTotal := rankBoard(func(p db.PublicPlayerStats) bool { return p.Success > 0 }, func(p db.PublicPlayerStats) float64 { return float64(p.MaxSuccessMs) }, false)
 	sRank, sTotal := rankBoard(func(p db.PublicPlayerStats) bool { return p.HasCostUSD }, func(p db.PublicPlayerStats) float64 { return p.CostUSD }, false)
@@ -858,6 +937,7 @@ func (s *Server) handlePublicPersonalStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method != http.MethodPost {
+		s.recordGatewayBlockNoise(r, "method_not_allowed", http.StatusMethodNotAllowed, "个人统计接口仅允许 POST")
 		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -876,6 +956,8 @@ func (s *Server) handlePublicPersonalStatus(w http.ResponseWriter, r *http.Reque
 	}
 
 	now := time.Now()
+	tzName := tz.Name()
+	tzLabel := tz.OffsetLabel(now)
 	rangeName, fromTS, toTS, rangeErr := parsePersonalRange(req.Range, now)
 	if rangeErr != "" {
 		writeJSON(w, http.StatusBadRequest, adminErr(rangeErr))
@@ -919,8 +1001,11 @@ func (s *Server) handlePublicPersonalStatus(w http.ResponseWriter, r *http.Reque
 
 	if len(resolvedIDs) == 0 {
 		emptyResp := map[string]any{
-			"found":           false,
-			"range":           rangeName,
+			"found":                         false,
+			"timezone":                      tzName,
+			"timezone_label":                tzLabel,
+			"success_rate_include_canceled": cfg.PublicService().StatusSuccessRateIncludeCanceled,
+			"range":                         rangeName,
 			"since_ms":        fromTS * 1000,
 			"updated_at":      now.UnixMilli(),
 			"merged_count":    0,
@@ -960,9 +1045,10 @@ func (s *Server) handlePublicPersonalStatus(w http.ResponseWriter, r *http.Reque
 		statsRev = store.StatsRevision()
 	}
 	cacheKey := fmt.Sprintf(
-		"%s|%s|%d|%d|%d|%d|%s|%s|%d",
+		"%s|%s|%s|%d|%d|%d|%d|%s|%s|%d",
 		strings.Join(sortedIDs, "\x00"),
 		rangeName,
+		tzName,
 		dayStart,
 		statsRev,
 		page,
@@ -1014,11 +1100,12 @@ func (s *Server) handlePublicPersonalStatus(w http.ResponseWriter, r *http.Reque
 			}
 
 			if len(historySelected) > 0 {
-				rows, total, herr := store.PublicPersonalRecentPageBetween(sortedIDs, historySelected, fromTS, toTS, page, limit)
+				queryFields, keepInterceptField := withPublicInterceptQueryField(historySelected)
+				rows, total, herr := store.PublicPersonalRecentPageBetween(sortedIDs, queryFields, fromTS, toTS, page, limit)
 				if herr != nil {
 					warnings = append(warnings, "个人历史记录读取失败，请稍后重试")
 				} else {
-					formatPublicHistoryRows(rows, nodeFilter, nicknamesSnapshot, s.admin.deps.IR)
+					formatPublicHistoryRowsWithIntercept(rows, nodeFilter, nicknamesSnapshot, keepInterceptField, s.admin.deps.IR)
 					historyRows = rows
 					historyTot = total
 					historyPage = min(page, max(1, int((total+int64(limit)-1)/int64(limit))))
@@ -1087,8 +1174,11 @@ func (s *Server) handlePublicPersonalStatus(w http.ResponseWriter, r *http.Reque
 	scrubNicknameMatchedRows(personalActive, nicknameOnlyIDs)
 
 	resp := map[string]any{
-		"found":           true,
-		"range":           rangeName,
+		"found":                         true,
+		"timezone":                      tzName,
+		"timezone_label":                tzLabel,
+		"success_rate_include_canceled": cfg.PublicService().StatusSuccessRateIncludeCanceled,
+		"range":                         rangeName,
 		"since_ms":        fromTS * 1000,
 		"updated_at":      now.UnixMilli(),
 		"merged_count":    len(sortedIDs),

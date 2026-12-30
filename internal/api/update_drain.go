@@ -10,7 +10,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/vertex"
 )
 
-const updateDrainMessage = "(╥﹏╥) 服务需要进行版本更新，预计几秒内即可恢复服务，您几乎可以立即重试。非常非常抱歉打断您的请求！"
+const updateDrainMessage = "(╥﹏╥) 服务正在进行版本更新，本次请求已被临时中断"
 
 var errUpdateDrain = errors.New("request stopped for version update")
 
@@ -131,9 +131,7 @@ func updateDrainError() *vertex.VertexError {
 }
 
 func updateDrainBody() map[string]any {
-	return map[string]any{"error": map[string]any{
-		"code": http.StatusServiceUnavailable, "status": "UNAVAILABLE", "message": updateDrainMessage,
-	}}
+	return buildProxyErrorFromVertex(context.Background(), updateDrainError()).geminiPayload()
 }
 
 func (adm *AdminHandler) adminUpdateDrain(w http.ResponseWriter, r *http.Request) {

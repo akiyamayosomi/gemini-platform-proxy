@@ -30,6 +30,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/spool"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/transport"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/entrypool"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/exitpool"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/importer"
@@ -258,11 +259,17 @@ func (lc *lifecycleController) StopAndWait() {
 func main() {
 	setupTermuxCerts()
 
+	cfg := config.GetProvider()
+	if _, _, tzErr := tz.Set(cfg.Timezone()); tzErr != nil {
+		_, _, _ = tz.Set(tz.DefaultTimezone)
+	}
+
 	logDir := filepath.Join(filepath.Dir(config.ConfigDir()), "logs")
 	dailyLogger := logger.NewDailyLogger(logDir)
-	log.SetOutput(io.MultiWriter(os.Stderr, dailyLogger))
+	dailyLogger.SetRetentionDays(cfg.RuntimeLogRetentionDays())
+	log.SetFlags(0)
+	log.SetOutput(tz.NewLogWriter(io.MultiWriter(os.Stderr, dailyLogger)))
 
-	cfg := config.GetProvider()
 	adminPath, adminPathCreated, err := config.EnsureAdminPathTracked()
 	if err != nil {
 		log.Fatalf("[GPP] 初始化管理后台路径失败: %v", err)
@@ -292,8 +299,11 @@ func main() {
 	httpLogStore := db.NewHTTPLogStoreWithReader(database, reader)
 	stats.InitHTTPLog(httpLogStore)
 	stats.SetHTTPLogEnabled(cfg.HTTPLogEnabled())
+	stats.SetHTTPLogIncludeProbe(cfg.HTTPLogIncludeProbe())
+	stats.SetHTTPLogRedactSensitive(cfg.HTTPLogRedactSensitive())
 	stats.SetHTTPLogRetentionDays(cfg.HTTPLogRetentionDays())
 	stats.SetFailureDiagnosticRetentionDays(cfg.FailureDiagnosticRetentionDays())
+	stats.SetFailureDiagnosticMaxKB(cfg.FailureDiagnosticMaxKB())
 	stats.SetHTTPLogBodyCapBytes(config.Multiply(cfg.HTTPLogBodyCapKB(), 1024))
 	defer stats.CloseHTTPLog()
 
@@ -561,6 +571,8 @@ func main() {
 				if s == syscall.SIGHUP {
 					config.InvalidateCache()
 					config.InvalidateModelsCache()
+					_, _, _ = tz.Set(cfg.Timezone())
+					dailyLogger.SetRetentionDays(cfg.RuntimeLogRetentionDays())
 					api.ApplyRuntimeHotSettings(cfg)
 					log.Printf("[GPP] 收到 SIGHUP，已重载配置与模型缓存")
 					if err := dialer.SyncEntryPool(); err != nil {

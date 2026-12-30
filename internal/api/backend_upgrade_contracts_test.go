@@ -635,14 +635,33 @@ func TestDoubleVersionPathsAndPriorityHeaders(t *testing.T) {
 	mu.Unlock()
 }
 
-// 5. 验证不受支持的 vx1. 凭据包在 Gemini 流式与 OpenAI 流式对话下先输出引导正文帧再输出错误帧，GET /models 回 401。
+// 5. 验证不受支持的 vx1. 凭据包在 standard 模式下返 401，在 auth_chat_reply 模式下流式返 200 纯聊天回复（不追加 error 帧），GET /models 始终返 401。
 func TestLegacyCredentialBundle_DualPromptInStreams(t *testing.T) {
 	ts, _ := newDynamicFullServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("legacy credential must never hit upstream")
 		w.WriteHeader(http.StatusInternalServerError)
 	}, nil)
 
-	// 5a. Gemini 流式对话 -> 先正文帧，后 401 错误帧
+	// 5.0 默认 standard 模式下，流式生成也返回标准 HTTP 401 三段式错误
+	stdReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/express/yes/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	stdReq.Header.Set("Authorization", "Bearer vx1.eyJ2IjoxfQ")
+	stdReq.Header.Set("Content-Type", "application/json")
+	stdResp, err := http.DefaultClient.Do(stdReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdRaw, _ := io.ReadAll(stdResp.Body)
+	stdResp.Body.Close()
+	if stdResp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(stdRaw), "HTTP 401 |") || !strings.Contains(string(stdRaw), ts.URL+"/credentials") {
+		t.Fatalf("standard mode legacy cred expected 401 three-part error, got status=%d body=%s", stdResp.StatusCode, stdRaw)
+	}
+
+	// 切换为 auth_chat_reply：POST 生成接口返 HTTP 200 纯聊天回复（正常收尾，绝不追加易清空消息的 error 帧）
+	if err := config.WriteSettings(map[string]any{"error_response_mode": config.ErrorResponseModeAuthChatReply}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5a. Gemini 流式对话 -> 200 单帧 STOP 聊天回复，无 error 帧
 	gemReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/express/yes/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
 	gemReq.Header.Set("Authorization", "Bearer vx1.eyJ2IjoxfQ")
 	gemReq.Header.Set("Content-Type", "application/json")
@@ -652,17 +671,14 @@ func TestLegacyCredentialBundle_DualPromptInStreams(t *testing.T) {
 	}
 	gemFrames := parseSSEDataFrames(t, gemResp)
 	gemResp.Body.Close()
-	if gemResp.StatusCode != http.StatusOK || len(gemFrames) != 2 {
-		t.Fatalf("Gemini stream legacy cred expected 200 with 2 SSE frames, got status=%d frames=%v", gemResp.StatusCode, gemFrames)
+	if gemResp.StatusCode != http.StatusOK || len(gemFrames) != 1 {
+		t.Fatalf("Gemini stream legacy cred expected 200 with 1 clean STOP SSE frame, got status=%d frames=%v", gemResp.StatusCode, gemFrames)
 	}
-	if !strings.Contains(gemFrames[0], `"candidates"`) || !strings.Contains(gemFrames[0], ts.URL+"/credentials") || !strings.Contains(gemFrames[0], "生成新的代理密码") {
-		t.Fatalf("Gemini frame 1 missing candidate notice with origin/credentials: %s", gemFrames[0])
-	}
-	if !strings.Contains(gemFrames[1], `"error"`) || !strings.Contains(gemFrames[1], `"UNAUTHENTICATED"`) {
-		t.Fatalf("Gemini frame 2 missing 401 error frame: %s", gemFrames[1])
+	if !strings.Contains(gemFrames[0], `"candidates"`) || !strings.Contains(gemFrames[0], `"STOP"`) || !strings.Contains(gemFrames[0], ts.URL+"/credentials") || !strings.Contains(gemFrames[0], "生成新的代理密码") || strings.Contains(gemFrames[0], `"error"`) {
+		t.Fatalf("Gemini chat reply frame mismatch: %s", gemFrames[0])
 	}
 
-	// 5b. OpenAI 流式对话（双层路径 /v1/v1/chat/completions）-> 先 chunk 正文帧，后 error 帧 + [DONE]
+	// 5b. OpenAI 流式对话（双层路径 /v1/v1/chat/completions）-> 200 正文 chunk + stop chunk + [DONE]，绝不追加 error 帧
 	oaiReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/express/yes/v1/v1/chat/completions", strings.NewReader(`{"model":"gemini-4-argon","messages":[{"role":"user","content":"hi"}],"stream":true}`))
 	oaiReq.Header.Set("Authorization", "Bearer vx1.eyJ2IjoxfQ")
 	oaiReq.Header.Set("Content-Type", "application/json")
@@ -684,8 +700,9 @@ func TestLegacyCredentialBundle_DualPromptInStreams(t *testing.T) {
 	}
 	if len(dataLines) != 2 ||
 		!strings.Contains(dataLines[0], `"chat.completion.chunk"`) || !strings.Contains(dataLines[0], ts.URL+"/credentials") ||
-		!strings.Contains(dataLines[1], `"legacy_credential_bundle"`) {
-		t.Fatalf("OpenAI stream frames mismatch: %v", dataLines)
+		!strings.Contains(dataLines[1], `"finish_reason":"stop"`) ||
+		strings.Contains(oaiStr, `"error"`) {
+		t.Fatalf("OpenAI stream chat reply frames mismatch (must finish cleanly without error frame): %v", dataLines)
 	}
 
 	// 5c. GET .../models 仍返回 401 JSON 带引导语
@@ -808,9 +825,9 @@ func TestAppearance16MBWallpaperCustomPaletteAndDiagnosticRetention(t *testing.T
 			"--bg-saturate:1.25",
 			"--bg-blur:6px",
 			"--bg-size:contain",
-			"--bg-pos-x:left",
-			"--bg-pos-y:top",
-			"--bg-pos:left top",
+			"--bg-pos-x:0%",
+			"--bg-pos-y:0%",
+			"--bg-pos:0% 0%",
 			"--radius:22px",
 			"--card-rgb:",
 			"--veil-rgb:",

@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/jsonx"
 )
 
@@ -17,6 +20,12 @@ var (
 	sseWriteTimeout    = 30 * time.Second
 	sseEmptyDataFrame  = []byte("data: {}\n\n")
 	sseKeepAliveFrame  = []byte(": keep-alive\n\n")
+
+	// RFC 8259 JSON 前导空白保活参数（可在测试中覆写）。
+	jsonKeepaliveSpace            = []byte(" ")
+	jsonKeepaliveMinDelay         = 5 * time.Second
+	jsonKeepaliveMaxDelay         = 15 * time.Second
+	jsonKeepaliveIntervalOverride time.Duration
 )
 
 // sseWriter 是带刷新的 SSE 响应写出器；write 返回 false 表示客户端断开或写超时。
@@ -169,4 +178,183 @@ func (sw *sseWriter) idleHeartbeat(ctx context.Context, interval time.Duration, 
 		once.Do(stop)
 		<-done
 	}
+}
+
+// resolveJSONKeepaliveTiming 计算非流式 upstream_stream 模式下的前导空白保活启动延迟与周期。
+// 延迟阈值取 min(15s, max(stream_heartbeat_seconds, 5s))；若心跳秒数为 0 则默认每 15s 保活一次，
+// 确保快速请求及早期 4xx/5xx 失败仍正常返回原始 HTTP 状态码，而长耗时请求不会触发 100s 524 超时。
+func resolveJSONKeepaliveTiming(cfg config.ConfigProvider) (initialDelay, interval time.Duration) {
+	if jsonKeepaliveIntervalOverride > 0 {
+		return jsonKeepaliveIntervalOverride, jsonKeepaliveIntervalOverride
+	}
+	hbSec := 0
+	if cfg != nil {
+		hbSec = cfg.StreamHeartbeatSeconds()
+	}
+	if hbSec <= 0 {
+		return jsonKeepaliveMaxDelay, jsonKeepaliveMaxDelay
+	}
+	interval = config.Duration(hbSec, time.Second)
+	initialDelay = interval
+	if initialDelay < jsonKeepaliveMinDelay {
+		initialDelay = jsonKeepaliveMinDelay
+	}
+	if initialDelay > jsonKeepaliveMaxDelay {
+		initialDelay = jsonKeepaliveMaxDelay
+	}
+	return initialDelay, interval
+}
+
+// jsonKeepaliveWriter 为非流式 application/json 响应提供 RFC 8259 合法前导空白保活。
+// 未触发保活前仍保持响应头未提交，失败可正常写出原始 HTTP 4xx/5xx；一旦到达延迟阈值，
+// 提交 HTTP 200 application/json 并周期写出单字节空格并 Flush，结束时先彻底停止保活协程再写出完整合法 JSON。
+type jsonKeepaliveWriter struct {
+	mu          sync.Mutex
+	w           http.ResponseWriter
+	flush       func() error
+	wroteHeader bool
+	writeFailed bool
+	stopped     bool
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	stopOnce    sync.Once
+}
+
+func newJSONKeepaliveWriter(w http.ResponseWriter) *jsonKeepaliveWriter {
+	_, canFlush := w.(http.Flusher)
+	jw := &jsonKeepaliveWriter{
+		w:      w,
+		stopCh: make(chan struct{}),
+	}
+	if canFlush {
+		jw.flush = http.NewResponseController(w).Flush
+	}
+	return jw
+}
+
+func (jw *jsonKeepaliveWriter) start(ctx context.Context, initialDelay, interval time.Duration, onFailure context.CancelFunc) {
+	if jw == nil || jw.flush == nil || initialDelay <= 0 || interval <= 0 {
+		return
+	}
+	jw.doneCh = make(chan struct{})
+	go func() {
+		defer close(jw.doneCh)
+		timer := time.NewTimer(initialDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-jw.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				jw.mu.Lock()
+				if jw.stopped || jw.writeFailed || ctx.Err() != nil {
+					jw.mu.Unlock()
+					return
+				}
+				if !jw.wroteHeader {
+					jw.w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					jw.w.Header().Set("Cache-Control", "no-cache, no-transform")
+					jw.w.Header().Set("X-Accel-Buffering", "no")
+					jw.w.WriteHeader(http.StatusOK)
+					jw.wroteHeader = true
+				}
+				releaseDeadline, _ := applyWriteDeadline(jw.w, sseHeartbeatWriteTimeout)
+				n, err := jw.w.Write(jsonKeepaliveSpace)
+				ok := err == nil && n == len(jsonKeepaliveSpace)
+				if ok && jw.flush != nil {
+					if jw.flush() != nil {
+						ok = false
+					}
+				}
+				releaseDeadline(ok)
+				if !ok {
+					jw.writeFailed = true
+					jw.mu.Unlock()
+					if onFailure != nil {
+						onFailure()
+					}
+					return
+				}
+				jw.mu.Unlock()
+				timer.Reset(interval)
+			}
+		}
+	}()
+}
+
+func (jw *jsonKeepaliveWriter) stop() {
+	if jw == nil {
+		return
+	}
+	jw.stopOnce.Do(func() {
+		jw.mu.Lock()
+		jw.stopped = true
+		jw.mu.Unlock()
+		close(jw.stopCh)
+	})
+	if jw.doneCh != nil {
+		<-jw.doneCh
+	}
+}
+
+func (jw *jsonKeepaliveWriter) hasStarted() bool {
+	if jw == nil {
+		return false
+	}
+	jw.mu.Lock()
+	defer jw.mu.Unlock()
+	return jw.wroteHeader
+}
+
+func (jw *jsonKeepaliveWriter) hasFailed() bool {
+	if jw == nil {
+		return false
+	}
+	jw.mu.Lock()
+	defer jw.mu.Unlock()
+	return jw.writeFailed
+}
+
+// writeFinalJSON 停止保活并写出最终完整合法 JSON。
+// 若未发过前导空白则按 status 正常写出；若已发过 200 头与前导空白则直接紧接写出完整 JSON 并 Flush。
+func (jw *jsonKeepaliveWriter) writeFinalJSON(status int, body any) error {
+	if jw == nil {
+		return errors.New("nil jsonKeepaliveWriter")
+	}
+	jw.stop()
+	jw.mu.Lock()
+	defer jw.mu.Unlock()
+	if jw.writeFailed {
+		return errors.New(downstreamWriteFailed)
+	}
+	if !jw.wroteHeader {
+		return writeJSON(jw.w, status, body)
+	}
+	data, err := jsonx.Marshal(body)
+	if err != nil {
+		data = []byte(`{"error":{"message":"响应序列化失败","type":"server_error","code":500}}`)
+	}
+	releaseDeadline, _ := applyWriteDeadline(jw.w, sseWriteTimeout)
+	n, writeErr := jw.w.Write(data)
+	if writeErr != nil {
+		jw.writeFailed = true
+		releaseDeadline(false)
+		return writeErr
+	}
+	if n != len(data) {
+		jw.writeFailed = true
+		releaseDeadline(false)
+		return io.ErrShortWrite
+	}
+	if jw.flush != nil {
+		if fErr := jw.flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+			jw.writeFailed = true
+			releaseDeadline(false)
+			return fErr
+		}
+	}
+	releaseDeadline(true)
+	return err
 }

@@ -1,14 +1,25 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
 )
+
+// adminActiveRequestView 在 stats.ActiveRequest 基础上追加项目昵称与 Discord 昵称展示字段，
+// 保持原有全部 JSON 字段完全向下兼容。
+type adminActiveRequestView struct {
+	stats.ActiveRequest
+	ProjectNickname    string `json:"project_nickname,omitempty"`
+	DiscordDisplayName string `json:"discord_display_name,omitempty"`
+	DiscordUsername    string `json:"discord_username,omitempty"`
+}
 
 // adminGetLiveOverview 直接从内存快照返回实时运行概览，不查询 SQLite 统计库。
 func (adm *AdminHandler) adminGetLiveOverview(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +79,7 @@ func (adm *AdminHandler) adminGetLiveOverview(w http.ResponseWriter, r *http.Req
 		}
 	}
 	if r.URL.Query().Get("monitor") == "1" {
-		body["active"] = adm.mergedActiveRequests()
+		body["active"] = adm.enrichedActiveRequests(r.Context())
 	}
 	writeJSON(w, http.StatusOK, body)
 }
@@ -80,9 +91,82 @@ func (adm *AdminHandler) mergedActiveRequests() []stats.ActiveRequest {
 	return stats.ActiveRequests()
 }
 
-// adminGetMergedActiveRequests 返回本机与排干槽位合并去重后的在途请求列表。
-func (adm *AdminHandler) adminGetMergedActiveRequests(w http.ResponseWriter, _ *http.Request) {
-	active := adm.mergedActiveRequests()
+// enrichedActiveRequests 获取合并后的在途请求并单次批量补齐项目昵称与 Discord 展示名（零 N+1）。
+// 若当前无在途请求或未注入统计存储，则直接返回内存视图而不触碰数据库。
+func (adm *AdminHandler) enrichedActiveRequests(ctx context.Context) []adminActiveRequestView {
+	raw := adm.mergedActiveRequests()
+	out := make([]adminActiveRequestView, len(raw))
+	if len(raw) == 0 {
+		return out
+	}
+	projectIDs := make([]string, 0, len(raw)*2)
+	discordIDs := make([]string, 0, len(raw))
+	for i, item := range raw {
+		out[i] = adminActiveRequestView{ActiveRequest: item}
+		if item.UseID != "" {
+			projectIDs = append(projectIDs, item.UseID)
+		}
+		if item.ExpressProject != "" && item.ExpressProject != item.UseID {
+			projectIDs = append(projectIDs, item.ExpressProject)
+		}
+		if item.DiscordUserID != "" {
+			discordIDs = append(discordIDs, item.DiscordUserID)
+		}
+	}
+
+	nicknames, dcUsers := adm.batchLookupDisplayNames(ctx, adm.deps.Stats, projectIDs, discordIDs)
+	for i := range out {
+		if nick := nicknames[out[i].UseID]; nick != "" {
+			out[i].ProjectNickname = nick
+		} else if nick := nicknames[out[i].ExpressProject]; nick != "" {
+			out[i].ProjectNickname = nick
+		}
+		if uid := out[i].DiscordUserID; uid != "" {
+			if info, ok := dcUsers[uid]; ok {
+				out[i].DiscordDisplayName = discordDisplayName(info.Username, info.GlobalName, info.GuildNick, info.DiscordUserID)
+				out[i].DiscordUsername = info.Username
+			}
+		}
+	}
+	return out
+}
+
+// batchLookupDisplayNames 单次批量查询项目昵称与 Discord 展示名，供在途监控与请求历史共用（零 N+1）。
+func (adm *AdminHandler) batchLookupDisplayNames(
+	ctx context.Context,
+	store *db.UsageStore,
+	projectIDs []string,
+	discordIDs []string,
+) (map[string]string, map[string]db.DiscordUserDisplayInfo) {
+	if store == nil || (len(projectIDs) == 0 && len(discordIDs) == 0) {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	var (
+		nicknames map[string]string
+		dcUsers   map[string]db.DiscordUserDisplayInfo
+	)
+	if len(projectIDs) > 0 {
+		if res, err := store.ProjectNicknamesByIDs(queryCtx, projectIDs); err == nil {
+			nicknames = res
+		}
+	}
+	if len(discordIDs) > 0 {
+		if res, err := store.GetDiscordUsersDisplayByIDs(queryCtx, discordIDs); err == nil {
+			dcUsers = res
+		}
+	}
+	return nicknames, dcUsers
+}
+
+// adminGetMergedActiveRequests 返回本机与排干槽位合并去重后的在途请求列表（附带昵称与来源 IP）。
+func (adm *AdminHandler) adminGetMergedActiveRequests(w http.ResponseWriter, r *http.Request) {
+	active := adm.enrichedActiveRequests(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"active": active, "count": len(active)})
 }
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,13 +25,49 @@ type OpenAIHandler struct {
 	handler
 }
 
+func (o *OpenAIHandler) ensureErrorRenderCtx(ctx context.Context, model string, isStream bool) context.Context {
+	rc, ok := errorRenderContextFrom(ctx)
+	if !ok {
+		rc = errorRenderContext{
+			MaskProjects: shouldMaskProjectsForContext(ctx),
+			TakeoverMode: config.IsTakeoverModeContext(ctx),
+		}
+	}
+	rc.Proto = errorProtoOpenAI
+	rc.IsGenerate = true
+	rc.IsStream = isStream
+	if model != "" {
+		rc.Model = model
+	}
+	if p := vertex.PublicRaceFrom(ctx); p != nil {
+		rc.MaskProjects = false
+		if !p.Adjust {
+			rc.NoChatReply = true
+		}
+	}
+	if rc.Cfg == nil {
+		rc.Cfg = o.cfg
+	}
+	return withErrorRenderContext(ctx, rc)
+}
+
+func (o *OpenAIHandler) writeOpenAILocalError(w http.ResponseWriter, r *http.Request, status int, errCode, param, msg string) int {
+	_, sg := defaultTranslationAndSuggestion(status)
+	if status == http.StatusRequestEntityTooLarge {
+		errCode = "payload_too_large"
+	} else if errCode == "" {
+		errCode = defaultErrorCodeForHTTP(status)
+	}
+	return writeStructuredLocalError(w, r, errorProtoOpenAI, status, errCode, param, msg, sg, 0, false)
+}
+
 // handleChatCompletions 处理 /v1/chat/completions 请求。
 func (o *OpenAIHandler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		o.openaiError(w, http.StatusMethodNotAllowed, "仅支持 POST 请求", transform.OpenAIErrTypeInvalidRequest, "")
+		writeMethodNotAllowedError(w, errorProtoOpenAI, http.MethodPost)
 		return
 	}
-	r = r.WithContext(withAPIProtocol(r.Context(), "OpenAI"))
+	r = r.WithContext(o.ensureErrorRenderCtx(withAPIProtocol(r.Context(), "OpenAI"), "", false))
 
 	start := reqStart(r.Context())
 	reqID := vertex.RequestIDFromContext(r.Context())
@@ -44,70 +79,98 @@ func (o *OpenAIHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 
 	var in transform.OpenAIChatRequest
 	if err := decodeOpenAIInput(r, &in); err != nil {
-		o.openaiError(w, http.StatusBadRequest, "请求体不是有效的 JSON", transform.OpenAIErrTypeInvalidRequest, "")
+		if isMaxBytesError(err) {
+			o.writeVertexError(w, r.Context(), payloadTooLargeVertexError(err, o.cfg))
+			o.recordLocalIntercept(r.Context(), "", nil, nil, http.StatusRequestEntityTooLarge, "request body too large", false, "OpenAI")
+			return
+		}
+		o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_json", "", "请求体不是有效的 JSON")
+		o.recordLocalIntercept(r.Context(), "", nil, nil, http.StatusBadRequest, "invalid request body", false, "OpenAI")
 		return
 	}
+	r = r.WithContext(o.ensureErrorRenderCtx(r.Context(), in.Model, in.Stream))
 	if strings.TrimSpace(in.Model) == "" {
-		o.openaiError(w, http.StatusBadRequest, "缺少 model 字段", transform.OpenAIErrTypeInvalidRequest, "model")
+		o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_request_error", "model", "缺少 model 字段")
+		o.recordLocalIntercept(r.Context(), "", nil, nil, http.StatusBadRequest, "缺少 model 字段", in.Stream, "OpenAI")
 		return
 	}
 
 	ctx := r.Context()
+	effCfg := o.effectiveCfg(ctx)
+	policy := config.RequestPolicyFrom(effCfg)
 	public := vertex.PublicRaceFrom(ctx) != nil
 	if public {
 		var err error
-		ctx, err = preparePublicModel(ctx, in.Model, o.cfg)
+		ctx, err = preparePublicModel(ctx, in.Model, effCfg)
 		if err != nil {
-			o.openaiError(w, http.StatusBadRequest, err.Error(), transform.OpenAIErrTypeInvalidRequest, "model")
+			o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_request_error", "model", err.Error())
+			o.recordLocalIntercept(ctx, in.Model, transform.ResolveModel(in.Model, effCfg), nil, http.StatusBadRequest, err.Error(), in.Stream, "OpenAI")
 			return
 		}
 		r = r.WithContext(ctx)
 	} else {
 		var err error
-		ctx, err = preparePersonalModel(ctx, in.Model, o.cfg)
+		ctx, err = preparePersonalModel(ctx, in.Model, effCfg)
 		if err != nil {
-			o.openaiError(w, http.StatusBadRequest, err.Error(), transform.OpenAIErrTypeInvalidRequest, "model")
+			o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_request_error", "model", err.Error())
+			o.recordLocalIntercept(ctx, in.Model, transform.ResolveModel(in.Model, effCfg), nil, http.StatusBadRequest, err.Error(), in.Stream, "OpenAI")
 			return
 		}
 		r = r.WithContext(ctx)
 	}
-	resolved := resolveRequestModel(ctx, in.Model, o.cfg)
+	resolved := resolveRequestModel(ctx, in.Model, effCfg)
 	image := public && resolved.Family == transform.FamilyImage
 	if resolved.Family != transform.FamilyText && !image {
-		o.openaiError(w, http.StatusBadRequest,
-			"模型 "+resolved.ActualModel+" 为非文本模型，不支持该对话接口",
-			transform.OpenAIErrTypeInvalidRequest, "model")
+		msg := "模型 " + resolved.ActualModel + " 为非文本模型，不支持该对话接口"
+		o.writeOpenAILocalError(w, r, http.StatusBadRequest, "model_not_found", "model", msg)
+		o.recordLocalIntercept(ctx, in.Model, resolved, nil, http.StatusBadRequest, msg, in.Stream, "OpenAI")
 		return
 	}
 	if image && in.Stream {
-		o.openaiError(w, http.StatusBadRequest, "图片模型在对话接口中仅支持非流式请求（stream=false）", transform.OpenAIErrTypeInvalidRequest, "stream")
+		msg := "图片模型在对话接口中仅支持非流式请求（stream=false）"
+		o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_request_error", "stream", msg)
+		o.recordLocalIntercept(ctx, in.Model, resolved, nil, http.StatusBadRequest, msg, true, "OpenAI")
 		return
 	}
 
-	gemReq, _, err := transform.OpenAIChatToGemini(&in, resolved.ActualModel, o.cfg)
+	unadjusted := false
+	if p := vertex.PublicRaceFrom(ctx); p != nil && !p.Adjust {
+		unadjusted = true
+	}
+	inForConvert := &in
+	convertCfg := effCfg
+	if unadjusted {
+		convertCfg = nil
+	} else {
+		urlThinking, _ := ctx.Value(publicThinkingKey{}).(string)
+		if urlThinking != "" || policy.ForceOverrideThinking {
+			inForConvert = stripOpenAIThinkingStrengthForOverride(&in)
+		}
+	}
+
+	gemReq, _, err := transform.OpenAIChatToGemini(inForConvert, resolved.ActualModel, convertCfg)
 	if err != nil {
 		status := http.StatusBadRequest
-		o.openaiError(w, status, err.Error(), transform.OpenAIErrTypeInvalidRequest, "")
-		total := time.Since(start)
-		o.recordUsageSimple(r.Context(), resolved, nil, false, status, err.Error(), 0, 0, 0, total, 0, total, false, transform.StreamModeAggregate, "", "")
+		o.writeOpenAILocalError(w, r, status, "invalid_request_error", "", err.Error())
+		o.recordLocalIntercept(r.Context(), in.Model, resolved, nil, status, err.Error(), in.Stream, "OpenAI")
 		return
 	}
-	if p := vertex.PublicRaceFrom(ctx); p != nil && !p.Adjust {
+	if unadjusted {
 		gemReq.Unadjusted = true
-	}
-	if search, _ := ctx.Value(publicSearchKey{}).(*transform.ResolvedModel); search != nil {
-		if err := preparePublicSearch(gemReq, search.ActualModel); err != nil {
-			o.openaiError(w, http.StatusBadRequest, err.Error(), transform.OpenAIErrTypeInvalidRequest, "tools")
-			return
-		}
 	}
 	if image {
 		if err := transform.ConfigureOpenAIChatImage(gemReq, resolved.ActualModel, in.Size); err != nil {
-			o.openaiError(w, http.StatusBadRequest, err.Error(), transform.OpenAIErrTypeInvalidRequest, "size")
+			o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_request_error", "size", err.Error())
+			o.recordLocalIntercept(ctx, in.Model, resolved, gemReq, http.StatusBadRequest, err.Error(), in.Stream, "OpenAI")
 			return
 		}
 	}
 	gemReq.Continuation = gemReq.Continuation || strings.EqualFold(r.Header.Get("X-Vertex-Continuation"), "suffix")
+	if err := o.prepareRequestToolsAndPolicy(ctx, resolved, gemReq); err != nil {
+		o.writeOpenAILocalError(w, r, http.StatusBadRequest, "invalid_tool_or_schema", "tools", err.Error())
+		o.recordLocalIntercept(ctx, in.Model, resolved, gemReq, http.StatusBadRequest, err.Error(), in.Stream, "OpenAI")
+		return
+	}
 
 	promptTok := vertex.EstimateRequestTokens(gemReq)
 	o.logOpenAIRequest("ChatCompletions", in.Model, resolved.ActualModel)
@@ -115,7 +178,80 @@ func (o *OpenAIHandler) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		o.streamGenerate(w, r, resolved, gemReq, &in, reqID, respID, created, start, promptTok)
 		return
 	}
+	if !gemReq.Unadjusted && resolved.Family == transform.FamilyText {
+		switch policy.NonStreamMode {
+		case config.NonStreamModeFakeStream:
+			o.streamGenerate(w, r.WithContext(o.ensureErrorRenderCtx(withForcedStreamMode(r.Context(), transform.StreamModeAggregate), in.Model, true)), resolved, gemReq, &in, reqID, respID, created, start, promptTok)
+			return
+		case config.NonStreamModeStream:
+			o.streamGenerate(w, r.WithContext(o.ensureErrorRenderCtx(withForcedStreamMode(r.Context(), transform.StreamModeTrue), in.Model, true)), resolved, gemReq, &in, reqID, respID, created, start, promptTok)
+			return
+		}
+	}
 	o.completeGenerate(w, r.WithContext(vertex.WithoutExpressQueueTimeout(r.Context())), resolved, gemReq, in.Model, reqID, respID, created, start, promptTok)
+}
+
+func stripOpenAIThinkingStrengthForOverride(in *transform.OpenAIChatRequest) *transform.OpenAIChatRequest {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.ReasoningEffort = ""
+	if in.Reasoning != nil {
+		rc := *in.Reasoning
+		if rc.Exclude == nil && rc.Enabled == nil && (strings.TrimSpace(rc.Effort) != "" || rc.MaxTokens != nil) {
+			tr := true
+			rc.Enabled = &tr
+		}
+		rc.Effort = ""
+		rc.MaxTokens = nil
+		cp.Reasoning = &rc
+	}
+	if in.Thinking != nil {
+		tc := *in.Thinking
+		tc.BudgetTokens = nil
+		cp.Thinking = &tc
+	}
+	if in.Google != nil {
+		gc := *in.Google
+		if gc.ThinkingConfig != nil {
+			tcc := *gc.ThinkingConfig
+			tcc.ThinkingLevel = ""
+			tcc.ThinkingBudget = nil
+			gc.ThinkingConfig = &tcc
+		}
+		cp.Google = &gc
+	}
+	if in.ExtraBody != nil {
+		eb := *in.ExtraBody
+		if eb.Reasoning != nil {
+			rc := *eb.Reasoning
+			if rc.Exclude == nil && rc.Enabled == nil && (strings.TrimSpace(rc.Effort) != "" || rc.MaxTokens != nil) {
+				tr := true
+				rc.Enabled = &tr
+			}
+			rc.Effort = ""
+			rc.MaxTokens = nil
+			eb.Reasoning = &rc
+		}
+		if eb.Thinking != nil {
+			tc := *eb.Thinking
+			tc.BudgetTokens = nil
+			eb.Thinking = &tc
+		}
+		if eb.Google != nil {
+			gc := *eb.Google
+			if gc.ThinkingConfig != nil {
+				tcc := *gc.ThinkingConfig
+				tcc.ThinkingLevel = ""
+				tcc.ThinkingBudget = nil
+				gc.ThinkingConfig = &tcc
+			}
+			eb.Google = &gc
+		}
+		cp.ExtraBody = &eb
+	}
+	return &cp
 }
 
 func decodeOpenAIInput(r *http.Request, in *transform.OpenAIChatRequest) error {
@@ -140,6 +276,7 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 	statusCode := http.StatusInternalServerError
 	errorReason := ""
 	success := false
+	localIntercept := false
 	finishReason := ""
 	candTok := 0
 	totalTok := promptTok
@@ -147,8 +284,10 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 	// 响应完整性根因分类（错误路径保持空串=未跟踪）。
 	integrityOutcome := ""
 
+	effCfg := o.effectiveCfg(r.Context())
+	policy := config.RequestPolicyFrom(effCfg)
 	upstreamTiming := vertex.NewUpstreamTiming()
-	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), o.cfg)
+	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), effCfg)
 	defer cancel()
 	startTrackedReq(requestCtx, reqID, resolved.ActualModel, "", keyNameFromContext(requestCtx), false)
 	o.initActiveReqExtras(requestCtx, reqID, resolved, false)
@@ -157,31 +296,96 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 	upstreamTiming.SetOnWinner(func() { pushUpstreamTTFB(reqID, requestCtx) })
 	defer func() {
 		total := time.Since(start)
-		o.recordUsageSimple(requestCtx, resolved, gemReq, success, statusCode, errorReason,
-			promptTok, candTok, totalTok, total, 0, total, false, streamMode, finishReason, integrityOutcome)
+		o.recordUsageSimpleWithIntercept(requestCtx, resolved, gemReq, success, statusCode, errorReason,
+			promptTok, candTok, totalTok, total, 0, total, false, streamMode, finishReason, integrityOutcome, localIntercept)
 		stats.StopReq(reqID)
 	}()
 
-	// 强制工具调用上下文必须在任何上游尝试之前固化（与 Gemini 端点同一约束）。
-	o.prepareForcedTool(resolved, gemReq)
 	// 回显将被剥离的不支持参数（OpenAI 端点恒为文本家族）。
 	applyDroppedParamsHeader(w, resolved, gemReq)
 	// 记录请求追踪字段。
 	o.writeReqTrace(reqID, resolved, gemReq, ResponseSingle)
 
+	var keepalive *jsonKeepaliveWriter
+	if !gemReq.Unadjusted && resolved.Family == transform.FamilyText && policy.NonStreamMode == config.NonStreamModeUpstreamStream {
+		keepalive = newJSONKeepaliveWriter(w)
+		initialDelay, interval := resolveJSONKeepaliveTiming(effCfg)
+		keepalive.start(requestCtx, initialDelay, interval, cancel)
+		defer keepalive.stop()
+	}
+
 	resp, ve := o.executePipelineChat(requestCtx, resolved, gemReq)
-	if ve == nil && !claimUpdateOutput(requestCtx) {
+	if keepalive != nil {
+		keepalive.stop()
+	}
+	if (ve == nil || isSafetyBlock(ve)) && !claimUpdateOutput(requestCtx) {
 		ve = updateDrainError()
 	}
 	ve, terminalDetail := geminiTerminalResult(r.Context(), requestCtx, reqID, ve)
 	pushUpstreamTTFB(reqID, requestCtx)
+	if keepalive != nil && keepalive.hasFailed() {
+		cancel()
+		statusCode, errorReason = downstreamFailureStatus(r.Context())
+		return
+	}
 	if ve != nil {
+		if errors.Is(ve, errLocalStrategyValidation) {
+			localIntercept = true
+		}
 		if isSafetyBlock(ve) {
+			// 非流式安全拦截与流式及 Gemini 口径统一：返回 HTTP 200 + finish_reason: "content_filter"。
+			fr := "content_filter"
+			out := &transform.OpenAIChatResponse{
+				ID:      respID,
+				Object:  transform.OpenAIObjectComplete,
+				Created: created,
+				Model:   modelName,
+				Choices: []transform.OpenAIChoice{{
+					Index:        0,
+					Message:      &transform.OpenAIMessage{Role: "assistant", Content: ""},
+					FinishReason: &fr,
+				}},
+				Usage: &transform.OpenAIUsage{
+					PromptTokens:     promptTok,
+					CompletionTokens: 0,
+					TotalTokens:      promptTok,
+				},
+			}
+			var writeErr error
+			if keepalive != nil {
+				writeErr = keepalive.writeFinalJSON(http.StatusOK, out)
+			} else {
+				writeErr = writeJSON(w, http.StatusOK, out)
+			}
+			if writeErr != nil {
+				cancel()
+				statusCode, errorReason = downstreamFailureStatus(r.Context())
+				return
+			}
 			safetyFR := safetyFinishReason(ve)
 			finishReason = safetyFR
 			var integrityGuard transform.StreamIntegrityGuard
 			integrityGuard.MarkSafety(safetyFR)
 			integrityOutcome = integrityGuard.Finalize().Outcome
+			stats.UpdateReq(reqID, func(a *stats.ActiveRequest) {
+				a.OutputStarted = true
+				a.TTFBMs = time.Since(start).Milliseconds()
+			})
+			statusCode = http.StatusOK
+			success = true
+			errorReason = "safety block: " + ve.Message
+			return
+		}
+		if keepalive != nil && keepalive.hasStarted() {
+			wireStatus, payload := openAIErrorPayloadForContext(r.Context(), ve)
+			if writeErr := keepalive.writeFinalJSON(wireStatus, payload); writeErr != nil {
+				cancel()
+				statusCode, errorReason = downstreamFailureStatus(r.Context())
+				return
+			}
+			statusCode = wireStatus
+			errorReason = terminalDetail
+			return
 		}
 		statusCode, _ = o.writeVertexError(w, r.Context(), ve)
 		errorReason = terminalDetail
@@ -199,10 +403,16 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 	if resolved.Family == transform.FamilyImage && !transform.AddOpenAIChatImages(out, resp) {
 		statusCode = http.StatusBadGateway
 		errorReason = "图片模型未返回图片"
-		o.openaiError(w, statusCode, errorReason, transform.OpenAIErrTypeServer, "")
+		o.writeOpenAILocalError(w, r, statusCode, "upstream_empty_response", "", errorReason)
 		return
 	}
-	if writeErr := writeJSON(w, http.StatusOK, out); writeErr != nil {
+	var writeErr error
+	if keepalive != nil {
+		writeErr = keepalive.writeFinalJSON(http.StatusOK, out)
+	} else {
+		writeErr = writeJSON(w, http.StatusOK, out)
+	}
+	if writeErr != nil {
 		cancel()
 		statusCode, errorReason = downstreamFailureStatus(r.Context())
 		return
@@ -228,6 +438,7 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 	statusCode := http.StatusInternalServerError
 	errorReason := ""
 	success := false
+	localIntercept := false
 	finishReason := ""
 	candTok := 0
 	totalTok := promptTok
@@ -237,8 +448,9 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 	var integrityGuard transform.StreamIntegrityGuard
 	integrityOutcome := ""
 
+	effCfg := o.effectiveCfg(r.Context())
 	upstreamTiming := vertex.NewUpstreamTiming()
-	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), o.cfg)
+	requestCtx, cancel := withTotalTimeout(vertex.WithUpstreamTiming(r.Context(), upstreamTiming), effCfg)
 	defer cancel()
 	startTrackedReq(requestCtx, reqID, resolved.ActualModel, "", keyNameFromContext(requestCtx), true)
 	o.initActiveReqExtras(requestCtx, reqID, resolved, true)
@@ -247,24 +459,23 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 	upstreamTiming.SetOnWinner(func() { pushUpstreamTTFB(reqID, requestCtx) })
 	defer func() {
 		ttfb, output, total := streamTimings(start, firstWrite)
-		o.recordUsageSimple(requestCtx, resolved, gemReq, success, statusCode, errorReason,
-			promptTok, candTok, totalTok, ttfb, output, total, true, streamMode, finishReason, integrityOutcome)
+		o.recordUsageSimpleWithIntercept(requestCtx, resolved, gemReq, success, statusCode, errorReason,
+			promptTok, candTok, totalTok, ttfb, output, total, true, streamMode, finishReason, integrityOutcome, localIntercept)
 		stats.StopReq(reqID)
 	}()
 
-	o.prepareForcedTool(resolved, gemReq)
 	// 回显将被剥离的不支持参数（OpenAI 端点恒为文本家族）。
 	applyDroppedParamsHeader(w, resolved, gemReq)
 
-	// 聚合模式（-假流式后缀变体）：上游收完再单帧交付，仍需补 [DONE]。
-	streamMode = ResolveStreamMode(resolved)
+	// 聚合模式（-假流式后缀变体或非流式强转假流式）：上游收完再单帧交付，仍需补 [DONE]。
+	streamMode = ResolveStreamModeForContext(r.Context(), resolved)
 	// 记录请求追踪字段。
 	o.writeReqTrace(reqID, resolved, gemReq, ResponseModeOf(true, streamMode))
 
 	// 统一 SSE 写出器：空闲保活心跳与 chunk 并发写，内部加锁避免帧撕裂。
 	sw := newSSEWriter(w, "text/event-stream")
 	stopHeartbeat := func() {}
-	if hb := o.cfg.StreamHeartbeatSeconds(); hb > 0 {
+	if hb := effCfg.StreamHeartbeatSeconds(); hb > 0 {
 		stopHeartbeat = sw.idleHeartbeat(requestCtx, config.Duration(hb, time.Second), cancel)
 	}
 	defer stopHeartbeat()
@@ -277,7 +488,7 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 			statusCode, _ = o.writeVertexError(w, r.Context(), err)
 			return
 		}
-		wireStatus, out := openAIErrorPayload(err)
+		wireStatus, out := openAIErrorPayloadForContext(r.Context(), err)
 		statusCode = wireStatus
 		// 已写出 SSE 响应头或保活帧后，HTTP 状态码不可再更改，改由事件帧输出错误。
 		if !sw.writeJSON(out) || !sw.writeBytes(openAIStreamDoneBytes) {
@@ -313,6 +524,9 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 		ve, detail := geminiTerminalResult(r.Context(), requestCtx, reqID, ve)
 		stopHeartbeat()
 		if ve != nil {
+			if errors.Is(ve, errLocalStrategyValidation) {
+				localIntercept = true
+			}
 			// 安全拦截：按 OpenAI 语义以 200 + content_filter 交付，而非报错。
 			if isSafetyBlock(ve) {
 				if !claimOutput() {
@@ -367,6 +581,9 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 
 	o.ExecuteTextStream(requestCtx, resolved, gemReq, func(chunk *transform.GeminiChunk, err *vertex.VertexError) bool {
 		if err != nil {
+			if errors.Is(err, errLocalStrategyValidation) {
+				localIntercept = true
+			}
 			err, detail := geminiTerminalResult(r.Context(), requestCtx, reqID, err)
 			stopHeartbeat()
 			if isSafetyBlock(err) {
@@ -411,7 +628,7 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
-		out := transform.OpenAIStreamChunk(chunk, modelName, respID, created, first, toolCallIDs.Resolve)
+		out := toolCallIDs.StreamChunk(chunk, modelName, respID, created, first)
 		if out == nil {
 			return true // 无实质内容帧（纯元数据），跳过
 		}
@@ -457,9 +674,9 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 	}
 	if !hasFinish {
 		// 流未收到上游终止原因（截断或异常断开）时以 length 收尾，不伪造 stop，便于客户端识别未完整结束。
-		out := transform.OpenAIStreamChunk(&transform.GeminiChunk{
+		out := toolCallIDs.StreamChunk(&transform.GeminiChunk{
 			Candidates: []*transform.Candidate{{Index: 0, FinishReason: transform.FinishReasonMaxTokens}},
-		}, modelName, respID, created, first, toolCallIDs.Resolve)
+		}, modelName, respID, created, first)
 		if firstWrite.IsZero() && !claimOutput() {
 			return
 		}
@@ -515,64 +732,84 @@ func openAIHasDeliverableDelta(out *transform.OpenAIChatResponse) bool {
 	return false
 }
 
-// writeVertexError 把 VertexError 渲染为 OpenAI 规范错误响应，返回所用 HTTP 状态码。
-// 客户端已断开（ctx 取消）时不写入，返回预期状态码供统计使用。
+// writeVertexError 通过统一错误中心渲染 OpenAI 规范错误（或生效的聊天回复模式），
+// 始终返回真实逻辑失败 HTTP 状态码供统计保真。
+// 客户端已断开（ctx 取消）且非更新排干时不写入，返回预期状态码供统计使用。
 func (o *OpenAIHandler) writeVertexError(w http.ResponseWriter, clientCtx context.Context, ve *vertex.VertexError) (int, bool) {
-	if ve == nil {
-		ve = vertex.NewInternalError("internal server error", nil)
-	}
-	status, payload := openAIErrorPayload(ve)
+	return o.writeVertexErrorWithRequest(w, clientCtx, nil, ve)
+}
 
-	// 429 透传 Retry-After（与 writeGeminiError 同口径）。
-	if ve.Code == http.StatusTooManyRequests && ve.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(ve.RetryAfter))
+// writeVertexErrorWithRequest 在请求体尚未解码（如排干拒绝阶段）时，允许按需轻探测 OpenAI stream/model，
+// 确保 chat_reply 模式下流式请求也能返回 SSE 聊天回复 + [DONE]。
+func (o *OpenAIHandler) writeVertexErrorWithRequest(w http.ResponseWriter, clientCtx context.Context, r *http.Request, ve *vertex.VertexError) (int, bool) {
+	ve = normalizeDownstreamError(clientCtx, ve)
+	if ve == nil {
+		ve = vertex.NewInternalError("服务内部异常", nil)
 	}
+	spec := buildProxyErrorFromVertex(clientCtx, ve)
+	status := spec.status()
+	markLogicalErrorStatus(w, status)
+
 	if clientCtx != nil && clientCtx.Err() != nil && !errors.Is(ve, errUpdateDrain) {
 		return status, false
 	}
 	defer terminalWriteBudget(w, ve)()
-	writeJSON(w, status, payload)
+
+	rc, _ := errorRenderContextFrom(clientCtx)
+	if rc.Cfg == nil {
+		rc.Cfg = o.cfg
+	}
+	mode := effectiveErrorResponseMode(clientCtx, rc.Cfg)
+	if shouldRenderAsChatReply(mode, rc.IsGenerate, rc.NoChatReply, spec) {
+		isStream := rc.IsStream
+		model := rc.Model
+		if r != nil && model == "" && !isStream {
+			if probedStream, probedModel, ok := probeOpenAIStreamAndModel(r); ok {
+				isStream = probedStream
+				if probedModel != "" {
+					model = probedModel
+				}
+			}
+		}
+		writeChatReplyError(w, errorProtoOpenAI, isStream, model, spec)
+		return status, true
+	}
+
+	applyCommonErrorHeaders(w, spec, false)
+	_ = writeJSON(w, status, spec.openAIPayload())
+	if errors.Is(ve, errUpdateDrain) {
+		_ = http.NewResponseController(w).Flush()
+	}
 	return status, true
 }
 
 func openAIErrorPayload(ve *vertex.VertexError) (int, transform.OpenAIErrorResponse) {
-	status := httpStatusFor(ve.Code)
-	kind, msg := transform.OpenAIErrorOf(ve.Code, ve.Kind, ve.Message, vertex.FriendlyErrorMessage(ve), ve.Param)
-	var errType, code string
-	var errStatus int
-	switch kind {
-	case transform.OpenAIErrKindInvalid:
-		errType, code, errStatus = transform.OpenAIErrTypeInvalidRequest, "invalid_request_error", http.StatusBadRequest
-	case transform.OpenAIErrKindNotFound:
-		errType, code, errStatus = transform.OpenAIErrTypeInvalidRequest, "model_not_found", http.StatusNotFound
-	case transform.OpenAIErrKindPermission:
-		errType, code, errStatus = transform.OpenAIErrTypeInvalidRequest, "permission_denied", http.StatusForbidden
-	case transform.OpenAIErrKindRateLimit:
-		errType, code, errStatus = transform.OpenAIErrTypeRateLimit, "rate_limit_exceeded", http.StatusTooManyRequests
-	default:
-		errType, code, errStatus = transform.OpenAIErrTypeServer, "server_error", status
-		if errStatus == 0 || errStatus < 400 {
-			errStatus = http.StatusInternalServerError
-		}
-	}
-	return errStatus, transform.OpenAIErrorResponse{Error: transform.OpenAIErrorDetail{
-		Message: msg,
-		Type:    errType,
-		Code:    code,
-		Param:   ve.Param,
-	}}
+	return openAIErrorPayloadForContext(context.Background(), ve)
 }
 
-// openaiError 直接写出 OpenAI 规范错误（用于入参校验等不涉及上游的场景）。
+func openAIErrorPayloadForContext(ctx context.Context, ve *vertex.VertexError) (int, transform.OpenAIErrorResponse) {
+	ve = normalizeDownstreamError(ctx, ve)
+	spec := buildProxyErrorFromVertex(ctx, ve)
+	return spec.status(), spec.openAIPayload()
+}
+
+// openaiError 直接写出统一三段式 OpenAI 规范错误（用于无上下文的入参校验等场景）。
 func (o *OpenAIHandler) openaiError(w http.ResponseWriter, status int, msg, errType, param string) {
+	_, sg := defaultTranslationAndSuggestion(status)
 	if errType == "" {
-		errType = transform.OpenAIErrTypeInvalidRequest
+		errType = defaultOpenAITypeForHTTP(status)
 	}
-	writeJSON(w, status, transform.OpenAIErrorResponse{Error: transform.OpenAIErrorDetail{
-		Message: msg,
-		Type:    errType,
-		Param:   param,
-	}})
+	spec := proxyError{
+		HTTPStatus:   status,
+		ErrorCode:    defaultErrorCodeForHTTP(status),
+		OpenAIType:   errType,
+		GeminiStatus: geminiStatusForHTTP(status),
+		Param:        param,
+		Translation:  msg,
+		Suggestion:   sg,
+	}
+	applyCommonErrorHeaders(w, spec, false)
+	_ = writeJSON(w, spec.status(), spec.openAIPayload())
 }
 
 // logOpenAIRequest 记录 OpenAI 接口入站请求日志。

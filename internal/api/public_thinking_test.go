@@ -128,11 +128,14 @@ func TestPublicThinkingRejectsUnsupportedValuesBeforeUpstream(t *testing.T) {
 }
 
 func TestPublicXHighReachesUpstream(t *testing.T) {
-	for _, test := range []struct{ model, mode, thinking string }{
-		{"gemini-4-argon", "yes/xHigh", `,"generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}`},
-		{"gemini-4-carbon", "yes/0", `,"generationConfig":{"thinkingConfig":{"thinkingLevel":"xhigh"}}`},
-		{"gemini-4-argon", "yes", ""},
-		{"gemini-4-hydrogen", "yes", ""},
+	// 仅在规格表 allowed_levels 包含 XHIGH 的模型允许透传 XHIGH；
+	// 不支持 XHIGH 的模型在默认 error 策略下拒绝显式 XHIGH，默认档位"超高"时平滑折算至模型支持的最高档位 HIGH。
+	for _, test := range []struct{ model, mode, thinking, want string }{
+		{"gemini-4-hydrogen", "yes/xHigh", `,"generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}`, "XHIGH"},
+		{"gemini-4-neon", "yes/0", `,"generationConfig":{"thinkingConfig":{"thinkingLevel":"xhigh"}}`, "XHIGH"},
+		{"gemini-helium", "yes", "", "XHIGH"},
+		{"gemini-4-hydrogen", "yes", "", "XHIGH"},
+		{"gemini-4-argon", "yes", "", "HIGH"},
 	} {
 		t.Run(test.model+"/"+test.mode, func(t *testing.T) {
 			server := publicAPI(t, func(w http.ResponseWriter, r *http.Request) {
@@ -146,8 +149,8 @@ func TestPublicXHighReachesUpstream(t *testing.T) {
 						} `json:"thinkingConfig"`
 					} `json:"generationConfig"`
 				}
-				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.GenerationConfig.ThinkingConfig.ThinkingLevel != "XHIGH" {
-					t.Errorf("incorrect thinking level: %+v (%v)", payload, err)
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.GenerationConfig.ThinkingConfig.ThinkingLevel != test.want {
+					t.Errorf("incorrect thinking level: got=%+v want=%s (%v)", payload, test.want, err)
 				}
 				io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP"}]}`)
 			})
@@ -168,6 +171,26 @@ func TestPublicXHighReachesUpstream(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unsupported models reject explicit XHIGH under error policy", func(t *testing.T) {
+		server := publicAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unsupported XHIGH reached upstream: %s", r.URL.Path)
+		})
+		for _, tc := range []struct{ model, mode, body string }{
+			{"gemini-4-argon", "yes/xHigh", `{"contents":[{"role":"user","parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}}`},
+			{"gemini-4-carbon", "yes", `{"contents":[{"role":"user","parts":[{"text":"test"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"xhigh"}}}`},
+		} {
+			req := publicTestRequest(http.MethodPost, server.URL+"/express/"+tc.mode+"/v1beta/models/"+tc.model+":generateContent", "project-a", "dummy-google-key", strings.NewReader(tc.body))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s/%s status=%d, want 400", tc.model, tc.mode, resp.StatusCode)
+			}
+		}
+	})
 }
 func TestPublicThinkingConcurrentStreamIsolation(t *testing.T) {
 	arrived := make(chan struct{}, 2)

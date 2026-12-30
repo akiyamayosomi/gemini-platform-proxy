@@ -9,6 +9,7 @@ import (
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 var (
@@ -41,7 +42,7 @@ func (adm *AdminHandler) adminGetStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	now := time.Now()
+	now := tz.Now()
 	startOfToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
 	to := now.Unix() + 1
 
@@ -98,7 +99,7 @@ func (adm *AdminHandler) adminGetStats(w http.ResponseWriter, r *http.Request) {
 	} else if days == 1 {
 		bucketSec = 3600
 	}
-	history, errHist := store.DailySeries(from, to, bucketSec)
+	history, errHist := store.DailySeriesInLocation(from, to, bucketSec, tz.Location())
 	if errHist != nil {
 		writeJSON(w, http.StatusInternalServerError, adminErr("查询统计趋势失败: "+errHist.Error()))
 		return
@@ -238,14 +239,30 @@ func (adm *AdminHandler) adminGetStatsHistory(w http.ResponseWriter, r *http.Req
 	if strings.EqualFold(r.URL.Query().Get("bucket"), "hour") {
 		bucketSec = 3600
 	}
-	now := time.Now()
+	now := tz.Now()
 	from := now.Unix() - days*86400
-	series, err := store.DailySeries(from, now.Unix()+1, bucketSec)
+	series, err := store.DailySeriesInLocation(from, now.Unix()+1, bucketSec, tz.Location())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, adminErr("查询统计趋势失败: "+err.Error()))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"series": nonNilSlice(series), "bucket": bucketSec})
+}
+
+// calcRecordStartedAt 根据完成时间戳 ts（Unix 秒）与总耗时 totalMs（毫秒）推导请求发起时间（Unix 秒），
+// 采用四舍五入并保证结果非负且不超过 ts。
+func calcRecordStartedAt(ts, totalMs int64) int64 {
+	if ts <= 0 {
+		return 0
+	}
+	if totalMs <= 0 {
+		return ts
+	}
+	durSec := (totalMs + 500) / 1000
+	if durSec >= ts {
+		return 0
+	}
+	return ts - durSec
 }
 
 // adminGetHistoryRecords 返回按时间倒序分页的请求记录列表。
@@ -272,17 +289,46 @@ func (adm *AdminHandler) adminGetHistoryRecords(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusInternalServerError, adminErr("查询请求记录失败: "+err.Error()))
 		return
 	}
+
+	// 单次批量补齐本页项目昵称与 Discord 展示名（零 N+1）。
+	projectIDs := make([]string, 0, len(pg.Items))
+	discordIDs := make([]string, 0, len(pg.Items))
+	for _, it := range pg.Items {
+		if it.UseID != "" {
+			projectIDs = append(projectIDs, it.UseID)
+		}
+		if it.DiscordUserID != "" {
+			discordIDs = append(discordIDs, it.DiscordUserID)
+		}
+	}
+	nicknames, dcUsers := adm.batchLookupDisplayNames(r.Context(), store, projectIDs, discordIDs)
+
 	items := make([]map[string]any, 0, len(pg.Items))
 	for _, it := range pg.Items {
+		projectNick := nicknames[it.UseID]
+		dcDisplayName := ""
+		dcUsername := ""
+		if it.DiscordUserID != "" {
+			if info, found := dcUsers[it.DiscordUserID]; found {
+				dcDisplayName = discordDisplayName(info.Username, info.GlobalName, info.GuildNick, info.DiscordUserID)
+				dcUsername = info.Username
+			}
+		}
 		items = append(items, map[string]any{
 			"id":                      it.ID,
 			"ts":                      it.TS,
+			"started_at":              calcRecordStartedAt(it.TS, it.TotalMs),
 			"req_id":                  it.ReqID,
 			"model":                   it.Model,
 			"requested_model":         it.RequestedModel,
 			"family":                  it.Family,
 			"api_key_name":            it.APIKeyName,
 			"useid":                   it.UseID,
+			"client_ip":               it.ClientIP,
+			"discord_user_id":         it.DiscordUserID,
+			"project_nickname":        projectNick,
+			"discord_display_name":    dcDisplayName,
+			"discord_username":        dcUsername,
 			"node_name":               it.NodeName,
 			"node_uri":                it.NodeURI,
 			"streaming":               it.Streaming,
@@ -294,6 +340,7 @@ func (adm *AdminHandler) adminGetHistoryRecords(w http.ResponseWriter, r *http.R
 			"success":                 it.Success,
 			"status_code":             it.StatusCode,
 			"error_reason":            it.ErrorReason,
+			"local_intercept":         it.LocalIntercept,
 			"prompt_tokens":           it.PromptTokens,
 			"candidates_tokens":       it.CandidatesTokens,
 			"total_tokens":            it.TotalTokens,

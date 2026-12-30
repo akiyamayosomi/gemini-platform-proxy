@@ -11,6 +11,7 @@ import (
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 // newHTTPLogFixture 构造带内存 http_log 仓储的 AdminHandler 测试夹具。
@@ -377,5 +378,121 @@ func TestAdminHTTPLogExportIncludesErrorFields(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], "DATA_FETCHING_EXCEPTION") || !strings.Contains(lines[1], "quota exhausted") {
 		t.Fatalf("csv row missing error values: %s", lines[1])
+	}
+}
+
+func TestAdminHTTPLogPruneOversizedDiagnostics(t *testing.T) {
+	route, ok := adminRoutes["/http-logs/prune-oversized-diagnostics"]
+	if !ok || route.methods[http.MethodPost] == nil || route.methods[http.MethodGet] != nil {
+		t.Fatalf("unexpected route registration for /http-logs/prune-oversized-diagnostics: %+v", route)
+	}
+
+	adm, store := newHTTPLogFixture(t)
+	now := time.Now().Unix()
+	if err := store.InsertBatch([]db.HTTPLogRecord{
+		{
+			TS: now, RequestID: "diag-small", Scope: db.FailureDiagnosticScope,
+			StatusCode: 400, RequestBody: strings.Repeat("a", 2048),
+		},
+		{
+			TS: now - 1, RequestID: "diag-huge", Scope: db.FailureDiagnosticScope,
+			StatusCode: 500, ResponseBody: strings.Repeat("b", 80*1024),
+		},
+		{
+			TS: now - 2, RequestID: "express-huge", Scope: "express",
+			StatusCode: 200, Success: true, ResponseBody: strings.Repeat("c", 80*1024),
+		},
+	}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// 1. 当前配置为 0（不限制）且未传 max_kb -> 400 明确提示
+	zeroCfg := config.DefaultConfig()
+	zeroCfg.FailureDiagnosticMaxKB = config.IntPtr(0)
+	adm.deps.Cfg = config.StaticProvider(zeroCfg)
+	w0 := httptest.NewRecorder()
+	adm.adminPruneOversizedDiagnostics(w0, httptest.NewRequest(http.MethodPost, "/api/admin/http-logs/prune-oversized-diagnostics", nil))
+	if w0.Code != http.StatusBadRequest || !strings.Contains(w0.Body.String(), "不限制") {
+		t.Fatalf("zero configured max_kb status=%d body=%s", w0.Code, w0.Body.String())
+	}
+
+	// 2. 显式传入 0 或非法参数 -> 400
+	for _, badBody := range []string{`{"max_kb":0}`, `{"max_kb":-5}`, `{"max_kb":12.5}`, `{bad json`} {
+		wBad := httptest.NewRecorder()
+		adm.adminPruneOversizedDiagnostics(wBad, httptest.NewRequest(http.MethodPost, "/api/admin/http-logs/prune-oversized-diagnostics", strings.NewReader(badBody)))
+		if wBad.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %s status=%d, want 400", badBody, wBad.Code)
+		}
+	}
+
+	// 3. 恢复默认配置 64KB，不传 body 按当前配置清理 -> 仅删除 80KB 诊断，保留小诊断与 80KB express 日志
+	adm.deps.Cfg = config.StaticProvider(config.DefaultConfig())
+	w1 := httptest.NewRecorder()
+	adm.adminPruneOversizedDiagnostics(w1, httptest.NewRequest(http.MethodPost, "/api/admin/http-logs/prune-oversized-diagnostics", nil))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("default prune status=%d body=%s", w1.Code, w1.Body.String())
+	}
+	var r1 struct {
+		OK         bool  `json:"ok"`
+		MaxKB      int   `json:"max_kb"`
+		Deleted    int64 `json:"deleted"`
+		FreedBytes int64 `json:"freed_bytes"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &r1); err != nil {
+		t.Fatal(err)
+	}
+	if !r1.OK || r1.MaxKB != 64 || r1.Deleted != 1 || r1.FreedBytes < 80*1024 {
+		t.Fatalf("default prune response mismatch: %+v", r1)
+	}
+
+	// 4. 显式传 {"max_kb": 1} -> 清理剩余 2KB 小诊断，仍保留 express 日志
+	w2 := httptest.NewRecorder()
+	adm.adminPruneOversizedDiagnostics(w2, httptest.NewRequest(http.MethodPost, "/api/admin/http-logs/prune-oversized-diagnostics", strings.NewReader(`{"max_kb":1}`)))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("explicit prune status=%d body=%s", w2.Code, w2.Body.String())
+	}
+	var r2 struct {
+		OK         bool  `json:"ok"`
+		MaxKB      int   `json:"max_kb"`
+		Deleted    int64 `json:"deleted"`
+		FreedBytes int64 `json:"freed_bytes"`
+	}
+	_ = json.Unmarshal(w2.Body.Bytes(), &r2)
+	if !r2.OK || r2.MaxKB != 1 || r2.Deleted != 1 || r2.FreedBytes < 2048 {
+		t.Fatalf("explicit prune response mismatch: %+v", r2)
+	}
+	remaining, err := store.History(1, 20, db.HTTPLogFilter{})
+	if err != nil || remaining.Total != 1 || remaining.Items[0].RequestID != "express-huge" {
+		t.Fatalf("non-diagnostic log should remain intact: total=%d err=%v", remaining.Total, err)
+	}
+}
+
+func TestAdminHTTPLogExportUsesConfiguredTimezone(t *testing.T) {
+	t.Cleanup(func() { _, _, _ = tz.Set(tz.DefaultTimezone) })
+	adm, store := newHTTPLogFixture(t)
+	// 2023-11-14 22:13:20 UTC
+	const fixedTS int64 = 1700000000
+	if err := store.InsertBatch([]db.HTTPLogRecord{{
+		TS: fixedTS, RequestID: "tz-exp-1", Scope: "express", StatusCode: 200, Success: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := tz.Set("Asia/Tokyo"); err != nil {
+		t.Fatal(err)
+	}
+	wTokyo := httptest.NewRecorder()
+	adm.adminExportHTTPLog(wTokyo, httptest.NewRequest(http.MethodGet, "/api/admin/http-log/export?format=csv", nil))
+	if wTokyo.Code != http.StatusOK || !strings.Contains(wTokyo.Body.String(), "2023-11-15 07:13:20") {
+		t.Fatalf("Tokyo CSV export time mismatch: status=%d body=%s", wTokyo.Code, wTokyo.Body.String())
+	}
+
+	if _, _, err := tz.Set("UTC"); err != nil {
+		t.Fatal(err)
+	}
+	wUTC := httptest.NewRecorder()
+	adm.adminExportHTTPLog(wUTC, httptest.NewRequest(http.MethodGet, "/api/admin/http-log/export?format=csv", nil))
+	if wUTC.Code != http.StatusOK || !strings.Contains(wUTC.Body.String(), "2023-11-14 22:13:20") {
+		t.Fatalf("UTC CSV export time mismatch: status=%d body=%s", wUTC.Code, wUTC.Body.String())
 	}
 }

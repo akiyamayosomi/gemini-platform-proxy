@@ -130,3 +130,126 @@ func TestServerPrecomputedThemeInjectedIntoAllPagesWithoutYellowFlash(t *testing
 		t.Fatalf("external background proxy url missing")
 	}
 }
+
+func TestServerThemeBgFocusAndMobileOverrideSSR(t *testing.T) {
+	_ = newTestServerCustomMock(t, func(http.ResponseWriter, *http.Request) {}, func(c *config.AppConfig) {
+		c.AdminPath = privateTestName
+		c.PublicService.Enabled = config.BoolPtr(true)
+	})
+	cfg := config.GetProvider()
+	app := NewServer(ServerDeps{Cfg: cfg})
+
+	// 0. 验证开箱默认（同步线上精调配置）的 SSR 注入结果（含桌面与窄屏独立参数）
+	wDef := httptest.NewRecorder()
+	app.Handler().ServeHTTP(wDef, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if wDef.Code != http.StatusOK {
+		t.Fatalf("/status default status=%d", wDef.Code)
+	}
+	defBody := wDef.Body.String()
+	for _, want := range []string{
+		"--bg-size:contain",
+		"--bg-zoom:2.00",
+		"--bg-offset-x:9%",
+		"--bg-offset-y:8%",
+		"--bg-pos-x:50%",
+		"--bg-pos-y:50%",
+		`<style id="gppMobileBgOverride">`,
+		"--bg-size:cover;--bg-pos-x:44%;--bg-pos-y:44%;--bg-pos:44% 44%;--bg-zoom:1.67;--bg-scale:1.6700;--bg-offset-x:1%;--bg-offset-y:0%",
+	} {
+		if !strings.Contains(defBody, want) {
+			t.Fatalf("/status 开箱默认配置缺少期望 SSR 片段 %q", want)
+		}
+	}
+
+	// 1. 仅配置旧字段 bg_position_x/bg_position（无 bg_focus_x/y）且未开启 mobile_bg_custom：
+	//    应自动推导为 0%/100% 连续焦点，且不输出 gppMobileBgOverride 媒体查询。
+	if err := config.WriteSettings(map[string]any{
+		"bg_size":          "cover",
+		"bg_position_x":    "left",
+		"bg_position":      "bottom",
+		"bg_focus_x":       nil,
+		"bg_focus_y":       nil,
+		"bg_zoom":          120,
+		"bg_blur":          0,
+		"mobile_bg_custom": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"/status", "/credentials", "/" + privateTestName + "/"} {
+		w := httptest.NewRecorder()
+		app.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, route, nil))
+		body := w.Body.String()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", route, w.Code)
+		}
+		for _, want := range []string{"--bg-size:cover", "--bg-pos-x:0%", "--bg-pos-y:100%", "--bg-pos:0% 100%"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("%s 缺少推导焦点变量 %q", route, want)
+			}
+		}
+		if strings.Contains(body, `id="gppMobileBgOverride"`) || strings.Contains(body, "@media (max-width: 650px), (max-aspect-ratio: 1/1)") {
+			t.Fatalf("%s 未开启 mobile_bg_custom 时不应注入移动端背景媒体查询", route)
+		}
+	}
+
+	// 2. 开启 mobile_bg_custom 且配置桌面精准小数焦点 + 扩宽后的缩放/偏移/0px圆角 + bg_blur > 0（含 1.03 防黑边缩放系数）：
+	if err := config.WriteSettings(map[string]any{
+		"card_radius":        0,
+		"bg_zoom":            500,
+		"bg_offset_x":        -99.5,
+		"bg_offset_y":        88.2,
+		"bg_focus_x":         28.4,
+		"bg_focus_y":         72.0,
+		"bg_blur":            4,
+		"mobile_bg_custom":   true,
+		"mobile_bg_size":     "cover",
+		"mobile_bg_focus_x":  64.3,
+		"mobile_bg_focus_y":  18,
+		"mobile_bg_zoom":     140,
+		"mobile_bg_offset_x": -8.5,
+		"mobile_bg_offset_y": 12.1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantMediaDecls := "--bg-size:cover;--bg-pos-x:64.3%;--bg-pos-y:18%;--bg-pos:64.3% 18%;--bg-zoom:1.40;--bg-scale:1.4420;--bg-offset-x:-8.5%;--bg-offset-y:12.1%"
+	wantMediaPrefix := `@media (max-width: 650px), (max-aspect-ratio: 1/1){:root{` + wantMediaDecls + `}`
+	for _, route := range []string{"/status", "/credentials", "/" + privateTestName + "/"} {
+		w := httptest.NewRecorder()
+		app.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, route, nil))
+		body := w.Body.String()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", route, w.Code)
+		}
+		for _, want := range []string{
+			"--radius:0px",
+			"--bg-zoom:5.00",
+			"--bg-offset-x:-99.5%",
+			"--bg-offset-y:88.2%",
+			"--bg-pos-x:28.4%",
+			"--bg-pos-y:72%",
+			"--bg-pos:28.4% 72%",
+			`<style id="gppMobileBgOverride">`,
+			wantMediaPrefix,
+			`.bg{` + wantMediaDecls + `}`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("%s 缺少期望 SSR 焦点/移动端覆写 %q", route, want)
+			}
+		}
+		if strings.Contains(body, "72.000000%") || strings.Contains(body, "18.000000%") {
+			t.Fatalf("%s 百分比不应出现多余零后缀", route)
+		}
+	}
+
+	// 3. 当未显式设置 mobile_bg_focus_x/y 时，StaticProvider 默认继承桌面 BgFocusX/Y（支持 0.1% 精度）。
+	staticCfg := config.StaticProvider(config.AppConfig{
+		BgFocusX:       config.Float64Ptr(33.5),
+		BgFocusY:       config.Float64Ptr(66),
+		MobileBgCustom: config.BoolPtr(true),
+		MobileBgZoom:   config.IntPtr(10),
+	})
+	mediaCSS := serverMobileBgMediaCSS(staticCfg)
+	if !strings.Contains(mediaCSS, "--bg-pos-x:33.5%;--bg-pos-y:66%;--bg-pos:33.5% 66%;--bg-zoom:0.10") {
+		t.Fatalf("mobile_bg_focus 未默认继承桌面焦点或下界缩放异常: %s", mediaCSS)
+	}
+}

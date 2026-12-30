@@ -42,9 +42,14 @@ func (adm *AdminHandler) adminExpress(w http.ResponseWriter, r *http.Request, pa
 				AttemptWait        *int      `json:"attempt_wait_timeout_seconds"`
 				StreamIdle         *int      `json:"stream_idle_timeout_seconds"`
 				ResponseIdle       *int      `json:"response_idle_timeout_seconds"`
-				ExitCooldown       *int      `json:"exit_cooldown_seconds"`
-				Winner             *int      `json:"winner_timeout_seconds"`
-				StreamHeartbeat    *int      `json:"stream_heartbeat_seconds"`
+				ExitCooldown            *int  `json:"exit_cooldown_seconds"`
+				ExitExplorationInterval *int  `json:"exit_exploration_interval"`
+				ExitSuccessWindowHours  *int  `json:"exit_success_window_hours"`
+				ExitRank2Threshold      *int  `json:"exit_rank2_threshold"`
+				ExitRank3Threshold      *int  `json:"exit_rank3_threshold"`
+				ExitAllowBorrowCooling  *bool `json:"exit_allow_borrow_cooling"`
+				Winner                  *int  `json:"winner_timeout_seconds"`
+				StreamHeartbeat         *int  `json:"stream_heartbeat_seconds"`
 			}
 			if !adm.decodeAdminBody(w, r, &body) {
 				return
@@ -88,6 +93,35 @@ func (adm *AdminHandler) adminExpress(w http.ResponseWriter, r *http.Request, pa
 				writeJSON(w, 400, adminErr("节点冷却时间不能为负数，0 表示不冷却"))
 				return
 			}
+			if body.ExitExplorationInterval != nil && (*body.ExitExplorationInterval < 0 || *body.ExitExplorationInterval > 1000) {
+				writeJSON(w, 400, adminErr("探索触发间隔必须是 0–1000 之间的整数（0 表示关闭主动探索）"))
+				return
+			}
+			if body.ExitSuccessWindowHours != nil && (*body.ExitSuccessWindowHours < 1 || *body.ExitSuccessWindowHours > 720) {
+				writeJSON(w, 400, adminErr("成功历史统计窗口必须是 1–720 之间的整数（小时）"))
+				return
+			}
+			if body.ExitRank2Threshold != nil && (*body.ExitRank2Threshold < 1 || *body.ExitRank2Threshold > 1000) {
+				writeJSON(w, 400, adminErr("中级节点晋升门槛必须是 1–1000 之间的整数"))
+				return
+			}
+			if body.ExitRank3Threshold != nil && (*body.ExitRank3Threshold < 1 || *body.ExitRank3Threshold > 10000) {
+				writeJSON(w, 400, adminErr("高级节点晋升门槛必须是 1–10000 之间的整数"))
+				return
+			}
+			if body.ExitRank2Threshold != nil || body.ExitRank3Threshold != nil {
+				effRank2, effRank3 := next.ExitRankThresholds()
+				if body.ExitRank2Threshold != nil {
+					effRank2 = *body.ExitRank2Threshold
+				}
+				if body.ExitRank3Threshold != nil {
+					effRank3 = *body.ExitRank3Threshold
+				}
+				if effRank3 < effRank2 {
+					writeJSON(w, 400, adminErr("高级节点晋升门槛必须大于或等于中级节点晋升门槛"))
+					return
+				}
+			}
 			if body.StreamHeartbeat != nil && *body.StreamHeartbeat < 0 {
 				writeJSON(w, 400, adminErr("流式保活心跳秒数不能为负数，0 表示关闭"))
 				return
@@ -119,6 +153,21 @@ func (adm *AdminHandler) adminExpress(w http.ResponseWriter, r *http.Request, pa
 			}
 			if body.ExitCooldown != nil {
 				next.ExitCooldownSeconds = config.IntPtr(*body.ExitCooldown)
+			}
+			if body.ExitExplorationInterval != nil {
+				next.ExitExplorationInterval = config.IntPtr(*body.ExitExplorationInterval)
+			}
+			if body.ExitSuccessWindowHours != nil {
+				next.ExitSuccessWindowHours = config.IntPtr(*body.ExitSuccessWindowHours)
+			}
+			if body.ExitRank2Threshold != nil {
+				next.ExitRank2Threshold = config.IntPtr(*body.ExitRank2Threshold)
+			}
+			if body.ExitRank3Threshold != nil {
+				next.ExitRank3Threshold = config.IntPtr(*body.ExitRank3Threshold)
+			}
+			if body.ExitAllowBorrowCooling != nil {
+				next.ExitAllowBorrowCooling = config.BoolPtr(*body.ExitAllowBorrowCooling)
 			}
 			updates := map[string]any{"express": next}
 			if body.Winner != nil {

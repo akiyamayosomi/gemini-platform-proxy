@@ -49,8 +49,14 @@ type credentialAccount struct {
 }
 
 type credentialBundle struct {
-	Version  int                 `json:"v"`
-	Accounts []credentialAccount `json:"accounts"`
+	Version     int                 `json:"v"`
+	Accounts    []credentialAccount `json:"accounts"`
+	DiscordPass string              `json:"dp,omitempty"`
+}
+
+type cachedCredentialBundle struct {
+	accounts    []credentialAccount
+	discordPass string
 }
 
 type cachedServerKey struct {
@@ -63,11 +69,11 @@ type cachedServerKey struct {
 type credentialBundleDecryptor struct {
 	serverKey atomic.Pointer[cachedServerKey]
 	mu        sync.RWMutex
-	entries   map[[32]byte][]credentialAccount
+	entries   map[[32]byte]cachedCredentialBundle
 }
 
 var defaultBundleDecryptor = &credentialBundleDecryptor{
-	entries: make(map[[32]byte][]credentialAccount, 64),
+	entries: make(map[[32]byte]cachedCredentialBundle, 64),
 }
 
 func (d *credentialBundleDecryptor) resolveServerKey(privStr string) (*cachedServerKey, error) {
@@ -116,9 +122,10 @@ func (d *credentialBundleDecryptor) open(serverPrivStr, token string) (credentia
 	cacheKey := credentialCacheKey(sk.pubStr, token)
 	d.mu.RLock()
 	if cached, ok := d.entries[cacheKey]; ok {
-		cp := slices.Clone(cached)
+		cp := slices.Clone(cached.accounts)
+		dp := cached.discordPass
 		d.mu.RUnlock()
-		return credentialBundle{Version: 1, Accounts: cp}, nil
+		return credentialBundle{Version: 1, Accounts: cp, DiscordPass: dp}, nil
 	}
 	d.mu.RUnlock()
 
@@ -168,9 +175,12 @@ func (d *credentialBundleDecryptor) open(serverPrivStr, token string) (credentia
 
 	d.mu.Lock()
 	if d.entries == nil || len(d.entries) >= credentialCacheCap {
-		d.entries = make(map[[32]byte][]credentialAccount, 256)
+		d.entries = make(map[[32]byte]cachedCredentialBundle, 256)
 	}
-	d.entries[cacheKey] = slices.Clone(bundle.Accounts)
+	d.entries[cacheKey] = cachedCredentialBundle{
+		accounts:    slices.Clone(bundle.Accounts),
+		discordPass: bundle.DiscordPass,
+	}
 	d.mu.Unlock()
 
 	return bundle, nil
@@ -211,12 +221,21 @@ func parseCredentialBundlePlaintext(raw []byte) (credentialBundle, error) {
 		}
 	}
 	bundle.Accounts = accounts
+	bundle.DiscordPass = strings.TrimSpace(bundle.DiscordPass)
+	if len(bundle.DiscordPass) > 2048 || containsControlChars(bundle.DiscordPass) {
+		return credentialBundle{}, errors.New("凭据包中的社区通行证格式无效")
+	}
 	return bundle, nil
 }
 
 // sealCredentialBundle 使用服务端公钥（vpub1.）将项目组明文加密为标准 vxe1. 凭据包。
 func sealCredentialBundle(serverPub string, accounts []credentialAccount) (string, error) {
-	raw, err := json.Marshal(credentialBundle{Version: 1, Accounts: accounts})
+	return sealCredentialBundleWithDiscordPass(serverPub, accounts, "")
+}
+
+// sealCredentialBundleWithDiscordPass 使用服务端公钥将项目组与可选 Discord 通行证加密为 vxe1. 凭据包。
+func sealCredentialBundleWithDiscordPass(serverPub string, accounts []credentialAccount, discordPass string) (string, error) {
+	raw, err := json.Marshal(credentialBundle{Version: 1, Accounts: accounts, DiscordPass: strings.TrimSpace(discordPass)})
 	if err != nil {
 		return "", err
 	}

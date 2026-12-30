@@ -9,19 +9,23 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/fingerprint"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/spool"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/node/importer"
 )
 
 // settingSpec 定义单个设置项的类型与取值范围。
 type settingSpec struct {
-	kind byte // 'i' 整数 / 'b' 布尔 / 's' 字符串 / 'l' 字符串列表
-	min  int  // 整数下界（含）
-	max  int  // 整数上界（含），0 表示不设上界
+	kind byte    // 'i' 整数 / 'd' 1位小数浮点 / 'b' 布尔 / 's' 字符串 / 'l' 字符串列表
+	min  int     // 整数下界（含）
+	max  int     // 整数上界（含），0 表示不设上界
+	minF float64 // 浮点下界（含，kind=='d' 使用）
+	maxF float64 // 浮点上界（含，kind=='d' 使用）
 }
 
 //nolint:gochecknoglobals // 设置项规格表
@@ -51,31 +55,53 @@ var adminSettingSpecs = map[string]settingSpec{
 	"winner_timeout_seconds":        {kind: 'i', min: 0},
 	"request_total_timeout_seconds": {kind: 'i', min: 0}, // 0 = 不限
 	"stream_heartbeat_seconds":      {kind: 'i', min: 0}, // 0 = 关闭
-	"history_retention_days":        {kind: 'i', min: 1},
-	"http_log_enabled":              {kind: 'b'},
-	"http_log_retention_days":       {kind: 'i', min: 1},
-	"http_log_body_cap_kb":          {kind: 'i', min: 0}, // 0 = 不截断
+	"history_retention_days":            {kind: 'i', min: 1},
+	"timezone":                          {kind: 's'},
+	"runtime_log_retention_days":        {kind: 'i', min: 1, max: 365},
+	"http_log_enabled":                  {kind: 'b'},
+	"http_log_include_probe":            {kind: 'b'},
+	"http_log_redact_sensitive":         {kind: 'b'},
+	"http_log_retention_days":           {kind: 'i', min: 1},
+	"http_log_body_cap_kb":              {kind: 'i', min: 0}, // 0 = 不截断
 	"failure_diagnostic_retention_days": {kind: 'i', min: 1, max: 365},
-	"health_disable_threshold":      {kind: 'i', min: 1},
-	// 外观精细调节（整数百分比 / 像素模糊）
-	"veil_opacity":  {kind: 'i', min: 0, max: 90},
-	"card_opacity":  {kind: 'i', min: 10, max: 95},
-	"glass_blur":    {kind: 'i', min: 0, max: 40},
-	"bg_brightness": {kind: 'i', min: 20, max: 150},
-	"bg_saturate":   {kind: 'i', min: 0, max: 180},
-	"bg_blur":       {kind: 'i', min: 0, max: 24},
-	"bg_zoom":       {kind: 'i', min: 50, max: 250},
-	"bg_offset_x":   {kind: 'i', min: -50, max: 50},
-	"bg_offset_y":   {kind: 'i', min: -50, max: 50},
-	"bg_size":       {kind: 's'},
-	"bg_position_x": {kind: 's'},
-	"bg_position":   {kind: 's'},
-	"card_radius":   {kind: 'i', min: 8, max: 28},
+	"failure_diagnostic_max_kb":         {kind: 'i', min: 0, max: 1024}, // 0 = 不限制，或 16..1024
+	"health_disable_threshold":          {kind: 'i', min: 1},
+	// 外观精细调节（整数百分比 / 像素模糊 / 0.1% 精度位置与焦点）
+	"veil_opacity":       {kind: 'i', min: 0, max: 90},
+	"card_opacity":       {kind: 'i', min: 10, max: 95},
+	"glass_blur":         {kind: 'i', min: 0, max: 40},
+	"bg_brightness":      {kind: 'i', min: 20, max: 150},
+	"bg_saturate":        {kind: 'i', min: 0, max: 180},
+	"bg_blur":            {kind: 'i', min: 0, max: 24},
+	"bg_zoom":            {kind: 'i', min: 10, max: 500},
+	"bg_offset_x":        {kind: 'd', minF: -100, maxF: 100},
+	"bg_offset_y":        {kind: 'd', minF: -100, maxF: 100},
+	"bg_size":            {kind: 's'},
+	"bg_position_x":      {kind: 's'},
+	"bg_position":        {kind: 's'},
+	"bg_focus_x":         {kind: 'd', minF: 0, maxF: 100},
+	"bg_focus_y":         {kind: 'd', minF: 0, maxF: 100},
+	"mobile_bg_custom":   {kind: 'b'},
+	"mobile_bg_size":     {kind: 's'},
+	"mobile_bg_focus_x":  {kind: 'd', minF: 0, maxF: 100},
+	"mobile_bg_focus_y":  {kind: 'd', minF: 0, maxF: 100},
+	"mobile_bg_zoom":     {kind: 'i', min: 10, max: 500},
+	"mobile_bg_offset_x": {kind: 'd', minF: -100, maxF: 100},
+	"mobile_bg_offset_y": {kind: 'd', minF: -100, maxF: 100},
+	"card_radius":        {kind: 'i', min: 0, max: 32},
 	// 布尔项。
-	"force_max_output_tokens": {kind: 'b'},
-	"force_return_thoughts":   {kind: 'b'},
-	"strip_trailing_thoughts": {kind: 'b'},
-	"safety_settings_mode":    {kind: 's'},
+	"force_max_output_tokens":          {kind: 'b'},
+	"force_return_thoughts":            {kind: 'b'},
+	"strip_trailing_thoughts":          {kind: 'b'},
+	"non_stream_mode":                  {kind: 's'},
+	"error_response_mode":              {kind: 's'},
+	"unsupported_thinking_policy":      {kind: 's'},
+	"mixed_tools_policy":               {kind: 's'},
+	"anti_truncate_other_tools_policy": {kind: 's'},
+	"inject_stream_tool_args":          {kind: 'b'},
+	"force_convert_trailing_system":    {kind: 'b'},
+	"takeover_mode":                    {kind: 'k'},
+	"safety_settings_mode":             {kind: 's'},
 	"safety_settings":         {kind: 'm'},
 	"forced_tool_name":        {kind: 's'},
 	"forced_tool_random_suffix": {kind: 'b'},
@@ -132,7 +158,7 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"personal_gateway_enabled":           adm.cfg.PersonalGatewayEnabled(),
 		"personal_send_priority_headers":     adm.cfg.PersonalSendPriorityHeaders(),
 		"personal_project_rotation":          adm.cfg.PersonalProjectRotation(),
-		"public_service":                     publicServiceSettingsView(adm.cfg),
+		"public_service":                     publicServiceSettingsView(adm.cfg, r),
 		"model_prices":                       config.ModelPrices(adm.cfg),
 		"usd_to_cny":                         exchangeSettings.USDToCNY,
 		"exchange_rate_auto_update":          exchangeSettings.AutoUpdate,
@@ -142,9 +168,17 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"max_spill_mb":                       adm.cfg.MaxSpillMB(),
 		"max_request_mb":                     adm.cfg.MaxRequestMB(),
 		"force_max_output_tokens":            adm.cfg.ForceMaxOutputTokens(),
-		"force_return_thoughts":             adm.cfg.ForceReturnThoughts(),
-		"strip_trailing_thoughts":           adm.cfg.StripTrailingThoughts(),
-		"safety_settings_mode":              adm.cfg.SafetySettingsMode(),
+		"force_return_thoughts":              adm.cfg.ForceReturnThoughts(),
+		"strip_trailing_thoughts":            adm.cfg.StripTrailingThoughts(),
+		"non_stream_mode":                    adm.cfg.NonStreamMode(),
+		"error_response_mode":                adm.cfg.ErrorResponseMode(),
+		"unsupported_thinking_policy":        adm.cfg.UnsupportedThinkingPolicy(),
+		"mixed_tools_policy":                 adm.cfg.MixedToolsPolicy(),
+		"anti_truncate_other_tools_policy":   adm.cfg.AntiTruncateOtherToolsPolicy(),
+		"inject_stream_tool_args":            adm.cfg.InjectStreamToolArgs(),
+		"force_convert_trailing_system":      adm.cfg.ForceConvertTrailingSystem(),
+		"takeover_mode":                      adm.cfg.TakeoverModeSettings(),
+		"safety_settings_mode":               adm.cfg.SafetySettingsMode(),
 		"safety_settings":                   adm.cfg.SafetySettings(),
 		"forced_tool_name":                  forcedTool.Name,
 		"forced_tool_random_suffix":         forcedTool.RandomSuffix,
@@ -184,6 +218,15 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"bg_size":                            adm.cfg.BgSize(),
 		"bg_position_x":                      adm.cfg.BgPositionX(),
 		"bg_position":                        adm.cfg.BgPosition(),
+		"bg_focus_x":                         adm.cfg.BgFocusX(),
+		"bg_focus_y":                         adm.cfg.BgFocusY(),
+		"mobile_bg_custom":                   adm.cfg.MobileBgCustom(),
+		"mobile_bg_size":                     adm.cfg.MobileBgSize(),
+		"mobile_bg_focus_x":                  adm.cfg.MobileBgFocusX(),
+		"mobile_bg_focus_y":                  adm.cfg.MobileBgFocusY(),
+		"mobile_bg_zoom":                     adm.cfg.MobileBgZoom(),
+		"mobile_bg_offset_x":                 adm.cfg.MobileBgOffsetX(),
+		"mobile_bg_offset_y":                 adm.cfg.MobileBgOffsetY(),
 		"card_radius":                        adm.cfg.CardRadius(),
 		"debug_mode":                         adm.cfg.DebugMode(),
 		"default_image_size":                 adm.cfg.DefaultImageSize(),
@@ -198,10 +241,16 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"host_ipv6_interface":                adm.cfg.HostIPv6Interface(),
 		"host_ipv6_address":                  adm.cfg.HostIPv6Address(),
 		"history_retention_days":             adm.cfg.HistoryRetentionDays(),
+		"timezone":                           adm.cfg.Timezone(),
+		"timezone_label":                     tz.OffsetLabel(tz.Now()),
+		"runtime_log_retention_days":         adm.cfg.RuntimeLogRetentionDays(),
 		"http_log_enabled":                   adm.cfg.HTTPLogEnabled(),
+		"http_log_include_probe":             adm.cfg.HTTPLogIncludeProbe(),
+		"http_log_redact_sensitive":          adm.cfg.HTTPLogRedactSensitive(),
 		"http_log_retention_days":            adm.cfg.HTTPLogRetentionDays(),
 		"http_log_body_cap_kb":               adm.cfg.HTTPLogBodyCapKB(),
 		"failure_diagnostic_retention_days":  adm.cfg.FailureDiagnosticRetentionDays(),
+		"failure_diagnostic_max_kb":          adm.cfg.FailureDiagnosticMaxKB(),
 		"browser_fingerprint_enabled":        adm.cfg.BrowserFingerprintEnabled(),
 		"browser_fingerprint_mode":           adm.cfg.BrowserFingerprintMode(),
 		"browser_fingerprint_preset":         adm.cfg.BrowserFingerprintPreset(),
@@ -216,7 +265,7 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"batch_test_concurrency":             adm.cfg.BatchTestSettings().Concurrency,
 		"batch_test_connect_timeout_seconds": adm.cfg.BatchTestSettings().ConnectTimeoutSeconds,
 		"batch_test_timeout_seconds":         adm.cfg.BatchTestSettings().TimeoutSeconds,
-	}})
+	}, "takeover_mode_recommended": config.RecommendedTakeoverModeSettings()})
 }
 
 func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +285,15 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 				return
 			}
 			updates[k] = s
+			continue
+		}
+		if k == "public_service.status_success_rate_include_canceled" {
+			b, ok := v.(bool)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, adminErr(k+" 必须是布尔值"))
+				return
+			}
+			updates[k] = b
 			continue
 		}
 		spec, allowed := adminSettingSpecs[k]
@@ -282,6 +340,30 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 				return
 			}
 			updates[k] = safetyMap
+		case 'k':
+			tm, err := config.ParseTakeoverModeSettingsInput(v, config.Load().TakeoverMode)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, adminErr(err.Error()))
+				return
+			}
+			updates[k] = tm
+		case 'd':
+			f, ok := v.(float64)
+			if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+				writeJSON(w, http.StatusBadRequest, adminErr("设置项 "+k+" 必须是数字"))
+				return
+			}
+			if f < spec.minF {
+				writeJSON(w, http.StatusBadRequest,
+					adminErr("设置项 "+k+" 不能小于 "+strconv.FormatFloat(spec.minF, 'f', -1, 64)))
+				return
+			}
+			if f > spec.maxF {
+				writeJSON(w, http.StatusBadRequest,
+					adminErr("设置项 "+k+" 不能大于 "+strconv.FormatFloat(spec.maxF, 'f', -1, 64)))
+				return
+			}
+			updates[k] = config.RoundTo1Decimal(f)
 		case 'i':
 			f, ok := v.(float64)
 			if !ok {
@@ -352,6 +434,21 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if rawTZ, ok := updates["timezone"].(string); ok {
+		_, canonicalTZ, err := tz.Validate(rawTZ)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, adminErr("系统时区无效："+err.Error()))
+			return
+		}
+		updates["timezone"] = canonicalTZ
+	}
+	if maxKB, ok := updates["failure_diagnostic_max_kb"].(int); ok {
+		if maxKB != 0 && (maxKB < config.MinFailureDiagnosticMaxKB || maxKB > config.MaxFailureDiagnosticMaxKB) {
+			writeJSON(w, http.StatusBadRequest, adminErr("单条失败诊断体积上限须为 0（不限制）或 16–1024 KB"))
+			return
+		}
+	}
+
 	if s, ok := updates["browser_fingerprint_custom"]; ok {
 		if _, err := fingerprint.ParseCustom(s.(string)); err != nil {
 			writeJSON(w, http.StatusBadRequest, adminErr("自定义浏览器指纹格式无效: "+err.Error()))
@@ -370,7 +467,7 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 	if rawPersonalRot, ok := updates["personal_project_rotation"].(string); ok {
 		trimmedRot := strings.ToLower(strings.TrimSpace(rawPersonalRot))
 		if !config.ValidProjectRotation(trimmedRot) {
-			writeJSON(w, http.StatusBadRequest, adminErr("个人服务项目轮询方式仅支持 random_start、random 或 sequential"))
+			writeJSON(w, http.StatusBadRequest, adminErr("个人服务项目轮询方式仅支持 random_start、random、sequential 或 continue"))
 			return
 		}
 		updates["personal_project_rotation"] = config.NormalizeProjectRotation(trimmedRot)
@@ -398,7 +495,7 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 	if rawPubRot, ok := updates["public_service.project_rotation"].(string); ok {
 		trimmedPubRot := strings.ToLower(strings.TrimSpace(rawPubRot))
 		if trimmedPubRot != "" && !config.ValidProjectRotation(trimmedPubRot) {
-			writeJSON(w, http.StatusBadRequest, adminErr("公共服务项目轮询方式仅支持 random_start、random 或 sequential"))
+			writeJSON(w, http.StatusBadRequest, adminErr("公共服务项目轮询方式仅支持 random_start、random、sequential 或 continue"))
 			return
 		}
 		normPubRot := config.NormalizeProjectRotation(trimmedPubRot)
@@ -414,6 +511,20 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 			updates["public_service"] = ps
 		}
 		delete(updates, "public_service.project_rotation")
+	}
+	if srIncCanceled, ok := updates["public_service.status_success_rate_include_canceled"].(bool); ok {
+		if existingPS, hasPS := updates["public_service"].(config.PublicServiceSettings); hasPS {
+			existingPS.StatusSuccessRateIncludeCanceled = config.BoolPtr(srIncCanceled)
+			updates["public_service"] = existingPS
+		} else {
+			ps, err := parsePublicServiceSettingsInput(map[string]any{"status_success_rate_include_canceled": srIncCanceled}, config.Load().PublicService)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, adminErr(err.Error()))
+				return
+			}
+			updates["public_service"] = ps
+		}
+		delete(updates, "public_service.status_success_rate_include_canceled")
 	}
 	oldAdminBase := adminBaseFrom(r)
 	var rotatedAdminBase string
@@ -444,12 +555,55 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 		}
 		updates["bg_size"] = normSize
 	}
+	if rawMobSize, ok := updates["mobile_bg_size"].(string); ok {
+		normMobSize := strings.ToLower(strings.TrimSpace(rawMobSize))
+		if normMobSize != "cover" && normMobSize != "contain" {
+			writeJSON(w, http.StatusBadRequest, adminErr("窄屏背景缩放模式必须为 cover 或 contain"))
+			return
+		}
+		updates["mobile_bg_size"] = normMobSize
+	}
 	if rawSafetyMode, ok := updates["safety_settings_mode"].(string); ok {
 		if !config.ValidSafetySettingsMode(rawSafetyMode) {
 			writeJSON(w, http.StatusBadRequest, adminErr("safety_settings_mode 仅支持 replace 或 merge"))
 			return
 		}
 		updates["safety_settings_mode"] = config.NormalizeSafetySettingsMode(rawSafetyMode)
+	}
+	if rawNSM, ok := updates["non_stream_mode"].(string); ok {
+		if !config.ValidNonStreamMode(rawNSM) {
+			writeJSON(w, http.StatusBadRequest, adminErr("non_stream_mode 仅支持 off、upstream_stream、fake_stream 或 stream"))
+			return
+		}
+		updates["non_stream_mode"] = config.NormalizeNonStreamMode(rawNSM)
+	}
+	if rawERM, ok := updates["error_response_mode"].(string); ok {
+		if !config.ValidErrorResponseMode(rawERM) {
+			writeJSON(w, http.StatusBadRequest, adminErr("error_response_mode 仅支持 standard、auth_chat_reply 或 chat_reply"))
+			return
+		}
+		updates["error_response_mode"] = config.NormalizeErrorResponseMode(rawERM)
+	}
+	if rawUTP, ok := updates["unsupported_thinking_policy"].(string); ok {
+		if !config.ValidUnsupportedThinkingPolicy(rawUTP) {
+			writeJSON(w, http.StatusBadRequest, adminErr("unsupported_thinking_policy 仅支持 error、default 或 remove"))
+			return
+		}
+		updates["unsupported_thinking_policy"] = config.NormalizeUnsupportedThinkingPolicy(rawUTP)
+	}
+	if rawMTP, ok := updates["mixed_tools_policy"].(string); ok {
+		if !config.ValidMixedToolsPolicy(rawMTP) {
+			writeJSON(w, http.StatusBadRequest, adminErr("mixed_tools_policy 仅支持 disable_stream_args、error、strip_builtin 或 strip_external"))
+			return
+		}
+		updates["mixed_tools_policy"] = config.NormalizeMixedToolsPolicy(rawMTP)
+	}
+	if rawATP, ok := updates["anti_truncate_other_tools_policy"].(string); ok {
+		if !config.ValidAntiTruncateOtherToolsPolicy(rawATP) {
+			writeJSON(w, http.StatusBadRequest, adminErr("anti_truncate_other_tools_policy 仅支持 coexist、skip_inject、strip_other 或 error"))
+			return
+		}
+		updates["anti_truncate_other_tools_policy"] = config.NormalizeAntiTruncateOtherToolsPolicy(rawATP)
 	}
 	if _, hasFTName := updates["forced_tool_name"]; hasFTName || updates["forced_tool_random_suffix"] != nil {
 		candidate := config.DefaultForcedToolSettings()
@@ -476,6 +630,11 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 			return
 		}
 		updates["bg_position_x"] = normPosX
+		if _, hasFocusX := updates["bg_focus_x"]; !hasFocusX {
+			updates["bg_focus_x"] = config.BgPositionXToFocus(normPosX)
+		}
+	} else if focusX, ok := updates["bg_focus_x"].(float64); ok {
+		updates["bg_position_x"] = config.BgFocusToPositionX(focusX)
 	}
 	if rawPos, ok := updates["bg_position"].(string); ok {
 		normPos := strings.ToLower(strings.TrimSpace(rawPos))
@@ -484,6 +643,11 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 			return
 		}
 		updates["bg_position"] = normPos
+		if _, hasFocusY := updates["bg_focus_y"]; !hasFocusY {
+			updates["bg_focus_y"] = config.BgPositionToFocus(normPos)
+		}
+	} else if focusY, ok := updates["bg_focus_y"].(float64); ok {
+		updates["bg_position"] = config.BgFocusToPosition(focusY)
 	}
 	if dailyTime, ok := updates["subscription_daily_time"].(string); ok {
 		trimmedDaily := strings.TrimSpace(dailyTime)
@@ -521,6 +685,21 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 	}
 
 	ApplyRuntimeHotSettings(adm.cfg)
+	if nextTZ, changed := updates["timezone"].(string); changed {
+		if _, _, err := tz.Set(nextTZ); err != nil {
+			log.Printf("[Admin] 应用系统时区配置失败: %v", err)
+		}
+		// tz.Set 生效后再次广播配置变更并主动唤醒订阅调度协程，消除 WriteSettings 先唤醒导致的竞态窗口。
+		config.InvalidateCache()
+		adm.notifySubscriptionSchedule()
+	}
+	if setter, ok := adm.deps.Log.(interface{ SetRetentionDays(int) }); ok {
+		days := adm.cfg.RuntimeLogRetentionDays()
+		if v, changed := updates["runtime_log_retention_days"].(int); changed {
+			days = v
+		}
+		setter.SetRetentionDays(days)
+	}
 	if adm.onSettingsSaved != nil {
 		adm.onSettingsSaved()
 	}
@@ -545,10 +724,14 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 		log.Printf("[Admin] 管理后台路径已更新为 %s/，当前登录会话已迁移", rotatedAdminBase)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"timezone":       tz.Name(),
+		"timezone_label": tz.OffsetLabel(tz.Now()),
+	})
 }
 
-func publicServiceSettingsView(cfg config.ConfigProvider) map[string]any {
+func publicServiceSettingsView(cfg config.ConfigProvider, r *http.Request) map[string]any {
 	eff := cfg.PublicService()
 	raw := config.Load().PublicService
 	subBool := func(ptr *bool, fallback bool) bool {
@@ -564,6 +747,8 @@ func publicServiceSettingsView(cfg config.ConfigProvider) map[string]any {
 	credOn := eff.CredentialsPageEnabled
 	nickOn := eff.NicknameBindingEnabled
 	rootRedir := eff.RootRedirectToStatus
+	srIncludeCanceled := eff.StatusSuccessRateIncludeCanceled
+	daRaw := config.ResolveDiscordAuth(raw.DiscordAuth, true)
 	if !enabled && raw.Enabled != nil && !*raw.Enabled {
 		expressOn = subBool(raw.ExpressGatewayEnabled, true)
 		statusOn = subBool(raw.StatusPageEnabled, true)
@@ -571,20 +756,46 @@ func publicServiceSettingsView(cfg config.ConfigProvider) map[string]any {
 		credOn = subBool(raw.CredentialsPageEnabled, true)
 		nickOn = subBool(raw.NicknameBindingEnabled, true)
 		rootRedir = subBool(raw.RootRedirectToStatus, false)
+		srIncludeCanceled = subBool(raw.StatusSuccessRateIncludeCanceled, true)
+	}
+	effRedirectURL := daRaw.EffectiveRedirectURL(eff.DefaultServerURL, requestOriginForNotice(r))
+	discordView := map[string]any{
+		"enabled":                     daRaw.Enabled,
+		"client_id":                   daRaw.ClientID,
+		"client_secret_configured":    daRaw.ClientSecretConfigured,
+		"client_secret_mask":          config.MaskDiscordClientSecret(daRaw.ClientSecret),
+		"redirect_url":                daRaw.RedirectURL,
+		"effective_redirect_url":      effRedirectURL,
+		"guild_id":                    daRaw.GuildID,
+		"allowed_role_ids":            nonNilSlice(daRaw.AllowedRoleIDs),
+		"role_match_mode":             daRaw.RoleMatchMode,
+		"require_on_status_page":           daRaw.RequireOnStatusPage,
+		"require_on_nickname_binding":      daRaw.RequireOnNicknameBinding,
+		"show_header_when_unauthenticated": daRaw.ShowHeaderWhenUnauthenticated,
+		"pass_ttl_days":                    daRaw.PassTTLDays,
+		"session_ttl_days":            daRaw.SessionTTLDays,
+		"allow_user_ids":              nonNilSlice(daRaw.AllowUserIDs),
+		"outbound_mode":               daRaw.OutboundMode,
+		"max_concurrent_per_user":     daRaw.MaxConcurrentPerUser,
+		"max_projects_per_user":       daRaw.MaxProjectsPerUser,
+		"custom_notice":               daRaw.CustomNotice,
+		"pass_epoch":                  daRaw.PassEpoch,
 	}
 	return map[string]any{
-		"enabled":                  enabled,
-		"mode":                     eff.Mode,
-		"project_rotation":         eff.ProjectRotation,
-		"express_gateway_enabled":  expressOn,
-		"status_page_enabled":      statusOn,
-		"personal_stats_enabled":   personalOn,
-		"credentials_page_enabled": credOn,
-		"nickname_binding_enabled": nickOn,
-		"root_redirect_to_status":  rootRedir,
-		"default_server_url":       eff.DefaultServerURL,
-		"public_key":               eff.PublicKey,
-		"effective":                eff,
+		"enabled":                              enabled,
+		"mode":                                 eff.Mode,
+		"project_rotation":                     eff.ProjectRotation,
+		"express_gateway_enabled":              expressOn,
+		"status_page_enabled":                  statusOn,
+		"personal_stats_enabled":               personalOn,
+		"credentials_page_enabled":             credOn,
+		"nickname_binding_enabled":             nickOn,
+		"root_redirect_to_status":              rootRedir,
+		"status_success_rate_include_canceled": srIncludeCanceled,
+		"default_server_url":                   eff.DefaultServerURL,
+		"public_key":                           eff.PublicKey,
+		"discord_auth":                         discordView,
+		"effective":                            eff,
 	}
 }
 
@@ -609,17 +820,19 @@ func parsePublicServiceSettingsInput(raw any, current config.PublicServiceSettin
 		privKey = generated
 	}
 	next := config.PublicServiceSettings{
-		Enabled:                cloneBool(current.Enabled),
-		Mode:                   config.NormalizePublicServiceMode(current.Mode),
-		ProjectRotation:        config.NormalizeProjectRotation(current.ProjectRotation),
-		ExpressGatewayEnabled:  cloneBool(current.ExpressGatewayEnabled),
-		StatusPageEnabled:      cloneBool(current.StatusPageEnabled),
-		PersonalStatsEnabled:   cloneBool(current.PersonalStatsEnabled),
-		CredentialsPageEnabled: cloneBool(current.CredentialsPageEnabled),
-		NicknameBindingEnabled: cloneBool(current.NicknameBindingEnabled),
-		RootRedirectToStatus:   cloneBool(current.RootRedirectToStatus),
-		DefaultServerURL:       strings.TrimSpace(current.DefaultServerURL),
-		PrivateKey:             privKey,
+		Enabled:                          cloneBool(current.Enabled),
+		Mode:                             config.NormalizePublicServiceMode(current.Mode),
+		ProjectRotation:                  config.NormalizeProjectRotation(current.ProjectRotation),
+		ExpressGatewayEnabled:            cloneBool(current.ExpressGatewayEnabled),
+		StatusPageEnabled:                cloneBool(current.StatusPageEnabled),
+		PersonalStatsEnabled:             cloneBool(current.PersonalStatsEnabled),
+		CredentialsPageEnabled:           cloneBool(current.CredentialsPageEnabled),
+		NicknameBindingEnabled:           cloneBool(current.NicknameBindingEnabled),
+		RootRedirectToStatus:             cloneBool(current.RootRedirectToStatus),
+		StatusSuccessRateIncludeCanceled: cloneBool(current.StatusSuccessRateIncludeCanceled),
+		DefaultServerURL:                 strings.TrimSpace(current.DefaultServerURL),
+		PrivateKey:                       privKey,
+		DiscordAuth:                      config.CloneDiscordAuthSettings(current.DiscordAuth),
 	}
 	if next.RootRedirectToStatus == nil {
 		next.RootRedirectToStatus = config.BoolPtr(false)
@@ -658,7 +871,7 @@ func parsePublicServiceSettingsInput(raw any, current config.PublicServiceSettin
 		}
 		trimmed := strings.ToLower(strings.TrimSpace(s))
 		if trimmed != "" && !config.ValidProjectRotation(trimmed) {
-			return config.PublicServiceSettings{}, errors.New("公共服务项目轮询方式仅支持 random_start、random 或 sequential")
+			return config.PublicServiceSettings{}, errors.New("公共服务项目轮询方式仅支持 random_start、random、sequential 或 continue")
 		}
 		next.ProjectRotation = config.NormalizeProjectRotation(trimmed)
 	}
@@ -692,6 +905,11 @@ func parsePublicServiceSettingsInput(raw any, current config.PublicServiceSettin
 	} else if ok {
 		next.RootRedirectToStatus = config.BoolPtr(v)
 	}
+	if v, ok, err := readBool("status_success_rate_include_canceled"); err != nil {
+		return config.PublicServiceSettings{}, err
+	} else if ok {
+		next.StatusSuccessRateIncludeCanceled = config.BoolPtr(v)
+	}
 	if val, exists := m["default_server_url"]; exists {
 		s, ok := val.(string)
 		if !ok {
@@ -709,6 +927,235 @@ func parsePublicServiceSettingsInput(raw any, current config.PublicServiceSettin
 			trimmed = strings.TrimRight(trimmed, "/")
 		}
 		next.DefaultServerURL = trimmed
+	}
+	if rawDA, exists := m["discord_auth"]; exists && rawDA != nil {
+		parsedDA, err := parseDiscordAuthSettingsInput(rawDA, current.DiscordAuth)
+		if err != nil {
+			return config.PublicServiceSettings{}, err
+		}
+		next.DiscordAuth = parsedDA
+	}
+	return next, nil
+}
+
+func containsIllegalNoticeControlChars(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return false
+		}
+		return r < 0x20 || r == 0x7f
+	}) >= 0
+}
+
+func parseDiscordAuthSettingsInput(raw any, current config.DiscordAuthSettings) (config.DiscordAuthSettings, error) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return config.DiscordAuthSettings{}, errors.New("public_service.discord_auth 必须是对象")
+	}
+	next := config.CloneDiscordAuthSettings(current)
+	if next.PassEpoch < config.DefaultDiscordPassEpoch {
+		next.PassEpoch = config.DefaultDiscordPassEpoch
+	}
+
+	readBool := func(key string) (bool, bool, error) {
+		val, exists := m[key]
+		if !exists {
+			return false, false, nil
+		}
+		b, ok := val.(bool)
+		if !ok {
+			return false, false, errors.New("discord_auth." + key + " 必须是布尔值")
+		}
+		return b, true, nil
+	}
+	readInt := func(key string, lo, hi int) (int, bool, error) {
+		val, exists := m[key]
+		if !exists {
+			return 0, false, nil
+		}
+		f, ok := val.(float64)
+		if !ok || math.Trunc(f) != f || math.IsInf(f, 0) || math.IsNaN(f) {
+			return 0, false, errors.New("discord_auth." + key + " 必须是整数")
+		}
+		n := int(f)
+		if n < lo {
+			return 0, false, errors.New("discord_auth." + key + " 不能小于 " + strconv.Itoa(lo))
+		}
+		if hi > 0 && n > hi {
+			return 0, false, errors.New("discord_auth." + key + " 不能大于 " + strconv.Itoa(hi))
+		}
+		return n, true, nil
+	}
+	readSnowflakeList := func(key string) ([]string, bool, error) {
+		val, exists := m[key]
+		if !exists {
+			return nil, false, nil
+		}
+		if val == nil {
+			return []string{}, true, nil
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return nil, false, errors.New("discord_auth." + key + " 必须是字符串数组")
+		}
+		rawItems := make([]string, 0, len(arr))
+		for _, elem := range arr {
+			s, ok := elem.(string)
+			if !ok {
+				return nil, false, errors.New("discord_auth." + key + " 元素必须是字符串")
+			}
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				continue
+			}
+			if !config.ValidDiscordSnowflake(trimmed) {
+				return nil, false, errors.New("discord_auth." + key + " 包含无效的 Discord ID（须为 17–20 位纯数字）: " + trimmed)
+			}
+			rawItems = append(rawItems, trimmed)
+		}
+		return config.NormalizeDiscordIDList(rawItems), true, nil
+	}
+
+	if v, ok, err := readBool("enabled"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.Enabled = config.BoolPtr(v)
+	}
+	if val, exists := m["client_id"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.client_id 必须是字符串")
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" && !config.ValidDiscordSnowflake(trimmed) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.client_id 须为 17–20 位纯数字 Discord Application ID")
+		}
+		next.ClientID = trimmed
+	}
+	clearSecret := false
+	if v, ok, err := readBool("clear_client_secret"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		clearSecret = v
+	}
+	if clearSecret {
+		next.ClientSecret = ""
+	} else if val, exists := m["client_secret"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.client_secret 必须是字符串")
+		}
+		if containsControlChars(s) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.client_secret 不能包含控制字符")
+		}
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			next.ClientSecret = trimmed
+		}
+	}
+	if val, exists := m["redirect_url"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.redirect_url 必须是字符串")
+		}
+		if containsControlChars(s) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.redirect_url 不能包含控制字符")
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" {
+			u, err := url.Parse(trimmed)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
+				return config.DiscordAuthSettings{}, errors.New("discord_auth.redirect_url 须为合法的 http:// 或 https:// 回调地址")
+			}
+		}
+		next.RedirectURL = trimmed
+	}
+	if val, exists := m["guild_id"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.guild_id 必须是字符串")
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" && !config.ValidDiscordSnowflake(trimmed) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.guild_id 须为 17–20 位纯数字服务器 ID")
+		}
+		next.GuildID = trimmed
+	}
+	if list, ok, err := readSnowflakeList("allowed_role_ids"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.AllowedRoleIDs = list
+	}
+	if val, exists := m["role_match_mode"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.role_match_mode 必须是字符串")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" && !config.ValidDiscordRoleMatchMode(trimmed) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.role_match_mode 仅支持 any 或 all")
+		}
+		next.RoleMatchMode = config.NormalizeDiscordRoleMatchMode(trimmed)
+	}
+	if v, ok, err := readBool("require_on_status_page"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.RequireOnStatusPage = config.BoolPtr(v)
+	}
+	if v, ok, err := readBool("require_on_nickname_binding"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.RequireOnNicknameBinding = config.BoolPtr(v)
+	}
+	if v, ok, err := readBool("show_header_when_unauthenticated"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.ShowHeaderWhenUnauthenticated = config.BoolPtr(v)
+	}
+	if n, ok, err := readInt("pass_ttl_days", 0, config.MaxDiscordPassTTLDays); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.PassTTLDays = config.IntPtr(n)
+	}
+	if n, ok, err := readInt("session_ttl_days", config.MinDiscordSessionTTLDays, config.MaxDiscordSessionTTLDays); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.SessionTTLDays = config.IntPtr(n)
+	}
+	if list, ok, err := readSnowflakeList("allow_user_ids"); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.AllowUserIDs = list
+	}
+	if val, exists := m["outbound_mode"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.outbound_mode 必须是字符串")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" && !config.ValidDiscordOutboundMode(trimmed) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.outbound_mode 仅支持 direct 或 proxy")
+		}
+		next.OutboundMode = config.NormalizeDiscordOutboundMode(trimmed)
+	}
+	if n, ok, err := readInt("max_concurrent_per_user", 0, 10000); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.MaxConcurrentPerUser = config.IntPtr(n)
+	}
+	if n, ok, err := readInt("max_projects_per_user", 0, 10000); err != nil {
+		return config.DiscordAuthSettings{}, err
+	} else if ok {
+		next.MaxProjectsPerUser = config.IntPtr(n)
+	}
+	if val, exists := m["custom_notice"]; exists && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.custom_notice 必须是字符串")
+		}
+		if utf8.RuneCountInString(s) > 4000 || containsIllegalNoticeControlChars(s) {
+			return config.DiscordAuthSettings{}, errors.New("discord_auth.custom_notice 不能超过 4000 字符或包含非法控制字符")
+		}
+		next.CustomNotice = strings.TrimSpace(s)
 	}
 	return next, nil
 }
@@ -734,11 +1181,17 @@ func (adm *AdminHandler) adminRotatePublicServiceKey(w http.ResponseWriter, _ *h
 
 // ApplyRuntimeHotSettings 将支持热更新的配置项同步到运行时组件。
 func ApplyRuntimeHotSettings(cfg config.ConfigProvider) {
+	if _, _, err := tz.Set(cfg.Timezone()); err != nil {
+		log.Printf("[Admin] 应用系统时区配置失败，保留当前配置: %v", err)
+	}
 	spool.SetMaxSpillBytes(config.BytesMB(cfg.MaxSpillMB()))
 	stats.SetRetentionDays(cfg.HistoryRetentionDays())
 	stats.SetHTTPLogEnabled(cfg.HTTPLogEnabled())
+	stats.SetHTTPLogIncludeProbe(cfg.HTTPLogIncludeProbe())
+	stats.SetHTTPLogRedactSensitive(cfg.HTTPLogRedactSensitive())
 	stats.SetHTTPLogRetentionDays(cfg.HTTPLogRetentionDays())
 	stats.SetFailureDiagnosticRetentionDays(cfg.FailureDiagnosticRetentionDays())
+	stats.SetFailureDiagnosticMaxKB(cfg.FailureDiagnosticMaxKB())
 	stats.SetHTTPLogBodyCapBytes(config.Multiply(cfg.HTTPLogBodyCapKB(), 1024))
 	stats.SetPublicTrackingEnabled(cfg.PublicService().StatusPageEnabled)
 	if _, err := fingerprint.Apply(FingerprintSelection(cfg)); err != nil {

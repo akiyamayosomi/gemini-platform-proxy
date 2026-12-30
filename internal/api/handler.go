@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -64,6 +63,25 @@ type handler struct {
 
 func (h *handler) dialer() transport.ProxyDialer {
 	return h.deps.Dialer
+}
+
+// effectiveCfg 返回当前请求上下文对应的配置视图（接管模式时自动覆写策略 getter，常规请求返回原配置）。
+func (h *handler) effectiveCfg(ctx context.Context) config.ConfigProvider {
+	return config.ProviderForContext(ctx, h.cfg)
+}
+
+type forcedStreamModeKey struct{}
+
+func withForcedStreamMode(ctx context.Context, mode transform.StreamMode) context.Context {
+	return context.WithValue(ctx, forcedStreamModeKey{}, mode)
+}
+
+func forcedStreamModeFrom(ctx context.Context) (transform.StreamMode, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	m, ok := ctx.Value(forcedStreamModeKey{}).(transform.StreamMode)
+	return m, ok && m != ""
 }
 
 // checkNodeSupport 解析并检查节点是否受支持；若不支持或解析失败，返回对应的错误描述。
@@ -130,32 +148,41 @@ func writeJSON(w http.ResponseWriter, status int, body any) error {
 	return nil
 }
 
-// writeGeminiError 按 Gemini 错误格式写出响应。
-func writeGeminiError(w http.ResponseWriter, clientCtx context.Context, e *vertex.VertexError) {
+// writeGeminiError 通过统一错误中心按 Gemini 错误格式（或生效的聊天回复模式）写出响应，
+// 并返回真实逻辑失败的 HTTP 状态码（供统计保真）。
+func writeGeminiError(w http.ResponseWriter, clientCtx context.Context, e *vertex.VertexError) int {
 	e = normalizeDownstreamError(clientCtx, e)
-	if e != nil && e.Kind == "timeout" {
-		writeCancellationJSON(w, clientCtx, e)
-		return
-	}
-	if e != nil && errors.Is(e, errUpdateDrain) {
-		defer terminalWriteBudget(w, e)()
-		w.Header().Set("Retry-After", "3")
-		writeJSON(w, e.Code, updateDrainBody())
-		_ = http.NewResponseController(w).Flush()
-		return
-	}
-	if raw := vertex.PublicErrorBody(clientCtx, e); raw != nil {
-		writeJSON(w, e.Code, raw)
-		return
-	}
 	if e == nil {
-		e = vertex.NewInternalError("internal server error", nil)
+		e = vertex.NewInternalError("服务内部异常", nil)
 	}
-	// 429 限流透传上游 Retry-After，客户端可据此退避。
-	if e.Code == http.StatusTooManyRequests && e.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(e.RetryAfter))
+	spec := buildProxyErrorFromVertex(clientCtx, e)
+	logicalStatus := spec.status()
+	if e.Kind == "timeout" || errors.Is(e, errUpdateDrain) {
+		defer terminalWriteBudget(w, e)()
 	}
-	writeJSON(w, e.Code, vertexErrorToGemini(e))
+	rc, _ := errorRenderContextFrom(clientCtx)
+	mode := effectiveErrorResponseMode(clientCtx, rc.Cfg)
+	markLogicalErrorStatus(w, logicalStatus)
+
+	if shouldRenderAsChatReply(mode, rc.IsGenerate, rc.NoChatReply, spec) {
+		writeChatReplyError(w, errorProtoGemini, rc.IsStream, rc.Model, spec)
+		if e.Kind == "timeout" {
+			logCancellationWrite(clientCtx, nil)
+		}
+		return logicalStatus
+	}
+
+	if e.Kind == "timeout" {
+		writeCancellationJSON(w, clientCtx, e)
+		return logicalStatus
+	}
+
+	applyCommonErrorHeaders(w, spec, false)
+	_ = writeJSON(w, logicalStatus, spec.geminiPayload())
+	if errors.Is(e, errUpdateDrain) {
+		_ = http.NewResponseController(w).Flush()
+	}
+	return logicalStatus
 }
 
 func newSSEWriter(w http.ResponseWriter, contentType string) *sseWriter {
@@ -208,7 +235,23 @@ type (
 	reqHeaderIDKey       struct{}
 	reqBodyIDKey         struct{}
 	reqPersonalDirectKey struct{}
+	reqClientIPKey       struct{}
 )
+
+func withRequestClientIP(ctx context.Context, clientIP string) context.Context {
+	if clientIP == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, reqClientIPKey{}, clientIP)
+}
+
+func clientIPFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(reqClientIPKey{}).(string)
+	return v
+}
 
 func withPersonalDirect(ctx context.Context) context.Context {
 	return context.WithValue(ctx, reqPersonalDirectKey{}, true)
@@ -225,9 +268,15 @@ func isPersonalDirectFromContext(ctx context.Context) bool {
 func startTrackedReq(ctx context.Context, reqID, model, useid, apiKeyName string, streaming bool) {
 	if isPersonalDirectFromContext(ctx) {
 		stats.StartPersonalReq(reqID, model, useid, apiKeyName, streaming)
-		return
+	} else {
+		stats.StartReq(reqID, model, useid, apiKeyName, streaming)
+		if uid := discordUserIDFromContext(ctx); uid != "" {
+			stats.SetReqDiscordUser(reqID, uid)
+		}
 	}
-	stats.StartReq(reqID, model, useid, apiKeyName, streaming)
+	if ip := clientIPFromContext(ctx); ip != "" {
+		stats.SetReqClientIP(reqID, ip)
+	}
 }
 
 // reqStartFromContext 返回请求开始时刻；缺省返回零值。

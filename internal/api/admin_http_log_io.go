@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/jsonx"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 // adminExportHTTPLog 导出 http_log 记录（JSON/CSV 下载）。
@@ -58,7 +62,7 @@ func (adm *AdminHandler) adminExportHTTPLog(w http.ResponseWriter, r *http.Reque
 
 func adminExportHTTPLogJSON(w http.ResponseWriter, recs []db.HTTPLogRecord) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="http-log-`+time.Now().Format("20060102-150405")+`.json"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="http-log-`+tz.Now().Format("20060102-150405")+`.json"`)
 	items := nonNilSlice(recs)
 	data, err := jsonx.Marshal(map[string]any{"exported_at": time.Now().Unix(), "count": len(items), "items": items})
 	if err != nil {
@@ -70,7 +74,7 @@ func adminExportHTTPLogJSON(w http.ResponseWriter, recs []db.HTTPLogRecord) {
 
 func adminExportHTTPLogCSV(w http.ResponseWriter, recs []db.HTTPLogRecord) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="http-log-`+time.Now().Format("20060102-150405")+`.csv"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="http-log-`+tz.Now().Format("20060102-150405")+`.csv"`)
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"id", "ts", "time", "request_id", "scope", "node_uri", "node_name", "peer_ip",
 		"tcp_reused", "http_version", "http_status_code", "http_result", "error",
@@ -84,7 +88,7 @@ func adminExportHTTPLogCSV(w http.ResponseWriter, recs []db.HTTPLogRecord) {
 		_ = cw.Write([]string{
 			strconv.FormatInt(rec.ID, 10),
 			strconv.FormatInt(rec.TS, 10),
-			time.Unix(rec.TS, 0).Format("2006-01-02 15:04:05"),
+			tz.Unix(rec.TS).Format("2006-01-02 15:04:05"),
 			rec.RequestID, rec.Scope, rec.NodeURI, rec.NodeName, rec.PeerIP,
 			boolStr(rec.TCPReused), rec.HTTPVersion,
 			strconv.Itoa(rec.StatusCode), httpResult, rec.Error,
@@ -233,4 +237,70 @@ func httpLogQueryFilter(r *http.Request) db.HTTPLogFilter {
 		}
 	}
 	return filter
+}
+
+// adminPruneOversizedDiagnostics 清理体积超过指定上限（KB）的历史失败诊断记录。
+// 可选请求体：{ "max_kb": N }（缺省读取当前配置 FailureDiagnosticMaxKB()）。
+func (adm *AdminHandler) adminPruneOversizedDiagnostics(w http.ResponseWriter, r *http.Request) {
+	store, ok := adm.requireHTTPLogStore(w)
+	if !ok {
+		return
+	}
+
+	maxKB := stats.FailureDiagnosticMaxKB()
+	if adm.cfg != nil {
+		maxKB = adm.cfg.FailureDiagnosticMaxKB()
+	} else if adm.deps.Cfg != nil {
+		maxKB = adm.deps.Cfg.FailureDiagnosticMaxKB()
+	}
+
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4096+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, adminErr("读取请求体失败"))
+			return
+		}
+		if len(raw) > 4096 {
+			writeJSON(w, http.StatusBadRequest, adminErr("请求体过大"))
+			return
+		}
+		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+			var body struct {
+				MaxKB *float64 `json:"max_kb"`
+			}
+			if err := json.Unmarshal(trimmed, &body); err != nil {
+				writeJSON(w, http.StatusBadRequest, adminErr("请求 JSON 格式错误"))
+				return
+			}
+			if body.MaxKB != nil {
+				v := *body.MaxKB
+				if math.Trunc(v) != v || math.IsNaN(v) || math.IsInf(v, 0) || v > 1048576 {
+					writeJSON(w, http.StatusBadRequest, adminErr("max_kb 必须是有效整数"))
+					return
+				}
+				if v < 0 {
+					writeJSON(w, http.StatusBadRequest, adminErr("max_kb 不能为负数"))
+					return
+				}
+				maxKB = int(v)
+			}
+		}
+	}
+
+	if maxKB <= 0 {
+		writeJSON(w, http.StatusBadRequest, adminErr("当前诊断体积上限设为不限制，请先设置正数上限再清理"))
+		return
+	}
+
+	deleted, freedBytes, err := store.PruneOversizedDiagnostics(maxKB * 1024)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, adminErr("清理超限诊断记录失败: "+err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"max_kb":      maxKB,
+		"deleted":     deleted,
+		"freed_bytes": freedBytes,
+	})
 }

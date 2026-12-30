@@ -165,21 +165,96 @@ func injectPageThemeStyleFor(data []byte, cfg config.ConfigProvider, bgPrefix st
 		}
 	}
 	themeDecls := serverThemeCSSDecls(cfg)
+	mobileCSS := serverMobileBgMediaCSS(cfg)
+	stylePlaceholder := []byte("<style>:root{--bg-img:{{PUBLIC_BACKGROUND_CSS}}}</style>")
+	if bytes.Contains(data, stylePlaceholder) {
+		replacement := "<style>:root{--bg-img:" + bg + "}"
+		if themeDecls != "" {
+			replacement += ":root{" + themeDecls + "}"
+		}
+		replacement += "</style>"
+		if mobileCSS != "" {
+			replacement += `<style id="gppMobileBgOverride">` + mobileCSS + "</style>"
+		}
+		data = bytes.ReplaceAll(data, stylePlaceholder, []byte(replacement))
+		return bytes.ReplaceAll(data, []byte("{{PUBLIC_BACKGROUND_CSS}}"), []byte(bg))
+	}
 	placeholder := []byte(":root{--bg-img:{{PUBLIC_BACKGROUND_CSS}}}")
 	if bytes.Contains(data, placeholder) {
 		replacement := ":root{--bg-img:" + bg + "}"
 		if themeDecls != "" {
 			replacement += ":root{" + themeDecls + "}"
 		}
+		if mobileCSS != "" {
+			replacement += mobileCSS
+		}
 		data = bytes.ReplaceAll(data, placeholder, []byte(replacement))
 		return bytes.ReplaceAll(data, []byte("{{PUBLIC_BACKGROUND_CSS}}"), []byte(bg))
 	}
 	data = bytes.ReplaceAll(data, []byte("{{PUBLIC_BACKGROUND_CSS}}"), []byte(bg))
-	if themeDecls != "" && bytes.Contains(data, []byte("</head>")) {
-		styleTag := "<style>:root{" + themeDecls + "}</style></head>"
-		data = bytes.Replace(data, []byte("</head>"), []byte(styleTag), 1)
+	if (themeDecls != "" || mobileCSS != "") && bytes.Contains(data, []byte("</head>")) {
+		var styleTag strings.Builder
+		if themeDecls != "" {
+			styleTag.WriteString("<style>:root{")
+			styleTag.WriteString(themeDecls)
+			styleTag.WriteString("}</style>")
+		}
+		if mobileCSS != "" {
+			styleTag.WriteString(`<style id="gppMobileBgOverride">`)
+			styleTag.WriteString(mobileCSS)
+			styleTag.WriteString("</style>")
+		}
+		styleTag.WriteString("</head>")
+		data = bytes.Replace(data, []byte("</head>"), []byte(styleTag.String()), 1)
 	}
 	return data
+}
+
+// formatThemePercent 将外观百分比格式化为简洁字符串（如 50% / 44.3%），消除尾随零与 -0。
+func formatThemePercent(v float64) string {
+	return strconv.FormatFloat(config.RoundTo1Decimal(v), 'f', -1, 64) + "%"
+}
+
+// serverMobileBgMediaCSS 在启用窄屏/移动端独立背景适配时生成 SSR 媒体查询覆写规则。
+func serverMobileBgMediaCSS(cfg config.ConfigProvider) string {
+	if cfg == nil || !cfg.MobileBgCustom() {
+		return ""
+	}
+	mobSize := "cover"
+	if cfg.MobileBgSize() == "contain" {
+		mobSize = "contain"
+	}
+	mobFocusX := formatThemePercent(cfg.MobileBgFocusX())
+	mobFocusY := formatThemePercent(cfg.MobileBgFocusY())
+	mobOffsetX := formatThemePercent(cfg.MobileBgOffsetX())
+	mobOffsetY := formatThemePercent(cfg.MobileBgOffsetY())
+	mobZoom := float64(cfg.MobileBgZoom()) / 100.0
+	mobScale := mobZoom
+	if cfg.BgBlur() > 0 {
+		mobScale = mobZoom * 1.03
+	}
+	decls := fmt.Sprintf(
+		"--bg-size:%s;--bg-pos-x:%s;--bg-pos-y:%s;--bg-pos:%s %s;--bg-zoom:%.2f;--bg-scale:%.4f;--bg-offset-x:%s;--bg-offset-y:%s",
+		mobSize, mobFocusX, mobFocusY, mobFocusX, mobFocusY, mobZoom, mobScale, mobOffsetX, mobOffsetY,
+	)
+	// 同时作用于 :root 与 .bg，确保无 !important 条件下即使前端向 :root 写入行内变量也不会覆盖窄屏规则。
+	return "@media (max-width: 650px), (max-aspect-ratio: 1/1){:root{" + decls + "}.bg{" + decls + "}}"
+}
+
+// appendExtraBgAppearanceFields 向外观视图 map 补充精准焦点与窄屏独立背景参数。
+func appendExtraBgAppearanceFields(m map[string]any, cfg config.ConfigProvider) {
+	if m == nil || cfg == nil {
+		return
+	}
+	m["bg_focus_x"] = cfg.BgFocusX()
+	m["bg_focus_y"] = cfg.BgFocusY()
+	m["mobile_bg_custom"] = cfg.MobileBgCustom()
+	m["mobile_bg_size"] = cfg.MobileBgSize()
+	m["mobile_bg_focus_x"] = cfg.MobileBgFocusX()
+	m["mobile_bg_focus_y"] = cfg.MobileBgFocusY()
+	m["mobile_bg_zoom"] = cfg.MobileBgZoom()
+	m["mobile_bg_offset_x"] = cfg.MobileBgOffsetX()
+	m["mobile_bg_offset_y"] = cfg.MobileBgOffsetY()
 }
 
 func serverThemeCSSDecls(cfg config.ConfigProvider) string {
@@ -194,20 +269,8 @@ func serverThemeCSSDecls(cfg config.ConfigProvider) string {
 	if cfg.BgSize() == "contain" {
 		bgSize = "contain"
 	}
-	bgPosX := "center"
-	switch cfg.BgPositionX() {
-	case "left":
-		bgPosX = "left"
-	case "right":
-		bgPosX = "right"
-	}
-	bgPosY := "center"
-	switch cfg.BgPosition() {
-	case "top":
-		bgPosY = "top"
-	case "bottom":
-		bgPosY = "bottom"
-	}
+	bgPosX := formatThemePercent(cfg.BgFocusX())
+	bgPosY := formatThemePercent(cfg.BgFocusY())
 	zoom := float64(cfg.BgZoom()) / 100.0
 	scale := zoom
 	if cfg.BgBlur() > 0 {
@@ -222,8 +285,8 @@ func serverThemeCSSDecls(cfg config.ConfigProvider) string {
 		fmt.Sprintf("--bg-blur:%dpx", cfg.BgBlur()),
 		fmt.Sprintf("--bg-zoom:%.2f", zoom),
 		fmt.Sprintf("--bg-scale:%.4f", scale),
-		fmt.Sprintf("--bg-offset-x:%d%%", cfg.BgOffsetX()),
-		fmt.Sprintf("--bg-offset-y:%d%%", cfg.BgOffsetY()),
+		"--bg-offset-x:"+formatThemePercent(cfg.BgOffsetX()),
+		"--bg-offset-y:"+formatThemePercent(cfg.BgOffsetY()),
 		"--bg-size:"+bgSize,
 		"--bg-pos-x:"+bgPosX,
 		"--bg-pos-y:"+bgPosY,

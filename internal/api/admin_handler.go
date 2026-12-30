@@ -13,6 +13,7 @@ import (
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/admin"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 type adminRouteHandler func(*AdminHandler, http.ResponseWriter, *http.Request)
@@ -90,7 +91,19 @@ var adminRoutes = map[string]adminRoute{
 	"/exchange-rate/refresh":     routeActivePOST("汇率刷新任务", (*AdminHandler).adminRefreshExchange),
 	"/settings":                  {methods: map[string]adminRouteHandler{http.MethodGet: (*AdminHandler).adminGetSettings, http.MethodPut: (*AdminHandler).adminPutSettings}},
 	"/public-service/rotate-key": routePOST((*AdminHandler).adminRotatePublicServiceKey),
-	"/fingerprint":               routeGET((*AdminHandler).adminGetFingerprint),
+	// Discord 社区身份验证管理
+	"/discord-auth/users":                routeGET((*AdminHandler).adminDiscordAuthUsers),
+	"/discord-auth/users/revoke":         routePOST((*AdminHandler).adminDiscordAuthRevokeUser),
+	"/discord-auth/users/ban":            routePOST((*AdminHandler).adminDiscordAuthBanUser),
+	"/discord-auth/users/note":           routePOST((*AdminHandler).adminDiscordAuthSetNote),
+	"/discord-auth/users/reset-projects": routePOST((*AdminHandler).adminDiscordAuthResetProjects),
+	"/discord-auth/users/refresh":        routePOST((*AdminHandler).adminDiscordAuthRefreshUser),
+	"/discord-auth/users/refresh-all":    routePOST((*AdminHandler).adminDiscordAuthRefreshAll),
+	"/discord-auth/revoke-all":           routePOST((*AdminHandler).adminDiscordAuthRevokeAll),
+	"/discord-auth/apply-pass-ttl":       routePOST((*AdminHandler).adminDiscordAuthApplyPassTTL),
+	"/discord-auth/events":               routeGET((*AdminHandler).adminDiscordAuthEvents),
+	"/discord-auth/check":                routePOST((*AdminHandler).adminDiscordAuthCheck),
+	"/fingerprint":                       routeGET((*AdminHandler).adminGetFingerprint),
 	"/fingerprint/verify":        routePOST((*AdminHandler).adminVerifyFingerprint),
 	"/keys":                      {methods: map[string]adminRouteHandler{http.MethodGet: (*AdminHandler).adminGetKeys, http.MethodPost: (*AdminHandler).adminAddKey}},
 	"/models":                    {methods: map[string]adminRouteHandler{http.MethodGet: (*AdminHandler).adminGetModels, http.MethodPut: (*AdminHandler).adminPutModels}},
@@ -102,28 +115,44 @@ var adminRoutes = map[string]adminRoute{
 	"/stats/history":         routeGET((*AdminHandler).adminGetStatsHistory),
 	"/stats/active":          routeGET((*AdminHandler).adminGetMergedActiveRequests),
 	"/stats/records":         routeGET((*AdminHandler).adminGetHistoryRecords),
+	"/records/trace":         routeGET((*AdminHandler).adminTraceRecord),
 	"/stats/nodes":           routeGET((*AdminHandler).adminGetNodeStats),
 	"/stats/racing":          routeGET((*AdminHandler).adminGetRacingStats),
 	"/stats/racing/reset":    routePOST((*AdminHandler).adminResetRacingStats),
 	"/requests/stop":         routePOST((*AdminHandler).adminStopRequest),
 	"/requests/update-drain": {any: (*AdminHandler).adminUpdateDrain},
+	// IP 黑名单运维管理
+	"/ip-blacklist": {methods: map[string]adminRouteHandler{
+		http.MethodGet:    (*AdminHandler).adminGetIPBlacklist,
+		http.MethodPost:   (*AdminHandler).adminAddIPBlacklist,
+		http.MethodDelete: (*AdminHandler).adminDeleteIPBlacklist,
+	}},
+	// 门外未鉴权拦截记录
+	"/gateway-blocks": {methods: map[string]adminRouteHandler{
+		http.MethodGet:    (*AdminHandler).adminGetGatewayBlocks,
+		http.MethodDelete: (*AdminHandler).adminClearGatewayBlocks,
+	}},
 	// HTTP 日志与运行日志
-	"/http-log":        routeGET((*AdminHandler).adminGetHTTPLog),
-	"/http-log/detail": routeGET((*AdminHandler).adminGetHTTPLogDetail),
-	"/http-log/reset":  routePOST((*AdminHandler).adminResetHTTPLog),
-	"/http-log/export": routeGET((*AdminHandler).adminExportHTTPLog),
-	"/http-log/import": routePOST((*AdminHandler).adminImportHTTPLog),
-	"/log":             routeGET((*AdminHandler).adminGetLog),
-	"/log/reset":       routePOST((*AdminHandler).adminClearLog),
+	"/http-log":                              routeGET((*AdminHandler).adminGetHTTPLog),
+	"/http-log/detail":                       routeGET((*AdminHandler).adminGetHTTPLogDetail),
+	"/http-log/reset":                        routePOST((*AdminHandler).adminResetHTTPLog),
+	"/http-log/export":                       routeGET((*AdminHandler).adminExportHTTPLog),
+	"/http-log/import":                       routePOST((*AdminHandler).adminImportHTTPLog),
+	"/http-logs/prune-oversized-diagnostics": routePOST((*AdminHandler).adminPruneOversizedDiagnostics),
+	"/log":                                   routeGET((*AdminHandler).adminGetLog),
+	"/log/reset":                             routePOST((*AdminHandler).adminClearLog),
 }
 
 type AdminHandler struct {
 	handler
-	nodeStats     nodeStatsCache
-	subscriptions *subscriptionCoordinator
-	update        *updateDrain
-	viewers       *publicViewers
-	peer          *PeerBridge
+	nodeStats       nodeStatsCache
+	subscriptions   *subscriptionCoordinator
+	update          *updateDrain
+	viewers         *publicViewers
+	peer            *PeerBridge
+	discordAuth     *discordAuthService
+	ipBlacklist     *ipBlacklistManager
+	gatewayBlocks   *gatewayBlockRecorder
 	onSettingsSaved func()
 }
 
@@ -377,13 +406,40 @@ func (adm *AdminHandler) adminListBgs(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "files": bgs})
 }
 
-// logFilePath 返回运行日志文件路径：优先使用配置目录同级的 logs/logs_latest.log，不存在时使用工作目录相对路径。
+// logFilePath 返回运行日志文件路径（当 adm.deps.Log 未注入时的回退）：
+// 优先使用配置目录同级 logs/gpp-YYYY-MM-DD.log（按统一配置时区当日日期），
+// 不存在时依次回退至工作目录 logs/gpp-YYYY-MM-DD.log 与历史遗留 logs_latest.log。
 func (adm *AdminHandler) logFilePath() string {
-	logPath := filepath.Join(filepath.Dir(adm.cfg.ConfigDir()), "logs", "logs_latest.log")
-	if _, err := os.Stat(logPath); os.IsNotExist(err) {
-		logPath = "logs/logs_latest.log"
+	todayName := fmt.Sprintf("gpp-%s.log", tz.Now().Format("2006-01-02"))
+	if adm.cfg != nil && strings.TrimSpace(adm.cfg.ConfigDir()) != "" {
+		baseDir := filepath.Join(filepath.Dir(adm.cfg.ConfigDir()), "logs")
+		dailyPath := filepath.Join(baseDir, todayName)
+		if _, err := os.Stat(dailyPath); err == nil {
+			return dailyPath
+		}
+		legacyPath := filepath.Join(baseDir, "logs_latest.log")
+		if _, err := os.Stat(legacyPath); err == nil {
+			return legacyPath
+		}
+		relDaily := filepath.Join("logs", todayName)
+		if _, err := os.Stat(relDaily); err == nil {
+			return relDaily
+		}
+		relLegacy := filepath.Join("logs", "logs_latest.log")
+		if _, err := os.Stat(relLegacy); err == nil {
+			return relLegacy
+		}
+		return dailyPath
 	}
-	return logPath
+	relDaily := filepath.Join("logs", todayName)
+	if _, err := os.Stat(relDaily); err == nil {
+		return relDaily
+	}
+	relLegacy := filepath.Join("logs", "logs_latest.log")
+	if _, err := os.Stat(relLegacy); err == nil {
+		return relLegacy
+	}
+	return relDaily
 }
 
 func (adm *AdminHandler) adminGetLog(w http.ResponseWriter, _ *http.Request) {

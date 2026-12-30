@@ -103,12 +103,21 @@ func TestPublicExpressMissingSignatureRetry(t *testing.T) {
 				}
 				return
 			}
-			expected := terminal
+			wantSubstr := "fixture terminal upstream error"
 			if tc.code == 400 {
-				expected = missing
+				wantSubstr = "Function call is missing a thought_signature"
 			}
-			if strings.TrimSpace(string(payload)) != expected {
-				t.Fatalf("upstream error JSON changed: %s", payload)
+			var errEnv struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(payload, &errEnv); err != nil || errEnv.Error.Code != tc.code ||
+				len(strings.Split(errEnv.Error.Message, " | ")) != 4 ||
+				!strings.HasPrefix(errEnv.Error.Message, fmt.Sprintf("HTTP %d | ", tc.code)) ||
+				!strings.Contains(errEnv.Error.Message, wantSubstr) {
+				t.Fatalf("expected 4-part unified upstream error containing %q, got: %s", wantSubstr, payload)
 			}
 			server.Close()
 			stats.CloseHTTPLog()
@@ -118,8 +127,13 @@ func TestPublicExpressMissingSignatureRetry(t *testing.T) {
 				t.Fatalf("missing failure diagnostic note, rows=%d, err=%v", page.Total, err)
 			}
 			history, err := usage.History(1, 10)
-			if err != nil || len(history.Items) != 1 || !strings.Contains(history.Items[0].ErrorReason, "Arena 曾补过 skip_thought_signature_validator") {
-				t.Fatalf("missing request history note, rows=%d, err=%v", len(history.Items), err)
+			if err != nil || len(history.Items) != 1 || !strings.Contains(history.Items[0].ErrorReason, "代理曾自动补签 skip_thought_signature_validator") {
+				t.Fatalf("missing request history note, rows=%d, err=%v, reason=%q", len(history.Items), err, func() string {
+					if len(history.Items) > 0 {
+						return history.Items[0].ErrorReason
+					}
+					return ""
+				}())
 			}
 		})
 	}
