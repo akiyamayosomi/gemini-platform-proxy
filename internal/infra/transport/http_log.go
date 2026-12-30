@@ -52,6 +52,21 @@ type HTTPLogRecorder interface {
 	Record(HTTPLogRecord)
 }
 
+// scopeAwareHTTPLogRecorder 是可选扩展接口：按请求 scope 判定是否启用捕获。
+type scopeAwareHTTPLogRecorder interface {
+	EnabledForScope(scope string) bool
+}
+
+func shouldRecordHTTPLogScope(rec HTTPLogRecorder, scope string) bool {
+	if rec == nil || !rec.Enabled() {
+		return false
+	}
+	if scoped, ok := rec.(scopeAwareHTTPLogRecorder); ok {
+		return scoped.EnabledForScope(scope)
+	}
+	return true
+}
+
 // nopHTTPLogRecorder 是未注入时的空实现。
 type nopHTTPLogRecorder struct{}
 

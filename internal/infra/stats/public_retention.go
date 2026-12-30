@@ -83,7 +83,9 @@ func recordPublicCompletion(rec db.UsageRecord) {
 	cp.FinishedAt = time.Now().Unix()
 	cp.FinalStatus = rec.StatusCode
 	cp.Status = "失败"
-	if rec.Success {
+	if rec.LocalIntercept {
+		cp.Status = "请求非法"
+	} else if rec.Success {
 		cp.Status = "成功"
 	} else if cp.ModelOutputWritten && (rec.StatusCode == 499 || strings.HasPrefix(rec.ErrorReason, "[upstream canceled] ") ||
 		(reqControls[rec.ReqID] != nil && reqControls[rec.ReqID].stopped)) {

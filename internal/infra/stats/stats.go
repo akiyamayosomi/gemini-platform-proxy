@@ -44,6 +44,7 @@ var (
 		requests         atomic.Int64
 		success          atomic.Int64
 		errors           atomic.Int64
+		intercepted      atomic.Int64
 		promptTokens     atomic.Int64
 		candidatesTokens atomic.Int64
 		totalTokens      atomic.Int64
@@ -111,6 +112,8 @@ type ActiveRequest struct {
 	// RawModel 是客户端传入的原始模型名（可能带有 -假流式 / -抗截断 等变体后缀）。
 	RawModel          string `json:"raw_model"`
 	UseID             string `json:"useid"`
+	DiscordUserID     string `json:"discord_user_id,omitempty"`
+	ClientIP          string `json:"client_ip,omitempty"`
 	APIKeyName        string `json:"api_key_name"`
 	NodeName          string `json:"node_name"`
 	Status            string `json:"status"`
@@ -125,6 +128,7 @@ type ActiveRequest struct {
 	ResponseMode string `json:"response_mode"`
 	// AntiTruncate 标记是否启用抗截断模式。
 	AntiTruncate          bool `json:"anti_truncate"`
+	TakeoverMode          bool `json:"takeover_mode"`
 	ContinuationTriggered bool `json:"continuation_triggered"`
 	ContinuationSegments  int  `json:"continuation_segments"`
 	PersonalDirect        bool `json:"personal_direct,omitempty"`
@@ -167,7 +171,7 @@ func Init(s *db.UsageStore) error {
 	stopped = make(chan struct{})
 	closeOnce = &sync.Once{}
 	rtStarted = time.Now()
-	for _, value := range []*atomic.Int64{&rtCounters.requests, &rtCounters.success, &rtCounters.errors, &rtCounters.promptTokens, &rtCounters.candidatesTokens, &rtCounters.totalTokens, &rtCounters.dropped, &rtCounters.raceAttempts, &rtCounters.raceWins, &rtCounters.raceTimeouts, &rtCounters.raceErrors, &rtCounters.raceRateLimits} {
+	for _, value := range []*atomic.Int64{&rtCounters.requests, &rtCounters.success, &rtCounters.errors, &rtCounters.intercepted, &rtCounters.promptTokens, &rtCounters.candidatesTokens, &rtCounters.totalTokens, &rtCounters.dropped, &rtCounters.raceAttempts, &rtCounters.raceWins, &rtCounters.raceTimeouts, &rtCounters.raceErrors, &rtCounters.raceRateLimits} {
 		value.Store(0)
 	}
 	activeMu.Lock()
@@ -226,15 +230,19 @@ func Record(rec db.UsageRecord) {
 	recordPublicCompletion(rec)
 	select {
 	case recCh <- rec:
-		rtCounters.requests.Add(1)
-		if rec.Success {
-			rtCounters.success.Add(1)
+		if rec.LocalIntercept {
+			rtCounters.intercepted.Add(1)
 		} else {
-			rtCounters.errors.Add(1)
+			rtCounters.requests.Add(1)
+			if rec.Success {
+				rtCounters.success.Add(1)
+			} else {
+				rtCounters.errors.Add(1)
+			}
+			rtCounters.promptTokens.Add(int64(rec.PromptTokens))
+			rtCounters.candidatesTokens.Add(int64(rec.CandidatesTokens))
+			rtCounters.totalTokens.Add(int64(rec.TotalTokens))
 		}
-		rtCounters.promptTokens.Add(int64(rec.PromptTokens))
-		rtCounters.candidatesTokens.Add(int64(rec.CandidatesTokens))
-		rtCounters.totalTokens.Add(int64(rec.TotalTokens))
 	default:
 		rtCounters.dropped.Add(1)
 	}
@@ -435,6 +443,79 @@ func CancelReq(reqID string) bool {
 	return true
 }
 
+// SetReqDiscordUser 为在途请求绑定已通过验证的 Discord 用户 ID（供后台按用户强制中止在途请求与蓝绿跨槽位联动）。
+func SetReqDiscordUser(reqID, discordUserID string) {
+	if !started.Load() || reqID == "" || discordUserID == "" {
+		return
+	}
+	activeMu.Lock()
+	defer activeMu.Unlock()
+	if a, ok := activeReqs[reqID]; ok && a != nil {
+		a.DiscordUserID = discordUserID
+	}
+}
+
+// SetReqClientIP 为在途请求记录真实客户端来源 IP（供后台监控展示与 IP 拉黑时即时掐断在途请求）。
+func SetReqClientIP(reqID, clientIP string) {
+	if !started.Load() || reqID == "" || clientIP == "" {
+		return
+	}
+	activeMu.Lock()
+	defer activeMu.Unlock()
+	if a, ok := activeReqs[reqID]; ok && a != nil {
+		a.ClientIP = clientIP
+	}
+}
+
+// CancelReqsByIPMatcher 强制停止当前所有尚未结束且来源 IP 命中 match 的在途请求，返回中止数量。
+func CancelReqsByIPMatcher(match func(ip string) bool) int {
+	if !started.Load() || match == nil {
+		return 0
+	}
+	return cancelReqsMatching(func(a *ActiveRequest) bool {
+		return a != nil && a.FinishedAt == 0 && a.ClientIP != "" && match(a.ClientIP)
+	})
+}
+
+// CancelReqsByDiscordUser 强制停止指定 Discord 用户当前所有尚未结束的在途请求，返回中止数量。
+func CancelReqsByDiscordUser(discordUserID string) int {
+	if !started.Load() || discordUserID == "" {
+		return 0
+	}
+	return cancelReqsMatching(func(a *ActiveRequest) bool {
+		return a != nil && a.FinishedAt == 0 && a.DiscordUserID == discordUserID
+	})
+}
+
+// CancelAllDiscordReqs 强制停止当前所有带 Discord 用户归属且尚未结束的在途请求，返回中止数量。
+func CancelAllDiscordReqs() int {
+	if !started.Load() {
+		return 0
+	}
+	return cancelReqsMatching(func(a *ActiveRequest) bool {
+		return a != nil && a.FinishedAt == 0 && a.DiscordUserID != ""
+	})
+}
+
+func cancelReqsMatching(match func(*ActiveRequest) bool) int {
+	var cancels []context.CancelFunc
+	activeMu.Lock()
+	for reqID, a := range activeReqs {
+		if !match(a) {
+			continue
+		}
+		if ctl, ok := reqControls[reqID]; ok && ctl != nil && ctl.cancel != nil {
+			ctl.stopped = true
+			cancels = append(cancels, ctl.cancel)
+		}
+	}
+	activeMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return len(cancels)
+}
+
 // ReqStoppedByAdmin 报告一条在途请求是否已被管理员强制停止。
 // 请求结束时条目被移除，故只在处理期间（即需要决定返回什么错误时）有意义。
 func ReqStoppedByAdmin(reqID string) bool {
@@ -493,6 +574,7 @@ func Snapshot() map[string]any {
 		"requests":          rtCounters.requests.Load(),
 		"success":           rtCounters.success.Load(),
 		"errors":            rtCounters.errors.Load(),
+		"intercepted":       rtCounters.intercepted.Load(),
 		"prompt_tokens":     rtCounters.promptTokens.Load(),
 		"candidates_tokens": rtCounters.candidatesTokens.Load(),
 		"total_tokens":      rtCounters.totalTokens.Load(),
@@ -592,10 +674,7 @@ func flushLoop() {
 				log.Printf("[Stats] 保存运行概况失败，将重试: %v", err)
 			}
 		case <-retentionTicker.C:
-			if usage != nil && !retentionDisabled.Load() {
-				cutoff := time.Now().Unix() - int64(config.Multiply(RetentionDays(), 86400))
-				_, _ = usage.ResetOlderThan(cutoff)
-			}
+			runRetentionPrune(usage, time.Now().Unix())
 		case <-stop:
 			// 排空剩余
 			drainChannels()
@@ -606,4 +685,20 @@ func flushLoop() {
 			return
 		}
 	}
+}
+
+// runRetentionPrune 按保留窗口清理过期历史记录与门外拦截事件：
+// usage_log 遵循 history_retention_days；
+// gateway_block_events 高价值类遵循 http_log_retention_days，noise 遵循 failure_diagnostic_retention_days。
+func runRetentionPrune(store *db.UsageStore, now int64) {
+	if store == nil || retentionDisabled.Load() {
+		return
+	}
+	usageCutoff := now - int64(config.Multiply(RetentionDays(), 86400))
+	_, _ = store.ResetOlderThan(usageCutoff)
+	mainBlockCutoff := now - int64(config.Multiply(HTTPLogRetentionDays(), 86400))
+	noiseBlockCutoff := now - int64(config.Multiply(FailureDiagnosticRetentionDays(), 86400))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, _ = store.PruneGatewayBlockEvents(ctx, mainBlockCutoff, noiseBlockCutoff)
+	cancel()
 }

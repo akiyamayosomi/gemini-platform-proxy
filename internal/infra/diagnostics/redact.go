@@ -18,49 +18,59 @@ const (
 )
 
 var (
-	secretTextPattern = regexp.MustCompile(`(?:(?:vxe1|vx1|vpriv1)\.[A-Za-z0-9_.-]+|AQ\.[A-Za-z0-9_.-]{6,}|AIza[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{6,})`)
-	bearerTextPattern = regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9_.:~+/-]+=*)`)
-	fieldNormalizer   = strings.NewReplacer("_", "", "-", "")
+	secretTextPattern   = regexp.MustCompile(`(?:(?:vxe1|vx1|vpriv1)\.[A-Za-z0-9_.-]+|AQ\.[A-Za-z0-9_.-]{6,}|AIza[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{6,})`)
+	bearerTextPattern   = regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9_.:~+/-]+=*)`)
+	jsonSecretKVPattern = regexp.MustCompile(`(?i)("(?:client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|access[_-]?key|auth[_-]?token|private[_-]?key|password|secret|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)"\s*:\s*)"(?:\\.|[^"\\])*"`)
+	kvSecretPattern     = regexp.MustCompile(`(?i)(^|[&?;\s])((?:client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token|key|secret|password|bundle)=)([^&\s"';,}]+)`)
+	fieldNormalizer     = strings.NewReplacer("_", "", "-", "")
 )
 
 var sensitiveQueryKeys = map[string]bool{
-	"key":         true,
-	"apikey":      true,
-	"accesskey":   true,
-	"accesstoken": true,
-	"token":       true,
-	"authtoken":   true,
-	"bundle":      true,
-	"secret":      true,
-	"password":    true,
+	"key":          true,
+	"apikey":       true,
+	"accesskey":    true,
+	"accesstoken":  true,
+	"refreshtoken": true,
+	"idtoken":      true,
+	"token":        true,
+	"authtoken":    true,
+	"bundle":       true,
+	"secret":       true,
+	"clientsecret": true,
+	"password":     true,
 }
 
 var sensitiveHeaderKeys = map[string]bool{
 	"authorization":       true,
 	"x-goog-api-key":      true,
+	"x-api-key":           true,
+	"api-key":             true,
 	"proxy-authorization": true,
 	"cookie":              true,
 	"set-cookie":          true,
 }
 
 var sensitiveBodyKeys = map[string]bool{
-	"key":               true,
-	"apikey":            true,
-	"accesskey":         true,
-	"accesstoken":       true,
-	"token":             true,
-	"authtoken":         true,
-	"authorization":     true,
+	"key":                true,
+	"apikey":             true,
+	"accesskey":          true,
+	"accesstoken":        true,
+	"refreshtoken":       true,
+	"idtoken":            true,
+	"token":              true,
+	"authtoken":          true,
+	"authorization":      true,
 	"proxyauthorization": true,
-	"cookie":            true,
-	"setcookie":         true,
-	"password":          true,
-	"secret":            true,
-	"privatekey":        true,
-	"bundle":            true,
-	"continuationtoken": true,
-	"thoughtsignature":  true,
-	"thought_signature": true,
+	"cookie":             true,
+	"setcookie":          true,
+	"password":           true,
+	"secret":             true,
+	"clientsecret":       true,
+	"privatekey":         true,
+	"bundle":             true,
+	"continuationtoken":  true,
+	"thoughtsignature":   true,
+	"thought_signature":  true,
 }
 
 func normalizeFieldKey(name string) string {
@@ -89,6 +99,173 @@ func RedactText(s string) string {
 	return redactTextWithSecrets(s, nil)
 }
 
+// RedactTextWithSecrets 对自由文本中的内置凭据模式及额外指定的密钥值进行脱敏替换，不改动普通对话正文。
+func RedactTextWithSecrets(s string, extraSecrets []string) string {
+	return redactTextWithSecrets(s, extraSecrets)
+}
+
+// RedactURL 仅脱敏 URL 中的账密、路径敏感片段与敏感 query 参数值（如 key/token/api_key/bundle 等），
+// 完整保留非敏感路径与查询参数（如 alt=sse）。
+func RedactURL(rawURL string, extraSecrets []string) string {
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return redactTextWithSecrets(rawURL, extraSecrets)
+	}
+	cp := *u
+	if cp.User != nil {
+		_, hasPass := cp.User.Password()
+		user := cp.User.Username()
+		if hasPass || looksSecret(user) || containsExtraSecret(user, extraSecrets) {
+			cp.User = url.User(hidden)
+		}
+	}
+	if cp.Path != "" {
+		cp.Path = safePath(cp.Path, extraSecrets)
+		cp.RawPath = ""
+	}
+	if cp.RawQuery != "" {
+		parts := strings.Split(cp.RawQuery, "&")
+		for i, part := range parts {
+			if part == "" {
+				continue
+			}
+			rawKey, rawVal, hasEq := strings.Cut(part, "=")
+			keyUnesc, kErr := url.QueryUnescape(rawKey)
+			if kErr != nil {
+				keyUnesc = rawKey
+			}
+			redactedKey := safeField(keyUnesc, extraSecrets)
+			if !hasEq {
+				if redactedKey == hidden || sensitiveQueryKeys[normalizeFieldKey(keyUnesc)] {
+					parts[i] = hidden
+				} else {
+					parts[i] = redactTextWithSecrets(part, extraSecrets)
+				}
+				continue
+			}
+			valUnesc, vErr := url.QueryUnescape(rawVal)
+			if vErr != nil {
+				valUnesc = rawVal
+			}
+			if redactedKey == hidden {
+				parts[i] = hidden + "=" + hidden
+				continue
+			}
+			if sensitiveQueryKeys[normalizeFieldKey(keyUnesc)] ||
+				looksSecret(valUnesc) || looksSecret(rawVal) ||
+				containsExtraSecret(valUnesc, extraSecrets) || containsExtraSecret(rawVal, extraSecrets) {
+				parts[i] = rawKey + "=" + hidden
+				continue
+			}
+			if cleaned := redactTextWithSecrets(valUnesc, extraSecrets); cleaned != valUnesc {
+				parts[i] = rawKey + "=" + cleaned
+			}
+		}
+		cp.RawQuery = strings.Join(parts, "&")
+	}
+	if cp.Fragment != "" {
+		cp.Fragment = redactTextWithSecrets(cp.Fragment, extraSecrets)
+	}
+	return cp.String()
+}
+
+// RedactHeaderMap 返回脱敏后的 HTTP 头副本（不修改入参）：
+// 对敏感头（Authorization、X-Goog-Api-Key、Cookie、Set-Cookie、Proxy-Authorization）及包含凭据的值替换为 [已脱敏]。
+func RedactHeaderMap(h http.Header, extraSecrets []string) http.Header {
+	if h == nil {
+		return nil
+	}
+	out := make(http.Header, len(h))
+	for name, values := range h {
+		safeKey := safeField(name, extraSecrets)
+		lowerName := strings.ToLower(strings.TrimSpace(name))
+		if safeKey == hidden || sensitiveHeaderKeys[lowerName] {
+			out[safeKey] = []string{hidden}
+			continue
+		}
+		cleaned := make([]string, len(values))
+		for i, val := range values {
+			if looksSecret(val) || containsExtraSecret(val, extraSecrets) {
+				cleaned[i] = hidden
+			} else {
+				cleaned[i] = redactTextWithSecrets(val, extraSecrets)
+			}
+		}
+		out[safeKey] = cleaned
+	}
+	return out
+}
+
+// RedactHeaderJSON 对序列化为 JSON 的 HTTP 头文本执行脱敏（支持 map[string][]string 与单值 map[string]string）。
+func RedactHeaderJSON(raw string, extraSecrets []string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	var hdr http.Header
+	if err := json.Unmarshal([]byte(trimmed), &hdr); err == nil && hdr != nil {
+		redacted := RedactHeaderMap(hdr, extraSecrets)
+		if b, mErr := json.Marshal(redacted); mErr == nil {
+			return string(b)
+		}
+	}
+	var flat map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &flat); err == nil && flat != nil {
+		h := make(http.Header, len(flat))
+		for k, v := range flat {
+			h.Set(k, v)
+		}
+		redacted := RedactHeaderMap(h, extraSecrets)
+		out := make(map[string]string, len(redacted))
+		for k, vals := range redacted {
+			if len(vals) > 0 {
+				out[k] = vals[0]
+			}
+		}
+		if b, mErr := json.Marshal(out); mErr == nil {
+			return string(b)
+		}
+	}
+	return RedactHTTPLogBody(raw, extraSecrets)
+}
+
+// RedactHTTPLogBody 对完整 HTTP 日志（含非 Express 的 OAuth2/订阅/探活请求体、响应体与错误文本）
+// 执行敏感凭据脱敏：覆盖内置密钥模式、Bearer 令牌、JSON 及 form/query 敏感键值（如 client_secret/access_token/refresh_token），
+// 同时完整保留普通业务正文。
+func RedactHTTPLogBody(s string, extraSecrets []string) string {
+	if s == "" {
+		return s
+	}
+	out := redactTextWithSecrets(s, extraSecrets)
+	out = bearerTextPattern.ReplaceAllStringFunc(out, func(m string) string {
+		parts := strings.Fields(m)
+		if len(parts) == 2 && parts[1] != hidden {
+			return parts[0] + " " + hidden
+		}
+		return m
+	})
+	out = jsonSecretKVPattern.ReplaceAllString(out, `${1}"`+hidden+`"`)
+	out = kvSecretPattern.ReplaceAllString(out, `${1}${2}`+hidden)
+	return out
+}
+
+func isStandaloneSecretToken(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n{}[]\"',;") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "sk-") ||
+		strings.HasPrefix(lower, "aiza") ||
+		strings.HasPrefix(lower, "aq.") ||
+		strings.HasPrefix(lower, "vxe1.") ||
+		strings.HasPrefix(lower, "vx1.") ||
+		strings.HasPrefix(lower, "vpriv1.")
+}
+
 func redactTextWithSecrets(s string, extraSecrets []string) string {
 	if s == "" {
 		return s
@@ -100,7 +277,7 @@ func redactTextWithSecrets(s string, extraSecrets []string) string {
 			return hidden
 		}
 	}
-	if looksSecret(trimmed) && !strings.ContainsAny(trimmed, " \t\r\n") {
+	if isStandaloneSecretToken(trimmed) {
 		return hidden
 	}
 	out := secretTextPattern.ReplaceAllString(s, hidden)

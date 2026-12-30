@@ -22,6 +22,7 @@ type personalRunCheckpoint struct {
 	Success                 int64   `json:"success,omitempty"`
 	Errors                  int64   `json:"errors,omitempty"`
 	Canceled                int64   `json:"canceled,omitempty"`
+	Intercepted             int64   `json:"intercepted,omitempty"`
 	PromptTokens            int64   `json:"prompt_tokens,omitempty"`
 	CandidatesTokens        int64   `json:"candidates_tokens,omitempty"`
 	TotalTokens             int64   `json:"total_tokens,omitempty"`
@@ -52,6 +53,7 @@ func personalCheckpointFromDelta(d runDelta) *personalRunCheckpoint {
 		Success:                 d.Success,
 		Errors:                  d.Errors,
 		Canceled:                d.Canceled,
+		Intercepted:             d.Intercepted,
 		PromptTokens:            d.PromptTokens,
 		CandidatesTokens:        d.CandidatesTokens,
 		TotalTokens:             d.TotalTokens,
@@ -83,6 +85,7 @@ func (p *personalRunCheckpoint) toDelta() runDelta {
 		Success:                 p.Success,
 		Errors:                  p.Errors,
 		Canceled:                p.Canceled,
+		Intercepted:             p.Intercepted,
 		PromptTokens:            p.PromptTokens,
 		CandidatesTokens:        p.CandidatesTokens,
 		TotalTokens:             p.TotalTokens,
@@ -123,6 +126,7 @@ func (p *runCheckpoint) applyDelta(d runDelta) {
 	p.Summary.Success += d.Success
 	p.Summary.Errors += d.Errors
 	p.Summary.Canceled += d.Canceled
+	p.Summary.Intercepted += d.Intercepted
 	p.Summary.PromptTokens += d.PromptTokens
 	p.Summary.CandidatesTokens += d.CandidatesTokens
 	p.Summary.TotalTokens += d.TotalTokens
@@ -158,7 +162,7 @@ func decodeCheckpoint(data []byte) (runCheckpoint, error) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return runCheckpoint{}, fmt.Errorf("decode running summary: %w", err)
 	}
-	if p.Version != 1 || p.Summary.Since <= 0 || p.Summary.Requests < 0 || p.Summary.Success < 0 || p.Summary.Errors < 0 || p.Summary.Success+p.Summary.Errors != p.Summary.Requests {
+	if p.Version != 1 || p.Summary.Since <= 0 || p.Summary.Requests < 0 || p.Summary.Success < 0 || p.Summary.Errors < 0 || p.Summary.Intercepted < 0 || p.Summary.Success+p.Summary.Errors != p.Summary.Requests {
 		return runCheckpoint{}, fmt.Errorf("unsupported or invalid running summary")
 	}
 	return p, nil

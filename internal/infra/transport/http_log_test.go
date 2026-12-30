@@ -371,3 +371,61 @@ func TestConnectivityProbeScopeSkipsBodyCapture(t *testing.T) {
 		t.Fatalf("元数据应照常记录: scope=%q status=%d success=%v", r.Scope, r.StatusCode, r.Success)
 	}
 }
+
+type scopedFakeRecorder struct {
+	fakeRecorder
+	includeProbe bool
+}
+
+func (f *scopedFakeRecorder) EnabledForScope(scope string) bool {
+	if !f.enabled {
+		return false
+	}
+	if scope == "connectivity-probe" || scope == "node-speed" {
+		return f.includeProbe
+	}
+	return true
+}
+
+// TestHTTPLogScopeAwareSkipsProbeWhenDisabled 验证实现 EnabledForScope 的 recorder 在探活关闭时跳过捕获，开启时正常记录。
+func TestHTTPLogScopeAwareSkipsProbeWhenDisabled(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "generate_204") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	rec := &scopedFakeRecorder{fakeRecorder: fakeRecorder{enabled: true}, includeProbe: false}
+	nc := NewNetworkClient(nil)
+	nc.SetHTTPLogRecorder(rec)
+	sess, err := nc.CreateSession(5, "", "req-scoped-probe")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer sess.Close()
+
+	// 探活关闭：generate_204 跳过捕获，普通请求仍捕获。
+	if _, _, err := sess.DoAndRead(context.Background(), "GET", ts.URL+"/generate_204", nil, nil); err != nil {
+		t.Fatalf("DoAndRead probe: %v", err)
+	}
+	if _, _, err := sess.DoAndRead(context.Background(), "POST", ts.URL+"/other", nil, strings.NewReader(`{}`)); err != nil {
+		t.Fatalf("DoAndRead other: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if rec.count() != 1 || rec.first().Scope != "other" {
+		t.Fatalf("探活关闭时应只记录 1 条 other，got count=%d first=%+v", rec.count(), rec.first())
+	}
+
+	// 探活开启：generate_204 正常捕获。
+	rec.includeProbe = true
+	if _, _, err := sess.DoAndRead(context.Background(), "GET", ts.URL+"/generate_204", nil, nil); err != nil {
+		t.Fatalf("DoAndRead probe enabled: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if rec.count() != 2 {
+		t.Fatalf("探活开启后应共 2 条记录，got %d", rec.count())
+	}
+}

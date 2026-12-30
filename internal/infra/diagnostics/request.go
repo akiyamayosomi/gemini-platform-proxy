@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -252,31 +253,38 @@ func (d *Request) Failure(wireStatus int, ctxErr error) (Entry, bool) {
 	}
 	var body any = "[没有可解析的请求体]"
 	if d.hasRawBody {
-		body = bodyShapeWithSecrets(bytes.NewReader(d.rawBody), secrets)
+		body = diagnosticBodyShape(d.rawBody, secrets)
 	}
 	shapes := make(map[int]any, len(d.capturedShapes))
 	for seg := range d.capturedShapes {
 		if raw, ok := d.rawShapes[seg]; ok {
-			shapes[seg] = bodyShapeWithSecrets(bytes.NewReader(raw), secrets)
+			shapes[seg] = diagnosticBodyShape(raw, secrets)
 		} else {
 			shapes[seg] = "[没有可解析的上游请求体]"
 		}
 	}
 	details := map[string]any{
 		"outcome": d.outcome, "wire_status": wireStatus, "attempt_count": d.count,
-		"attempts_omitted": d.count - len(attempts), "attempts": attempts, "outbound_body_shapes": shapes,
+		"attempts_omitted": d.count - len(attempts),
 	}
 	if d.thoughtSignatureFallback != "" {
 		details["thought_signature_fallback"] = d.thoughtSignatureFallback
 		details["patched_tool_calls"] = d.patchedToolCalls
 	}
-	return Entry{
-		Path:    inboundPath,
-		Headers: encode(inbound),
-		Body:    encode(body),
-		Details: encode(details),
-		Status:  d.outcome.Status,
-	}, true
+	return applyDiagnosticSizeLimit(inboundPath, encode(inbound), body, shapes, attempts, details, d.outcome.Status, encode), true
+}
+
+func diagnosticBodyShape(raw []byte, secrets []string) any {
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		if zr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+			defer func() { _ = zr.Close() }()
+			decoded, readErr := io.ReadAll(io.LimitReader(zr, maxDiagnosticBodyBytes))
+			if readErr == nil || (errors.Is(readErr, io.ErrUnexpectedEOF) && len(decoded) > 0) {
+				return bodyShapeWithSecrets(bytes.NewReader(decoded), secrets)
+			}
+		}
+	}
+	return bodyShapeWithSecrets(bytes.NewReader(raw), secrets)
 }
 
 type attemptData struct {

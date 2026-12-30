@@ -62,10 +62,13 @@ func (s *Session) Do(ctx context.Context, method, url string, header http.Header
 		req.Header = header
 	}
 
-	// 启用 HTTP 日志时捕获请求与响应信息；测速与连通性探测仅记录元数据。
+	// 启用 HTTP 日志时按 scope 判定是否捕获请求与响应信息；测速与连通性探测仅记录元数据。
 	rec := s.rec
 	if rec != nil && rec.Enabled() {
 		scope := s.scopeOf(url)
+		if !shouldRecordHTTPLogScope(rec, scope) {
+			return s.client.Do(req)
+		}
 		capture := &httpCapture{
 			rec:      rec,
 			ts:       time.Now().Unix(),

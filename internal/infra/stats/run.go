@@ -21,6 +21,7 @@ type RunSummary struct {
 	CostCNY                 *float64 `json:"cost_cny"`
 	CNYRequests             int64    `json:"cny_requests"`
 	Canceled                int64    `json:"canceled"`
+	Intercepted             int64    `json:"intercepted"`
 	CostUSD                 *float64 `json:"cost_usd"`
 	PricedRequests          int64    `json:"priced_requests"`
 	UnpricedExpressRequests int64    `json:"unpriced_express_requests"`
@@ -45,6 +46,7 @@ type runDelta struct {
 	Success                 int64
 	Errors                  int64
 	Canceled                int64
+	Intercepted             int64
 	PromptTokens            int64
 	CandidatesTokens        int64
 	TotalTokens             int64
@@ -75,6 +77,7 @@ func (d *runDelta) add(other runDelta) {
 	d.Success += other.Success
 	d.Errors += other.Errors
 	d.Canceled += other.Canceled
+	d.Intercepted += other.Intercepted
 	d.PromptTokens += other.PromptTokens
 	d.CandidatesTokens += other.CandidatesTokens
 	d.TotalTokens += other.TotalTokens
@@ -97,6 +100,9 @@ func (d *runDelta) add(other runDelta) {
 }
 
 func deltaFromRecord(rec db.UsageRecord) runDelta {
+	if rec.LocalIntercept {
+		return runDelta{Intercepted: 1}
+	}
 	d := runDelta{
 		Requests:         1,
 		PromptTokens:     int64(rec.PromptTokens),
@@ -229,6 +235,7 @@ func (c *runCounter) applyDeltaLocked(d runDelta) {
 	c.summary.Success += d.Success
 	c.summary.Errors += d.Errors
 	c.summary.Canceled += d.Canceled
+	c.summary.Intercepted += d.Intercepted
 	c.summary.PromptTokens += d.PromptTokens
 	c.summary.CandidatesTokens += d.CandidatesTokens
 	c.summary.TotalTokens += d.TotalTokens
@@ -315,6 +322,7 @@ func (c *runCounter) publicSnapshot() RunSummary {
 		Success:                 subInt(c.summary.Success, p.Success),
 		Errors:                  subInt(c.summary.Errors, p.Errors),
 		Canceled:                subInt(c.summary.Canceled, p.Canceled),
+		Intercepted:             subInt(c.summary.Intercepted, p.Intercepted),
 		PromptTokens:            subInt(c.summary.PromptTokens, p.PromptTokens),
 		CandidatesTokens:        subInt(c.summary.CandidatesTokens, p.CandidatesTokens),
 		TotalTokens:             subInt(c.summary.TotalTokens, p.TotalTokens),

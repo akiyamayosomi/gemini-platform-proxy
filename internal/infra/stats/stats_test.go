@@ -229,3 +229,90 @@ func TestTakeNodeInfoSurvivesNodeTTLExpiryForActiveRequest(t *testing.T) {
 		t.Fatalf("retained public completion lost continuation fields: %+v", *found)
 	}
 }
+
+func TestRecordLocalInterceptAndRetentionPruneGatewayBlocks(t *testing.T) {
+	Close()
+	t.Cleanup(func() {
+		SetRetentionEnabled(true)
+		Close()
+	})
+
+	store, err := db.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	if err := Init(store); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Record LocalIntercept=true 仅递增 Intercepted，不计入 Requests/Errors，公开保留文案为「请求非法」。
+	StartReq("li-req", "gemini-4", "u1", "k1", false)
+	Record(db.UsageRecord{
+		TS:             time.Now().Unix(),
+		ReqID:          "li-req",
+		UseID:          "u1",
+		Model:          "gemini-4",
+		Success:        false,
+		StatusCode:     400,
+		LocalIntercept: true,
+		TotalTokens:    123,
+	})
+	StopReq("li-req")
+	if err := FlushNow(); err != nil {
+		t.Fatalf("FlushNow: %v", err)
+	}
+
+	snap := Snapshot()
+	if snap["requests"] != int64(0) || snap["errors"] != int64(0) || snap["intercepted"] != int64(1) || snap["total_tokens"] != int64(0) {
+		t.Fatalf("realtime Snapshot polluted by LocalIntercept: %+v", snap)
+	}
+	runSnap := RunSnapshot()
+	if runSnap.Requests != 0 || runSnap.Errors != 0 || runSnap.Intercepted != 1 {
+		t.Fatalf("RunSnapshot polluted by LocalIntercept: %+v", runSnap)
+	}
+	var pubStatus string
+	for _, a := range PublicRequests() {
+		if a.ReqID == "li-req" {
+			pubStatus = a.Status
+		}
+	}
+	if pubStatus != "请求非法" {
+		t.Fatalf("public retained status for LocalIntercept = %q, want 请求非法", pubStatus)
+	}
+
+	// 2. runRetentionPrune 同步按 http_log_retention_days 与 failure_diagnostic_retention_days 清理 gateway_block_events。
+	now := time.Now().Unix()
+	SetHTTPLogRetentionDays(10)
+	SetFailureDiagnosticRetentionDays(2)
+	ctx := t.Context()
+	for _, ev := range []db.GatewayBlockEvent{
+		{TS: now - 11*86400, LastTS: now - 11*86400, Category: db.GatewayBlockCatAuth, ErrorCode: "old_auth", StatusCode: 401, Path: "/express", ClientIP: "198.51.100.1"},
+		{TS: now - 5*86400, LastTS: now - 5*86400, Category: db.GatewayBlockCatAuth, ErrorCode: "keep_auth", StatusCode: 401, Path: "/express", ClientIP: "198.51.100.2"},
+		{TS: now - 3*86400, LastTS: now - 3*86400, Category: db.GatewayBlockCatNoise, ErrorCode: "old_noise", StatusCode: 404, Path: "/favicon.ico", ClientIP: "198.51.100.3"},
+		{TS: now - 1*86400, LastTS: now - 1*86400, Category: db.GatewayBlockCatNoise, ErrorCode: "keep_noise", StatusCode: 404, Path: "/robots.txt", ClientIP: "198.51.100.4"},
+	} {
+		if err := store.UpsertGatewayBlockEvent(ctx, ev, 60); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// retentionDisabled=true 时不清理。
+	SetRetentionEnabled(false)
+	runRetentionPrune(store, now)
+	before, err := store.ListGatewayBlockEvents(ctx, db.GatewayBlockQuery{IncludeNoise: true})
+	if err != nil || before.Total != 4 {
+		t.Fatalf("retentionDisabled should skip pruning: total=%d err=%v", before.Total, err)
+	}
+
+	// 恢复后按各自保留天数精确清理。
+	SetRetentionEnabled(true)
+	runRetentionPrune(store, now)
+	after, err := store.ListGatewayBlockEvents(ctx, db.GatewayBlockQuery{IncludeNoise: true})
+	if err != nil || after.Total != 2 {
+		t.Fatalf("expected 2 remaining gateway blocks after prune, got total=%d items=%+v err=%v", after.Total, after.Items, err)
+	}
+	if after.Counts[db.GatewayBlockCatAuth] != 1 || after.Counts[db.GatewayBlockCatNoise] != 1 {
+		t.Fatalf("unexpected category counts after prune: %+v", after.Counts)
+	}
+}

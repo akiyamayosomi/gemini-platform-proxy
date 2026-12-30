@@ -1,11 +1,12 @@
 package stats
 
 import (
-	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"sync/atomic"
 	"time"
 
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/db"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/diagnostics"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/transport"
 )
 
@@ -26,12 +27,18 @@ var (
 	httpLogStopped        chan struct{}
 	httpLogRun            atomic.Bool
 	httpLogEnabled        atomic.Bool
+	httpLogIncludeProbe   atomic.Bool
+	httpLogRedactSetting  atomic.Int32 // 0=默认(true), 1=true, 2=false
 	httpLogRetention      atomic.Int64
 	diagnosticQueuedBytes atomic.Int64
 	// httpLogBodyCapBytes 是单条请求/响应体捕获上限（字节），0 表示不截断。
 	httpLogBodyCapBytes atomic.Int64
 	nodeNameOf          func(uri string) string
 )
+
+func isProbeHTTPLogScope(scope string) bool {
+	return scope == "connectivity-probe" || scope == "node-speed"
+}
 
 // httpLogRecorder 适配 transport.HTTPLogRecorder，把记录桥接到本收集器。
 type httpLogRecorder struct{}
@@ -46,10 +53,66 @@ func (httpLogRecorder) Enabled() bool {
 	return httpLogEnabled.Load()
 }
 
+// EnabledForScope 按请求 scope 精细判定是否捕获日志：
+// connectivity-probe 与 node-speed 需同时开启 httpLogEnabled 与 httpLogIncludeProbe。
+func (httpLogRecorder) EnabledForScope(scope string) bool {
+	if !httpLogEnabled.Load() {
+		return false
+	}
+	if isProbeHTTPLogScope(scope) {
+		return httpLogIncludeProbe.Load()
+	}
+	return true
+}
+
 // BodyCapBytes 返回请求/响应体捕获上限。
 func (httpLogRecorder) BodyCapBytes() int {
 	n := httpLogBodyCapBytes.Load()
 	return int(n)
+}
+
+// HTTPLogEnabled 返回完整上游 HTTP 日志全局开关状态。
+func HTTPLogEnabled() bool {
+	return httpLogEnabled.Load()
+}
+
+// HTTPLogBodyCapBytes 返回单条请求/响应体捕获上限（字节），0 表示不截断。
+func HTTPLogBodyCapBytes() int {
+	return int(httpLogBodyCapBytes.Load())
+}
+
+// SetHTTPLogIncludeProbe 设置是否同时记录节点探活与测速日志（默认关闭）。
+func SetHTTPLogIncludeProbe(include bool) {
+	httpLogIncludeProbe.Store(include)
+}
+
+// HTTPLogIncludeProbe 返回是否同时记录节点探活与测速日志。
+func HTTPLogIncludeProbe() bool {
+	return httpLogIncludeProbe.Load()
+}
+
+// SetHTTPLogRedactSensitive 设置完整 HTTP 日志是否脱敏敏感凭据（默认开启）。
+func SetHTTPLogRedactSensitive(redact bool) {
+	if redact {
+		httpLogRedactSetting.Store(1)
+	} else {
+		httpLogRedactSetting.Store(2)
+	}
+}
+
+// HTTPLogRedactSensitive 返回完整 HTTP 日志是否脱敏敏感凭据（默认 true）。
+func HTTPLogRedactSensitive() bool {
+	return httpLogRedactSetting.Load() != 2
+}
+
+// SetFailureDiagnosticMaxKB 设置单条失败诊断体积上限（KB），0 表示不限制；同步生效到 diagnostics。
+func SetFailureDiagnosticMaxKB(kb int) {
+	diagnostics.SetMaxEntryKB(kb)
+}
+
+// FailureDiagnosticMaxKB 返回当前单条失败诊断体积上限（KB）。
+func FailureDiagnosticMaxKB() int {
+	return diagnostics.MaxEntryKB()
 }
 
 // SetHTTPLogBodyCapBytes 设置单条 body 捕获上限（字节），0 表示不截断。
@@ -69,6 +132,20 @@ func (httpLogRecorder) Record(r transport.HTTPLogRecord) {
 func RecordHTTPLog(r transport.HTTPLogRecord) {
 	if !httpLogEnabled.Load() || !httpLogRun.Load() {
 		return
+	}
+	if isProbeHTTPLogScope(r.Scope) && !httpLogIncludeProbe.Load() {
+		return
+	}
+	if HTTPLogRedactSensitive() && r.Scope != "express" {
+		r.FinalURL = diagnostics.RedactURL(r.FinalURL, nil)
+		r.RequestHeaders = diagnostics.RedactHeaderJSON(r.RequestHeaders, nil)
+		r.ResponseHeaders = diagnostics.RedactHeaderJSON(r.ResponseHeaders, nil)
+		r.RequestBody = diagnostics.RedactHTTPLogBody(r.RequestBody, nil)
+		r.ResponseBody = diagnostics.RedactHTTPLogBody(r.ResponseBody, nil)
+		r.Error = diagnostics.RedactHTTPLogBody(r.Error, nil)
+		r.ResponseResult = diagnostics.RedactHTTPLogBody(r.ResponseResult, nil)
+		r.ResponseErrorType = diagnostics.RedactHTTPLogBody(r.ResponseErrorType, nil)
+		r.ResponseErrorMessage = diagnostics.RedactHTTPLogBody(r.ResponseErrorMessage, nil)
 	}
 	if r.NodeName == "" && nodeNameOf != nil {
 		r.NodeName = nodeNameOf(r.NodeURI)

@@ -108,3 +108,43 @@ func TestRunTPSUsesWeightedMatchingSuccessfulSamples(t *testing.T) {
 		t.Fatal(reset)
 	}
 }
+
+func TestRunCounterLocalInterceptIsolationAndPersistence(t *testing.T) {
+	store, err := db.NewMemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	var c runCounter
+	if err := c.initialize(store); err != nil {
+		t.Fatal(err)
+	}
+	usd := 0.5
+	c.record(db.UsageRecord{Success: true, TotalTokens: 100, TotalMs: 1000, UsageAccounting: db.UsageAccounting{CostUSD: &usd}})
+	c.record(db.UsageRecord{Success: false, StatusCode: 400, LocalIntercept: true, TotalTokens: 999, TotalMs: 5000, UsageAccounting: db.UsageAccounting{CostUSD: &usd}})
+	c.record(db.UsageRecord{Success: false, StatusCode: 403, LocalIntercept: true, PersonalDirect: true})
+
+	tot := c.snapshot()
+	if tot.Requests != 1 || tot.Success != 1 || tot.Errors != 0 || tot.Canceled != 0 || tot.Intercepted != 2 || tot.TotalTokens != 100 {
+		t.Fatalf("total RunSummary polluted by LocalIntercept: %+v", tot)
+	}
+	pub := c.publicSnapshot()
+	if pub.Requests != 1 || pub.Intercepted != 1 || pub.Errors != 0 {
+		t.Fatalf("public RunSummary mismatch: %+v", pub)
+	}
+
+	if err := c.persist(); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	var restored runCounter
+	if err := restored.initialize(store); err != nil {
+		t.Fatalf("re-initialize: %v", err)
+	}
+	if rTot := restored.snapshot(); rTot.Requests != 1 || rTot.Intercepted != 2 {
+		t.Fatalf("restored total RunSummary lost Intercepted: %+v", rTot)
+	}
+	if rPub := restored.publicSnapshot(); rPub.Requests != 1 || rPub.Intercepted != 1 {
+		t.Fatalf("restored public RunSummary lost Intercepted isolation: %+v", rPub)
+	}
+}
