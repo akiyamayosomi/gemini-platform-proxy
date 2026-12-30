@@ -9,12 +9,13 @@ const (
 	ProjectRotationRandomStart = "random_start"
 	ProjectRotationRandom      = "random"
 	ProjectRotationSequential  = "sequential"
+	ProjectRotationContinue    = "continue"
 	DefaultProjectRotation     = ProjectRotationSequential
 )
 
 func ValidProjectRotation(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case ProjectRotationRandomStart, ProjectRotationRandom, ProjectRotationSequential:
+	case ProjectRotationRandomStart, ProjectRotationRandom, ProjectRotationSequential, ProjectRotationContinue:
 		return true
 	default:
 		return false
@@ -29,6 +30,8 @@ func NormalizeProjectRotation(s string) string {
 		return ProjectRotationRandom
 	case ProjectRotationSequential:
 		return ProjectRotationSequential
+	case ProjectRotationContinue:
+		return ProjectRotationContinue
 	default:
 		return DefaultProjectRotation
 	}

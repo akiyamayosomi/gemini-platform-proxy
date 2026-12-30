@@ -15,13 +15,18 @@ func TestDefaultModelsContainsAllExpected(t *testing.T) {
 		"gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
 		"gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash",
 		"gemini-3.7-flash", "gemini-3.8-flash",
-		"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+		"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium",
 		"gemini-2.5-flash-image", "gemini-3-pro-image",
 		"gemini-3.1-flash-lite-image", "gemini-3.1-flash-image",
 		"gemini-nano-banana-2.1", "gemini-nano-banana-3",
 	}
 	if !slices.Equal(defaultModels, expected) {
 		t.Fatalf("defaultModels 不匹配:\ngot:  %v\nwant: %v", defaultModels, expected)
+	}
+	for _, excluded := range []string{"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-tts", "gemini-2.5-pro-preview-tts", "gemini-3.1-pro-preview-customtools"} {
+		if slices.Contains(defaultModels, excluded) {
+			t.Fatalf("defaultModels 不应包含 %q", excluded)
+		}
 	}
 	wantAliases := map[string]string{
 		"NanoBanana":      "gemini-2.5-flash-image",

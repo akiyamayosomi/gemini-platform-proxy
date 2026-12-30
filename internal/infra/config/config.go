@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/fingerprint"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/tz"
 )
 
 const (
@@ -29,12 +31,44 @@ const (
 	DefaultBgSize                         = "cover"
 	DefaultBgPositionX                    = "center"
 	DefaultBgPosition                     = "center"
+	DefaultBgFocusX                       = 50
+	DefaultBgFocusY                       = 50
+	DefaultMobileBgCustom                 = false
+	DefaultMobileBgSize                   = "cover"
+	DefaultMobileBgFocusX                 = 50
+	DefaultMobileBgFocusY                 = 50
+	DefaultMobileBgZoom                   = 100
+	DefaultMobileBgOffsetX                = 0
+	DefaultMobileBgOffsetY                = 0
 	DefaultCardRadius                     = 16
 	DefaultFailureDiagnosticRetentionDays = 3
+	DefaultTimezone                       = tz.DefaultTimezone
+	DefaultRuntimeLogRetentionDays        = 7
+	DefaultFailureDiagnosticMaxKB         = 64
+	MinFailureDiagnosticMaxKB             = 16
+	MaxFailureDiagnosticMaxKB             = 1024
 )
 
-func IntPtr(v int) *int { return &v }
+func IntPtr(v int) *int          { return &v }
 func StringPtr(v string) *string { return &v }
+
+// RoundTo1Decimal 将浮点数四舍五入至 1 位小数，并消除 -0。
+func RoundTo1Decimal(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	r := math.Round(v*10) / 10
+	if r == 0 {
+		return 0
+	}
+	return r
+}
+
+// Float64Ptr 返回四舍五入至 1 位小数的 float64 指针。
+func Float64Ptr(v float64) *float64 {
+	r := RoundTo1Decimal(v)
+	return &r
+}
 
 type AppConfig struct {
 	SubscriptionAutoRefresh   bool     `json:"subscription_auto_refresh"`
@@ -68,6 +102,14 @@ type AppConfig struct {
 	ForceMaxOutputTokens           bool                      `json:"force_max_output_tokens"`
 	ForceReturnThoughts            bool                      `json:"force_return_thoughts"`
 	StripTrailingThoughts          bool                      `json:"strip_trailing_thoughts"`
+	NonStreamMode                  string                    `json:"non_stream_mode,omitempty"`
+	UnsupportedThinkingPolicy      string                    `json:"unsupported_thinking_policy,omitempty"`
+	MixedToolsPolicy               string                    `json:"mixed_tools_policy,omitempty"`
+	AntiTruncateOtherToolsPolicy   string                    `json:"anti_truncate_other_tools_policy,omitempty"`
+	InjectStreamToolArgs           bool                      `json:"inject_stream_tool_args,omitempty"`
+	ForceConvertTrailingSystem     bool                      `json:"force_convert_trailing_system,omitempty"`
+	ErrorResponseMode              string                    `json:"error_response_mode,omitempty"`
+	TakeoverMode                   TakeoverModeSettings      `json:"takeover_mode"`
 	SafetySettingsMode             string                    `json:"safety_settings_mode,omitempty"`
 	SafetySettings                 map[string]string         `json:"safety_settings"`
 	ForcedToolName                 *string                   `json:"forced_tool_name,omitempty"`
@@ -101,11 +143,20 @@ type AppConfig struct {
 	BgSaturate                     *int                      `json:"bg_saturate,omitempty"`
 	BgBlur                         *int                      `json:"bg_blur,omitempty"`
 	BgZoom                         *int                      `json:"bg_zoom,omitempty"`
-	BgOffsetX                      *int                      `json:"bg_offset_x,omitempty"`
-	BgOffsetY                      *int                      `json:"bg_offset_y,omitempty"`
+	BgOffsetX                      *float64                  `json:"bg_offset_x,omitempty"`
+	BgOffsetY                      *float64                  `json:"bg_offset_y,omitempty"`
 	BgSize                         string                    `json:"bg_size,omitempty"`
 	BgPositionX                    string                    `json:"bg_position_x,omitempty"`
 	BgPosition                     string                    `json:"bg_position,omitempty"`
+	BgFocusX                       *float64                  `json:"bg_focus_x,omitempty"`
+	BgFocusY                       *float64                  `json:"bg_focus_y,omitempty"`
+	MobileBgCustom                 *bool                     `json:"mobile_bg_custom,omitempty"`
+	MobileBgSize                   string                    `json:"mobile_bg_size,omitempty"`
+	MobileBgFocusX                 *float64                  `json:"mobile_bg_focus_x,omitempty"`
+	MobileBgFocusY                 *float64                  `json:"mobile_bg_focus_y,omitempty"`
+	MobileBgZoom                   *int                      `json:"mobile_bg_zoom,omitempty"`
+	MobileBgOffsetX                *float64                  `json:"mobile_bg_offset_x,omitempty"`
+	MobileBgOffsetY                *float64                  `json:"mobile_bg_offset_y,omitempty"`
 	CardRadius                     *int                      `json:"card_radius,omitempty"`
 	DefaultImageSize               string                    `json:"default_image_size"`
 	DefaultThinkingLevel           string                    `json:"default_thinking_level"`
@@ -114,10 +165,15 @@ type AppConfig struct {
 	HostIPv6Interface              string                    `json:"host_ipv6_interface,omitempty"`
 	HostIPv6Address                string                    `json:"host_ipv6_address,omitempty"`
 	HistoryRetentionDays           int                       `json:"history_retention_days"`
+	Timezone                       string                    `json:"timezone,omitempty"`
+	RuntimeLogRetentionDays        int                       `json:"runtime_log_retention_days,omitempty"`
 	HTTPLogEnabled                 bool                      `json:"http_log_enabled"`
+	HTTPLogIncludeProbe            bool                      `json:"http_log_include_probe"`
+	HTTPLogRedactSensitive         *bool                     `json:"http_log_redact_sensitive,omitempty"`
 	HTTPLogRetentionDays           int                       `json:"http_log_retention_days"`
 	HTTPLogBodyCapKB               int                       `json:"http_log_body_cap_kb"`
 	FailureDiagnosticRetentionDays int                       `json:"failure_diagnostic_retention_days"`
+	FailureDiagnosticMaxKB         *int                      `json:"failure_diagnostic_max_kb,omitempty"`
 	HealthDisableThreshold         int                       `json:"health_disable_threshold"`
 	BrowserFingerprintEnabled      bool                      `json:"browser_fingerprint_enabled"`
 	BrowserFingerprintMode         string                    `json:"browser_fingerprint_mode"`
@@ -157,6 +213,14 @@ func DefaultConfig() AppConfig {
 		ExpressRaceAccounts:            []ExpressRaceAccount{},
 		PortAPI:                        2156,
 		ForceMaxOutputTokens:           true,
+		NonStreamMode:                  DefaultNonStreamMode,
+		UnsupportedThinkingPolicy:      DefaultUnsupportedThinkingPolicy,
+		MixedToolsPolicy:               DefaultMixedToolsPolicy,
+		AntiTruncateOtherToolsPolicy:   DefaultAntiTruncateOtherToolsMode,
+		InjectStreamToolArgs:           DefaultInjectStreamToolArgs,
+		ForceConvertTrailingSystem:     DefaultForceConvertTrailingSystem,
+		ErrorResponseMode:              DefaultErrorResponseMode,
+		TakeoverMode:                   DefaultTakeoverModeSettings(),
 		SafetySettingsMode:             SafetyModeReplace,
 		SafetySettings:                 DefaultSafetySettings(),
 		ForcedToolName:                 StringPtr(DefaultForcedToolName),
@@ -187,20 +251,34 @@ func DefaultConfig() AppConfig {
 		BgSaturate:                     IntPtr(DefaultBgSaturate),
 		BgBlur:                         IntPtr(DefaultBgBlur),
 		BgZoom:                         IntPtr(200),
-		BgOffsetX:                      IntPtr(10),
-		BgOffsetY:                      IntPtr(2),
+		BgOffsetX:                      Float64Ptr(9),
+		BgOffsetY:                      Float64Ptr(8),
 		BgSize:                         "contain",
 		BgPositionX:                    DefaultBgPositionX,
 		BgPosition:                     DefaultBgPosition,
+		BgFocusX:                       Float64Ptr(50),
+		BgFocusY:                       Float64Ptr(50),
+		MobileBgCustom:                 BoolPtr(true),
+		MobileBgSize:                   DefaultMobileBgSize,
+		MobileBgFocusX:                 Float64Ptr(44),
+		MobileBgFocusY:                 Float64Ptr(44),
+		MobileBgZoom:                   IntPtr(167),
+		MobileBgOffsetX:                Float64Ptr(1),
+		MobileBgOffsetY:                Float64Ptr(0),
 		CardRadius:                     IntPtr(DefaultCardRadius),
 		DefaultImageSize:               "4K",
 		DefaultThinkingLevel:           "中",
 		DefaultResponseModalities:      "图文",
 		HistoryRetentionDays:           90,
+		Timezone:                       DefaultTimezone,
+		RuntimeLogRetentionDays:        DefaultRuntimeLogRetentionDays,
 		HTTPLogEnabled:                 false,
+		HTTPLogIncludeProbe:            false,
+		HTTPLogRedactSensitive:         BoolPtr(true),
 		HTTPLogRetentionDays:           30,
 		HTTPLogBodyCapKB:               64,
 		FailureDiagnosticRetentionDays: DefaultFailureDiagnosticRetentionDays,
+		FailureDiagnosticMaxKB:         IntPtr(DefaultFailureDiagnosticMaxKB),
 		HealthDisableThreshold:         3,
 		BrowserFingerprintEnabled:      false,
 		BrowserFingerprintMode:         fingerprint.ModePreset,
@@ -431,6 +509,19 @@ func LoadPtr() *AppConfig {
 }
 
 func applyLegacyConfigFallbacks(cfg *AppConfig, fields map[string]json.RawMessage) {
+	// 未显式指定连续焦点坐标时清空默认值，确保后续按旧对齐字段或桌面焦点推导。
+	if _, explicitFocusX := fields["bg_focus_x"]; !explicitFocusX {
+		cfg.BgFocusX = nil
+	}
+	if _, explicitFocusY := fields["bg_focus_y"]; !explicitFocusY {
+		cfg.BgFocusY = nil
+	}
+	if _, explicitMobFocusX := fields["mobile_bg_focus_x"]; !explicitMobFocusX {
+		cfg.MobileBgFocusX = nil
+	}
+	if _, explicitMobFocusY := fields["mobile_bg_focus_y"]; !explicitMobFocusY {
+		cfg.MobileBgFocusY = nil
+	}
 	// 仅显式指定单时间字段 subscription_daily_time 时清空默认预填的 subscription_daily_times。
 	if _, explicitTimes := fields["subscription_daily_times"]; !explicitTimes {
 		if _, explicitSingle := fields["subscription_daily_time"]; explicitSingle {
@@ -449,6 +540,18 @@ func applyLegacyConfigFallbacks(cfg *AppConfig, fields map[string]json.RawMessag
 		cleanSafety := map[string]string{}
 		if json.Unmarshal(rawSafety, &cleanSafety) == nil {
 			cfg.SafetySettings = cleanSafety
+		}
+	}
+	// 显式指定 takeover_mode.safety_settings 时用新 map 解码覆盖，避免合并默认键。
+	if rawTM, explicitTM := fields["takeover_mode"]; explicitTM {
+		var tmFields map[string]json.RawMessage
+		if json.Unmarshal(rawTM, &tmFields) == nil {
+			if rawTMSafety, hasTMSafety := tmFields["safety_settings"]; hasTMSafety {
+				cleanTMSafety := map[string]string{}
+				if json.Unmarshal(rawTMSafety, &cleanTMSafety) == nil {
+					cfg.TakeoverMode.SafetySettings = cleanTMSafety
+				}
+			}
 		}
 	}
 	// 未显式指定 winner_timeout_seconds 时读取 request_timeout_seconds。
@@ -584,6 +687,23 @@ func clampAppearanceInt(p *int, def, lo, hi int) int {
 	return v
 }
 
+func clampAppearanceFloat(p *float64, def, lo, hi float64) float64 {
+	if p == nil {
+		return RoundTo1Decimal(def)
+	}
+	v := *p
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return RoundTo1Decimal(def)
+	}
+	if v < lo {
+		return RoundTo1Decimal(lo)
+	}
+	if v > hi {
+		return RoundTo1Decimal(hi)
+	}
+	return RoundTo1Decimal(v)
+}
+
 func normalizeBgSize(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "contain":
@@ -615,6 +735,54 @@ func normalizeBgPosition(s string) string {
 	}
 }
 
+// BgPositionXToFocus 将旧版水平对齐枚举映射为连续百分比焦点（left->0, center->50, right->100）。
+func BgPositionXToFocus(s string) float64 {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "left":
+		return 0
+	case "right":
+		return 100
+	default:
+		return DefaultBgFocusX
+	}
+}
+
+// BgPositionToFocus 将旧版垂直对齐枚举映射为连续百分比焦点（top->0, center->50, bottom->100）。
+func BgPositionToFocus(s string) float64 {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "top":
+		return 0
+	case "bottom":
+		return 100
+	default:
+		return DefaultBgFocusY
+	}
+}
+
+// BgFocusToPositionX 将连续水平焦点百分比近似回落为旧版对齐枚举，兼容旧客户端读取。
+func BgFocusToPositionX(focus float64) string {
+	switch {
+	case focus <= 25:
+		return "left"
+	case focus >= 75:
+		return "right"
+	default:
+		return DefaultBgPositionX
+	}
+}
+
+// BgFocusToPosition 将连续垂直焦点百分比近似回落为旧版对齐枚举，兼容旧客户端读取。
+func BgFocusToPosition(focus float64) string {
+	switch {
+	case focus <= 25:
+		return "top"
+	case focus >= 75:
+		return "bottom"
+	default:
+		return DefaultBgPosition
+	}
+}
+
 func clampFailureDiagnosticRetentionDays(days int) int {
 	if days <= 0 {
 		return DefaultFailureDiagnosticRetentionDays
@@ -625,9 +793,58 @@ func clampFailureDiagnosticRetentionDays(days int) int {
 	return days
 }
 
+func clampRuntimeLogRetentionDays(days int) int {
+	if days <= 0 {
+		return DefaultRuntimeLogRetentionDays
+	}
+	if days > 365 {
+		return 365
+	}
+	return days
+}
+
+func effectiveHTTPLogRedactSensitive(p *bool) bool {
+	if p == nil {
+		return true
+	}
+	return *p
+}
+
+func clampFailureDiagnosticMaxKB(p *int) int {
+	if p == nil {
+		return DefaultFailureDiagnosticMaxKB
+	}
+	v := *p
+	if v == 0 {
+		return 0
+	}
+	if v < 0 {
+		return DefaultFailureDiagnosticMaxKB
+	}
+	if v < MinFailureDiagnosticMaxKB {
+		return MinFailureDiagnosticMaxKB
+	}
+	if v > MaxFailureDiagnosticMaxKB {
+		return MaxFailureDiagnosticMaxKB
+	}
+	return v
+}
+
+// NormalizeTimezone 校验并归一化 IANA 时区名称，无效时回退默认时区 Asia/Shanghai。
+func NormalizeTimezone(raw string) string {
+	_, canon, err := tz.Validate(raw)
+	if err != nil {
+		return DefaultTimezone
+	}
+	return canon
+}
+
 func normalizeConfig(cfg *AppConfig) {
 	if cfg.PublicService.RootRedirectToStatus == nil {
 		cfg.PublicService.RootRedirectToStatus = BoolPtr(false)
+	}
+	if cfg.PublicService.StatusSuccessRateIncludeCanceled == nil {
+		cfg.PublicService.StatusSuccessRateIncludeCanceled = BoolPtr(true)
 	}
 	if rawMode := strings.TrimSpace(cfg.PublicService.Mode); rawMode == "" {
 		cfg.PublicService.Mode = "proxy"
@@ -706,20 +923,81 @@ func normalizeConfig(cfg *AppConfig) {
 	cfg.BgBrightness = IntPtr(clampAppearanceInt(cfg.BgBrightness, DefaultBgBrightness, 20, 150))
 	cfg.BgSaturate = IntPtr(clampAppearanceInt(cfg.BgSaturate, DefaultBgSaturate, 0, 180))
 	cfg.BgBlur = IntPtr(clampAppearanceInt(cfg.BgBlur, DefaultBgBlur, 0, 24))
-	cfg.BgZoom = IntPtr(clampAppearanceInt(cfg.BgZoom, DefaultBgZoom, 50, 250))
-	cfg.BgOffsetX = IntPtr(clampAppearanceInt(cfg.BgOffsetX, DefaultBgOffsetX, -50, 50))
-	cfg.BgOffsetY = IntPtr(clampAppearanceInt(cfg.BgOffsetY, DefaultBgOffsetY, -50, 50))
+	cfg.BgZoom = IntPtr(clampAppearanceInt(cfg.BgZoom, DefaultBgZoom, 10, 500))
+	cfg.BgOffsetX = Float64Ptr(clampAppearanceFloat(cfg.BgOffsetX, DefaultBgOffsetX, -100, 100))
+	cfg.BgOffsetY = Float64Ptr(clampAppearanceFloat(cfg.BgOffsetY, DefaultBgOffsetY, -100, 100))
 	cfg.BgSize = normalizeBgSize(cfg.BgSize)
 	cfg.BgPositionX = normalizeBgPositionX(cfg.BgPositionX)
 	cfg.BgPosition = normalizeBgPosition(cfg.BgPosition)
-	cfg.CardRadius = IntPtr(clampAppearanceInt(cfg.CardRadius, DefaultCardRadius, 8, 28))
+	focusX := clampAppearanceFloat(cfg.BgFocusX, BgPositionXToFocus(cfg.BgPositionX), 0, 100)
+	focusY := clampAppearanceFloat(cfg.BgFocusY, BgPositionToFocus(cfg.BgPosition), 0, 100)
+	cfg.BgFocusX = Float64Ptr(focusX)
+	cfg.BgFocusY = Float64Ptr(focusY)
+	cfg.MobileBgCustom = BoolPtr(cfg.MobileBgCustom != nil && *cfg.MobileBgCustom)
+	cfg.MobileBgSize = normalizeBgSize(cfg.MobileBgSize)
+	cfg.MobileBgFocusX = Float64Ptr(clampAppearanceFloat(cfg.MobileBgFocusX, focusX, 0, 100))
+	cfg.MobileBgFocusY = Float64Ptr(clampAppearanceFloat(cfg.MobileBgFocusY, focusY, 0, 100))
+	cfg.MobileBgZoom = IntPtr(clampAppearanceInt(cfg.MobileBgZoom, DefaultMobileBgZoom, 10, 500))
+	cfg.MobileBgOffsetX = Float64Ptr(clampAppearanceFloat(cfg.MobileBgOffsetX, DefaultMobileBgOffsetX, -100, 100))
+	cfg.MobileBgOffsetY = Float64Ptr(clampAppearanceFloat(cfg.MobileBgOffsetY, DefaultMobileBgOffsetY, -100, 100))
+	cfg.CardRadius = IntPtr(clampAppearanceInt(cfg.CardRadius, DefaultCardRadius, 0, 32))
 	cfg.Express = NormalizeExpressSettings(cfg.Express)
+	if _, canon, tzErr := tz.Validate(cfg.Timezone); tzErr != nil {
+		log.Printf("[Config] timezone 无效 (%q)，使用默认值 %s", cfg.Timezone, DefaultTimezone)
+		cfg.Timezone = DefaultTimezone
+	} else {
+		cfg.Timezone = canon
+	}
+	cfg.RuntimeLogRetentionDays = clampRuntimeLogRetentionDays(cfg.RuntimeLogRetentionDays)
+	cfg.HTTPLogRedactSensitive = BoolPtr(effectiveHTTPLogRedactSensitive(cfg.HTTPLogRedactSensitive))
 	cfg.FailureDiagnosticRetentionDays = clampFailureDiagnosticRetentionDays(cfg.FailureDiagnosticRetentionDays)
+	cfg.FailureDiagnosticMaxKB = IntPtr(clampFailureDiagnosticMaxKB(cfg.FailureDiagnosticMaxKB))
 	if cfg.PersonalSendPriorityHeaders == nil {
 		cfg.PersonalSendPriorityHeaders = BoolPtr(false)
 	}
 	cfg.SafetySettingsMode = NormalizeSafetySettingsMode(cfg.SafetySettingsMode)
 	cfg.SafetySettings = NormalizeSafetySettingsMap(cfg.SafetySettings)
+	if raw := strings.TrimSpace(cfg.NonStreamMode); raw == "" {
+		cfg.NonStreamMode = DefaultNonStreamMode
+	} else if ValidNonStreamMode(raw) {
+		cfg.NonStreamMode = NormalizeNonStreamMode(raw)
+	} else {
+		log.Printf("[Config] non_stream_mode 无效 (%q)，使用默认值 %s", cfg.NonStreamMode, DefaultNonStreamMode)
+		cfg.NonStreamMode = DefaultNonStreamMode
+	}
+	if raw := strings.TrimSpace(cfg.UnsupportedThinkingPolicy); raw == "" {
+		cfg.UnsupportedThinkingPolicy = DefaultUnsupportedThinkingPolicy
+	} else if ValidUnsupportedThinkingPolicy(raw) {
+		cfg.UnsupportedThinkingPolicy = NormalizeUnsupportedThinkingPolicy(raw)
+	} else {
+		log.Printf("[Config] unsupported_thinking_policy 无效 (%q)，使用默认值 %s", cfg.UnsupportedThinkingPolicy, DefaultUnsupportedThinkingPolicy)
+		cfg.UnsupportedThinkingPolicy = DefaultUnsupportedThinkingPolicy
+	}
+	if raw := strings.TrimSpace(cfg.MixedToolsPolicy); raw == "" {
+		cfg.MixedToolsPolicy = DefaultMixedToolsPolicy
+	} else if ValidMixedToolsPolicy(raw) {
+		cfg.MixedToolsPolicy = NormalizeMixedToolsPolicy(raw)
+	} else {
+		log.Printf("[Config] mixed_tools_policy 无效 (%q)，使用默认值 %s", cfg.MixedToolsPolicy, DefaultMixedToolsPolicy)
+		cfg.MixedToolsPolicy = DefaultMixedToolsPolicy
+	}
+	if raw := strings.TrimSpace(cfg.AntiTruncateOtherToolsPolicy); raw == "" {
+		cfg.AntiTruncateOtherToolsPolicy = DefaultAntiTruncateOtherToolsMode
+	} else if ValidAntiTruncateOtherToolsPolicy(raw) {
+		cfg.AntiTruncateOtherToolsPolicy = NormalizeAntiTruncateOtherToolsPolicy(raw)
+	} else {
+		log.Printf("[Config] anti_truncate_other_tools_policy 无效 (%q)，使用默认值 %s", cfg.AntiTruncateOtherToolsPolicy, DefaultAntiTruncateOtherToolsMode)
+		cfg.AntiTruncateOtherToolsPolicy = DefaultAntiTruncateOtherToolsMode
+	}
+	if raw := strings.TrimSpace(cfg.ErrorResponseMode); raw == "" {
+		cfg.ErrorResponseMode = DefaultErrorResponseMode
+	} else if ValidErrorResponseMode(raw) {
+		cfg.ErrorResponseMode = NormalizeErrorResponseMode(raw)
+	} else {
+		log.Printf("[Config] error_response_mode 无效 (%q)，使用默认值 %s", cfg.ErrorResponseMode, DefaultErrorResponseMode)
+		cfg.ErrorResponseMode = DefaultErrorResponseMode
+	}
+	cfg.TakeoverMode = NormalizeTakeoverModeSettings(cfg.TakeoverMode)
 	ft := ForcedToolSettingsFromConfig(cfg)
 	cfg.ForcedToolName = StringPtr(ft.Name)
 	cfg.ForcedToolRandomSuffix = BoolPtr(ft.RandomSuffix)

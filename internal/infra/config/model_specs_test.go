@@ -49,9 +49,9 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 	setupIsolatedModelsFile(t, "")
 	builtins := BuiltinModelSpecs()
 
-	// 15 文本 + 6 图像 + 3 音频 = 24 个内置模型
-	if len(builtins) != 24 {
-		t.Fatalf("expected 24 built-in model specs, got %d", len(builtins))
+	// 17 文本 + 6 图像 + 5 音频 = 28 个内置模型
+	if len(builtins) != 28 {
+		t.Fatalf("expected 28 built-in model specs, got %d", len(builtins))
 	}
 
 	// 验证所有内置模型均能无错通过 ValidateAndNormalizeModelSpec 且保持幂等。
@@ -65,7 +65,7 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 		}
 	}
 
-	// 核对 15 个文本模型关键能力
+	// 核对 17 个文本模型关键能力
 	textChecks := []struct {
 		name      string
 		maxOut    int
@@ -87,6 +87,7 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 		{"gemini-4-carbon", 1048576, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH"}, true, true, true, true},
 		{"gemini-4-hydrogen", 1048576, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, true, true, true, true},
 		{"gemini-4-neon", 1048576, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, true, true, true, true},
+		{"gemini-helium", 1048576, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}, true, true, true, true},
 		{"gemini-3.8-flash", 65536, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH"}, true, true, true, false},
 		{"gemini-3.7-flash", 65536, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH"}, true, true, true, false},
 		{"gemini-3.6-flash", 65536, false, 0, false, 0, false, false, ThinkingMechanismLevel, 0, []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, true, true, true, false},
@@ -94,7 +95,8 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 		{"gemini-3.5-flash", 65536, true, 1.0, true, 0.95, false, false, ThinkingMechanismLevel, 0, []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, true, true, true, false},
 		{"gemini-3.1-flash-lite", 65536, true, 1.0, true, 0.95, false, true, ThinkingMechanismLevel, 0, []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, true, false, true, false},
 		{"gemini-3.1-pro-preview", 65536, true, 1.0, true, 0.95, false, true, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH"}, true, true, true, false},
-		{"gemini-3-flash-preview", 65536, false, 0, false, 0, true, true, ThinkingMechanismLevel, 0, []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, true, true, true, false},
+		{"gemini-3.1-pro-preview-customtools", 65536, true, 1.0, true, 0.95, false, true, ThinkingMechanismLevel, 0, []string{"LOW", "MEDIUM", "HIGH"}, true, true, true, false},
+		{"gemini-3-flash-preview", 65536, true, 1.0, true, 0.95, false, true, ThinkingMechanismLevel, 0, []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"}, true, true, true, false},
 		{"gemini-2.5-flash", 65536, true, 1.0, true, 1.0, true, true, ThinkingMechanismBudget, 24576, nil, false, false, false, false},
 		{"gemini-2.5-flash-lite", 65536, true, 1.0, true, 0.95, true, true, ThinkingMechanismBudget, 24576, nil, false, false, false, false},
 		{"gemini-2.5-pro", 65536, true, 1.0, true, 0.95, false, true, ThinkingMechanismBudget, 32768, nil, false, false, false, false},
@@ -155,6 +157,8 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 
 	imgChecks := []struct {
 		name        string
+		inputLimit  int
+		maxOut      int
 		allowTemp   bool
 		maxTemp     float64
 		allowSearch bool
@@ -166,18 +170,18 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 		defRatio    string
 		hybrid      bool
 	}{
-		{"gemini-nano-banana-2.1", false, 0, true, true, ThinkingMechanismNone, nil, []string{"1K", "2K", "4K"}, false, "1:1", true},
-		{"gemini-3.1-flash-lite-image", true, 1.0, false, false, ThinkingMechanismLevel, []string{"MINIMAL", "HIGH"}, []string{"1K"}, true, "auto", true},
-		{"gemini-3.1-flash-image", true, 2.0, true, true, ThinkingMechanismLevel, []string{"MINIMAL", "HIGH"}, []string{"512", "1K", "2K", "4K"}, true, "auto", true},
-		{"gemini-3-pro-image", true, 2.0, true, false, ThinkingMechanismLevel, []string{"HIGH"}, []string{"1K", "2K", "4K"}, false, "1:1", false},
-		{"gemini-2.5-flash-image", true, 2.0, false, false, ThinkingMechanismNone, nil, []string{"1K", "2K", "4K"}, false, "1:1", true},
+		{"gemini-nano-banana-2.1", 131072, 32768, false, 0, true, true, ThinkingMechanismLevel, []string{"MINIMAL", "MEDIUM", "HIGH"}, []string{"1K", "2K", "4K"}, false, "1:1", true},
+		{"gemini-3.1-flash-lite-image", 65536, 4096, true, 1.0, false, false, ThinkingMechanismLevel, []string{"MINIMAL", "HIGH"}, []string{"1K"}, true, "auto", true},
+		{"gemini-3.1-flash-image", 131072, 32768, true, 2.0, true, true, ThinkingMechanismLevel, []string{"MINIMAL", "HIGH"}, []string{"512", "1K", "2K", "4K"}, true, "auto", true},
+		{"gemini-3-pro-image", 65536, 32768, true, 2.0, true, false, ThinkingMechanismLevel, []string{"HIGH"}, []string{"1K", "2K", "4K"}, false, "1:1", true},
+		{"gemini-2.5-flash-image", 65536, 32768, true, 2.0, false, false, ThinkingMechanismNone, nil, []string{"1K", "2K", "4K"}, false, "1:1", true},
 	}
 	for _, tc := range imgChecks {
 		spec, ok := ResolveModelSpec(tc.name)
 		if !ok {
 			t.Fatalf("ResolveModelSpec(%q) not found", tc.name)
 		}
-		if spec.Family != ModelFamilyImage || spec.InputTokenLimit != 1048576 || spec.MaxOutputTokens != 32768 {
+		if spec.Family != ModelFamilyImage || spec.InputTokenLimit != tc.inputLimit || spec.MaxOutputTokens != tc.maxOut {
 			t.Errorf("%s basic image mismatch: %+v", tc.name, spec)
 		}
 		if spec.AllowTemperature != tc.allowTemp || spec.MaxTemperature != tc.maxTemp || spec.AllowTopP != tc.allowTemp {
@@ -194,14 +198,25 @@ func TestBuiltinModelSpecs_AllModelsExactAndIdempotent(t *testing.T) {
 		}
 	}
 
-	// 核对 3 个音频模型
-	for _, name := range []string{"gemini-3.1-flash-tts-preview", "gemini-2.5-flash-tts", "gemini-2.5-pro-preview-tts"} {
-		spec, ok := ResolveModelSpec(name)
+	// 核对 5 个音频模型
+	audioChecks := []struct {
+		name       string
+		inputLimit int
+		maxOut     int
+	}{
+		{"gemini-3.8-flash-tts", 8192, 16384},
+		{"gemini-3.8-flash-lite-tts", 8192, 16384},
+		{"gemini-3.1-flash-tts-preview", 1048576, 65536},
+		{"gemini-2.5-flash-tts", 1048576, 65536},
+		{"gemini-2.5-pro-preview-tts", 1048576, 65536},
+	}
+	for _, tc := range audioChecks {
+		spec, ok := ResolveModelSpec(tc.name)
 		if !ok {
-			t.Fatalf("ResolveModelSpec(%q) not found", name)
+			t.Fatalf("ResolveModelSpec(%q) not found", tc.name)
 		}
-		if spec.Family != ModelFamilyAudio || spec.InputTokenLimit != 1048576 || spec.MaxOutputTokens != 65536 || spec.ThinkingMechanism != ThinkingMechanismNone {
-			t.Errorf("%s audio mismatch: %+v", name, spec)
+		if spec.Family != ModelFamilyAudio || spec.InputTokenLimit != tc.inputLimit || spec.MaxOutputTokens != tc.maxOut || spec.ThinkingMechanism != ThinkingMechanismNone {
+			t.Errorf("%s audio mismatch: %+v", tc.name, spec)
 		}
 	}
 }
@@ -258,7 +273,7 @@ func TestModelSpecPresets(t *testing.T) {
 func TestModelSpecThoughtSignatureFallbackDefaultsAndOverride(t *testing.T) {
 	setupIsolatedModelsFile(t, `{"models":["gemini-4-argon","gemini-3.5-flash"],"specs":{"gemini-4-argon":{"family":"text","supports_tools":true,"thought_signature_fallback":false},"gemini-3.5-flash":{"family":"text","supports_tools":true}}}`)
 	for model, want := range map[string]bool{
-		"gemini-4-argon": false, "gemini-3.5-flash": true, "gemini-3.1-flash-lite": true,
+		"gemini-4-argon": false, "gemini-helium": true, "gemini-3.5-flash": true, "gemini-3.1-flash-lite": true,
 		"gemini-5-future": true, "gemini-2.5-flash": false, "gemini-3-pro-image": false, "gemini-3.1-flash-tts-preview": false,
 	} {
 		spec, _ := ResolveModelSpec(model)

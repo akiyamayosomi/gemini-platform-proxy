@@ -187,6 +187,22 @@ var builtinModelSpecs = map[string]ModelSpec{
 		ConvertTrailingPrefill: true,
 		RejectExplicitCache:    true,
 	},
+	"gemini-helium": {
+		Family:                 ModelFamilyText,
+		InputTokenLimit:        defaultInputTokenLimit,
+		MaxOutputTokens:        1048576,
+		ThinkingMechanism:      ThinkingMechanismLevel,
+		AllowedLevels:          []string{"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"},
+		AllowSearch:            true,
+		SearchAutoBindMaps:     true,
+		AllowCodeExec:          true,
+		SupportsTools:          true,
+		SupportsSystem:         true,
+		NativeToolProtocol:     true,
+		SupportsArgumentStream: true,
+		ConvertTrailingPrefill: true,
+		RejectExplicitCache:    true,
+	},
 
 	// ── Gemini 3.x 文本系列 ──
 	"gemini-3.8-flash": {
@@ -314,11 +330,39 @@ var builtinModelSpecs = map[string]ModelSpec{
 		SupportsArgumentStream: true,
 		ConvertTrailingPrefill: true,
 	},
+	"gemini-3.1-pro-preview-customtools": {
+		Family:                 ModelFamilyText,
+		InputTokenLimit:        defaultInputTokenLimit,
+		MaxOutputTokens:        defaultTextMaxOutputTokens,
+		AllowTemperature:       true,
+		MaxTemperature:         2.0,
+		DefaultTemperature:     f64ptr(1.0),
+		AllowTopP:              true,
+		MaxTopP:                1.0,
+		DefaultTopP:            f64ptr(0.95),
+		AllowPenalty:           true,
+		ThinkingMechanism:      ThinkingMechanismLevel,
+		AllowedLevels:          []string{"LOW", "MEDIUM", "HIGH"},
+		AllowSearch:            true,
+		SearchAutoBindMaps:     true,
+		AllowCodeExec:          true,
+		SupportsTools:          true,
+		SupportsSystem:         true,
+		NativeToolProtocol:     true,
+		SupportsArgumentStream: true,
+		ConvertTrailingPrefill: true,
+	},
 	"gemini-3-flash-preview": {
 		Family:                 ModelFamilyText,
 		InputTokenLimit:        defaultInputTokenLimit,
 		MaxOutputTokens:        defaultTextMaxOutputTokens,
-		AllowTopK:              true,
+		AllowTemperature:       true,
+		MaxTemperature:         2.0,
+		DefaultTemperature:     f64ptr(1.0),
+		AllowTopP:              true,
+		MaxTopP:                1.0,
+		DefaultTopP:            f64ptr(0.95),
+		AllowTopK:              false,
 		AllowPenalty:           true,
 		ThinkingMechanism:      ThinkingMechanismLevel,
 		AllowedLevels:          []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"},
@@ -419,9 +463,10 @@ var builtinModelSpecs = map[string]ModelSpec{
 	},
 	"gemini-nano-banana-2.1": {
 		Family:            ModelFamilyImage,
-		InputTokenLimit:   defaultInputTokenLimit,
+		InputTokenLimit:   131072,
 		MaxOutputTokens:   defaultImageMaxOutputTokens,
-		ThinkingMechanism: ThinkingMechanismNone,
+		ThinkingMechanism: ThinkingMechanismLevel,
+		AllowedLevels:     []string{"MINIMAL", "MEDIUM", "HIGH"},
 		AllowSearch:       true,
 		SearchWebAndImage: true,
 		SupportsSystem:    true,
@@ -435,8 +480,8 @@ var builtinModelSpecs = map[string]ModelSpec{
 	},
 	"gemini-3.1-flash-lite-image": {
 		Family:             ModelFamilyImage,
-		InputTokenLimit:    defaultInputTokenLimit,
-		MaxOutputTokens:    defaultImageMaxOutputTokens,
+		InputTokenLimit:    65536,
+		MaxOutputTokens:    4096,
 		AllowTemperature:   true,
 		MaxTemperature:     1.0,
 		DefaultTemperature: f64ptr(1.0),
@@ -458,7 +503,7 @@ var builtinModelSpecs = map[string]ModelSpec{
 	},
 	"gemini-3.1-flash-image": {
 		Family:             ModelFamilyImage,
-		InputTokenLimit:    defaultInputTokenLimit,
+		InputTokenLimit:    131072,
 		MaxOutputTokens:    defaultImageMaxOutputTokens,
 		AllowTemperature:   true,
 		MaxTemperature:     2.0,
@@ -481,7 +526,7 @@ var builtinModelSpecs = map[string]ModelSpec{
 	},
 	"gemini-3-pro-image": {
 		Family:             ModelFamilyImage,
-		InputTokenLimit:    defaultInputTokenLimit,
+		InputTokenLimit:    65536,
 		MaxOutputTokens:    defaultImageMaxOutputTokens,
 		AllowTemperature:   true,
 		MaxTemperature:     2.0,
@@ -500,11 +545,11 @@ var builtinModelSpecs = map[string]ModelSpec{
 		DefaultSize:        "1K",
 		DefaultRatio:       "1:1",
 		AllowAutoRatio:     false,
-		HybridTextImage:    false,
+		HybridTextImage:    true,
 	},
 	"gemini-2.5-flash-image": {
 		Family:             ModelFamilyImage,
-		InputTokenLimit:    defaultInputTokenLimit,
+		InputTokenLimit:    65536,
 		MaxOutputTokens:    defaultImageMaxOutputTokens,
 		AllowTemperature:   true,
 		MaxTemperature:     2.0,
@@ -526,6 +571,18 @@ var builtinModelSpecs = map[string]ModelSpec{
 	},
 
 	// ── Gemini 语音合成 TTS 系列 ──
+	"gemini-3.8-flash-tts": {
+		Family:            ModelFamilyAudio,
+		InputTokenLimit:   8192,
+		MaxOutputTokens:   16384,
+		ThinkingMechanism: ThinkingMechanismNone,
+	},
+	"gemini-3.8-flash-lite-tts": {
+		Family:            ModelFamilyAudio,
+		InputTokenLimit:   8192,
+		MaxOutputTokens:   16384,
+		ThinkingMechanism: ThinkingMechanismNone,
+	},
 	"gemini-3.1-flash-tts-preview": {
 		Family:            ModelFamilyAudio,
 		InputTokenLimit:   defaultInputTokenLimit,
@@ -575,7 +632,7 @@ func CloneModelSpec(spec ModelSpec) ModelSpec {
 func resolvedModelSpec(key string, spec ModelSpec) ModelSpec {
 	spec = CloneModelSpec(spec)
 	if spec.ThoughtSignatureFallback == nil {
-		value := spec.Family == ModelFamilyText && spec.SupportsTools && inferNativeToolProtocol(key)
+		value := spec.Family == ModelFamilyText && spec.SupportsTools && (spec.NativeToolProtocol || inferNativeToolProtocol(key))
 		spec.ThoughtSignatureFallback = &value
 	}
 	return spec
@@ -805,10 +862,13 @@ func ResolveModelSpec(model string) (ModelSpec, bool) {
 	return resolvedModelSpec(key, fallbackModelSpec(key)), false
 }
 
-// inferNativeToolProtocol 按 Gemini 3+ 主版本号推断原生工具协议支持（兼容如 google/gemini-5-future-preview）。
+// inferNativeToolProtocol 按 Gemini 3+ 主版本号或新一代代号模型推断原生工具协议支持（兼容如 google/gemini-5-future-preview、gemini-helium）。
 func inferNativeToolProtocol(normModel string) bool {
 	if !strings.HasPrefix(normModel, "gemini-") {
 		return false
+	}
+	if normModel == "gemini-helium" || strings.HasPrefix(normModel, "gemini-helium-") {
+		return true
 	}
 	version := strings.TrimPrefix(normModel, "gemini-")
 	major, _, _ := strings.Cut(version, ".")

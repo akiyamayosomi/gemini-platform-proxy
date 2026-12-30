@@ -18,6 +18,15 @@ type ConfigProvider interface {
 	ForceMaxOutputTokens() bool
 	ForceReturnThoughts() bool
 	StripTrailingThoughts() bool
+	NonStreamMode() string
+	UnsupportedThinkingPolicy() string
+	MixedToolsPolicy() string
+	AntiTruncateOtherToolsPolicy() string
+	InjectStreamToolArgs() bool
+	ForceConvertTrailingSystem() bool
+	ErrorResponseMode() string
+	TakeoverModeSettings() TakeoverModeSettings
+	RequestPolicy() EffectiveRequestPolicy
 	SafetySettingsMode() string
 	SafetySettings() map[string]string
 	ForcedToolSettings() ForcedToolSettings
@@ -41,11 +50,20 @@ type ConfigProvider interface {
 	BgSaturate() int
 	BgBlur() int
 	BgZoom() int
-	BgOffsetX() int
-	BgOffsetY() int
+	BgOffsetX() float64
+	BgOffsetY() float64
 	BgSize() string
 	BgPositionX() string
 	BgPosition() string
+	BgFocusX() float64
+	BgFocusY() float64
+	MobileBgCustom() bool
+	MobileBgSize() string
+	MobileBgFocusX() float64
+	MobileBgFocusY() float64
+	MobileBgZoom() int
+	MobileBgOffsetX() float64
+	MobileBgOffsetY() float64
 	CardRadius() int
 
 	BaseModels() []string
@@ -68,10 +86,16 @@ type ConfigProvider interface {
 
 	HistoryRetentionDays() int
 
+	Timezone() string
+	RuntimeLogRetentionDays() int
+
 	HTTPLogEnabled() bool
+	HTTPLogIncludeProbe() bool
+	HTTPLogRedactSensitive() bool
 	HTTPLogRetentionDays() int
 	HTTPLogBodyCapKB() int
 	FailureDiagnosticRetentionDays() int
+	FailureDiagnosticMaxKB() int
 
 	StreamHeartbeatSeconds() int
 
@@ -117,6 +141,33 @@ func (a configAccessor) AdminAPILogEnabled() bool         { return a.load().Admi
 func (a configAccessor) ForceMaxOutputTokens() bool       { return a.load().ForceMaxOutputTokens }
 func (a configAccessor) ForceReturnThoughts() bool        { return a.load().ForceReturnThoughts }
 func (a configAccessor) StripTrailingThoughts() bool      { return a.load().StripTrailingThoughts }
+func (a configAccessor) NonStreamMode() string {
+	return NormalizeNonStreamMode(a.load().NonStreamMode)
+}
+func (a configAccessor) UnsupportedThinkingPolicy() string {
+	return NormalizeUnsupportedThinkingPolicy(a.load().UnsupportedThinkingPolicy)
+}
+func (a configAccessor) MixedToolsPolicy() string {
+	return NormalizeMixedToolsPolicy(a.load().MixedToolsPolicy)
+}
+func (a configAccessor) AntiTruncateOtherToolsPolicy() string {
+	return NormalizeAntiTruncateOtherToolsPolicy(a.load().AntiTruncateOtherToolsPolicy)
+}
+func (a configAccessor) InjectStreamToolArgs() bool {
+	return a.load().InjectStreamToolArgs
+}
+func (a configAccessor) ForceConvertTrailingSystem() bool {
+	return a.load().ForceConvertTrailingSystem
+}
+func (a configAccessor) ErrorResponseMode() string {
+	return NormalizeErrorResponseMode(a.load().ErrorResponseMode)
+}
+func (a configAccessor) TakeoverModeSettings() TakeoverModeSettings {
+	return NormalizeTakeoverModeSettings(a.load().TakeoverMode)
+}
+func (a configAccessor) RequestPolicy() EffectiveRequestPolicy {
+	return RegularRequestPolicyFromAppConfig(a.load())
+}
 func (a configAccessor) SafetySettingsMode() string {
 	return NormalizeSafetySettingsMode(a.load().SafetySettingsMode)
 }
@@ -153,19 +204,51 @@ func (a configAccessor) BgBlur() int {
 	return clampAppearanceInt(a.load().BgBlur, DefaultBgBlur, 0, 24)
 }
 func (a configAccessor) BgZoom() int {
-	return clampAppearanceInt(a.load().BgZoom, DefaultBgZoom, 50, 250)
+	return clampAppearanceInt(a.load().BgZoom, DefaultBgZoom, 10, 500)
 }
-func (a configAccessor) BgOffsetX() int {
-	return clampAppearanceInt(a.load().BgOffsetX, DefaultBgOffsetX, -50, 50)
+func (a configAccessor) BgOffsetX() float64 {
+	return clampAppearanceFloat(a.load().BgOffsetX, DefaultBgOffsetX, -100, 100)
 }
-func (a configAccessor) BgOffsetY() int {
-	return clampAppearanceInt(a.load().BgOffsetY, DefaultBgOffsetY, -50, 50)
+func (a configAccessor) BgOffsetY() float64 {
+	return clampAppearanceFloat(a.load().BgOffsetY, DefaultBgOffsetY, -100, 100)
 }
 func (a configAccessor) BgSize() string      { return normalizeBgSize(a.load().BgSize) }
 func (a configAccessor) BgPositionX() string { return normalizeBgPositionX(a.load().BgPositionX) }
 func (a configAccessor) BgPosition() string  { return normalizeBgPosition(a.load().BgPosition) }
+func (a configAccessor) BgFocusX() float64 {
+	c := a.load()
+	return clampAppearanceFloat(c.BgFocusX, BgPositionXToFocus(c.BgPositionX), 0, 100)
+}
+func (a configAccessor) BgFocusY() float64 {
+	c := a.load()
+	return clampAppearanceFloat(c.BgFocusY, BgPositionToFocus(c.BgPosition), 0, 100)
+}
+func (a configAccessor) MobileBgCustom() bool {
+	c := a.load()
+	return c.MobileBgCustom != nil && *c.MobileBgCustom
+}
+func (a configAccessor) MobileBgSize() string {
+	return normalizeBgSize(a.load().MobileBgSize)
+}
+func (a configAccessor) MobileBgFocusX() float64 {
+	c := a.load()
+	return clampAppearanceFloat(c.MobileBgFocusX, a.BgFocusX(), 0, 100)
+}
+func (a configAccessor) MobileBgFocusY() float64 {
+	c := a.load()
+	return clampAppearanceFloat(c.MobileBgFocusY, a.BgFocusY(), 0, 100)
+}
+func (a configAccessor) MobileBgZoom() int {
+	return clampAppearanceInt(a.load().MobileBgZoom, DefaultMobileBgZoom, 10, 500)
+}
+func (a configAccessor) MobileBgOffsetX() float64 {
+	return clampAppearanceFloat(a.load().MobileBgOffsetX, DefaultMobileBgOffsetX, -100, 100)
+}
+func (a configAccessor) MobileBgOffsetY() float64 {
+	return clampAppearanceFloat(a.load().MobileBgOffsetY, DefaultMobileBgOffsetY, -100, 100)
+}
 func (a configAccessor) CardRadius() int {
-	return clampAppearanceInt(a.load().CardRadius, DefaultCardRadius, 8, 28)
+	return clampAppearanceInt(a.load().CardRadius, DefaultCardRadius, 0, 32)
 }
 func (a configAccessor) BaseModels() []string             { return BaseModels() }
 func (a configAccessor) AliasMap() map[string]string      { return AliasMap() }
@@ -182,11 +265,22 @@ func (a configAccessor) ForceNodeIPv6() bool            { return a.load().ForceN
 func (a configAccessor) HostIPv6Interface() string      { return a.load().HostIPv6Interface }
 func (a configAccessor) HostIPv6Address() string        { return a.load().HostIPv6Address }
 func (a configAccessor) HistoryRetentionDays() int      { return a.load().HistoryRetentionDays }
-func (a configAccessor) HTTPLogEnabled() bool           { return a.load().HTTPLogEnabled }
-func (a configAccessor) HTTPLogRetentionDays() int      { return a.load().HTTPLogRetentionDays }
-func (a configAccessor) HTTPLogBodyCapKB() int          { return a.load().HTTPLogBodyCapKB }
+func (a configAccessor) Timezone() string               { return NormalizeTimezone(a.load().Timezone) }
+func (a configAccessor) RuntimeLogRetentionDays() int {
+	return clampRuntimeLogRetentionDays(a.load().RuntimeLogRetentionDays)
+}
+func (a configAccessor) HTTPLogEnabled() bool      { return a.load().HTTPLogEnabled }
+func (a configAccessor) HTTPLogIncludeProbe() bool { return a.load().HTTPLogIncludeProbe }
+func (a configAccessor) HTTPLogRedactSensitive() bool {
+	return effectiveHTTPLogRedactSensitive(a.load().HTTPLogRedactSensitive)
+}
+func (a configAccessor) HTTPLogRetentionDays() int { return a.load().HTTPLogRetentionDays }
+func (a configAccessor) HTTPLogBodyCapKB() int     { return a.load().HTTPLogBodyCapKB }
 func (a configAccessor) FailureDiagnosticRetentionDays() int {
 	return clampFailureDiagnosticRetentionDays(a.load().FailureDiagnosticRetentionDays)
+}
+func (a configAccessor) FailureDiagnosticMaxKB() int {
+	return clampFailureDiagnosticMaxKB(a.load().FailureDiagnosticMaxKB)
 }
 func (a configAccessor) ConfigDir() string              { return ConfigDir() }
 func (a configAccessor) ConfigPath() string             { return ConfigPath() }

@@ -218,3 +218,57 @@ func TestPublicService_DefaultsDisabledOnFreshAndPartialConfigs(t *testing.T) {
 		t.Fatal("explicit public_service.enabled=true must enable public service")
 	}
 }
+
+func TestPublicService_DiscordAuthGatingAndJSONSafety(t *testing.T) {
+	// DefaultConfig 保持 DiscordAuth 关闭。
+	defPS := StaticProvider(DefaultConfig()).PublicService()
+	if defPS.DiscordAuth.Enabled {
+		t.Fatalf("DefaultConfig must keep DiscordAuth disabled: %+v", defPS.DiscordAuth)
+	}
+	if defPS.DiscordAuth.PassEpoch != DefaultDiscordPassEpoch {
+		t.Fatalf("DefaultConfig DiscordAuth PassEpoch=%d, want %d", defPS.DiscordAuth.PassEpoch, DefaultDiscordPassEpoch)
+	}
+
+	// PublicService.Enabled == false 时，即使 DiscordAuth.Enabled == true 也必须解析为 false。
+	gated := StaticProvider(AppConfig{
+		PublicService: PublicServiceSettings{
+			Enabled: BoolPtr(false),
+			DiscordAuth: DiscordAuthSettings{
+				Enabled:      BoolPtr(true),
+				ClientID:     "123456789012345678",
+				ClientSecret: "secret-should-never-marshal",
+			},
+		},
+	}).PublicService()
+	if gated.Enabled || gated.DiscordAuth.Enabled {
+		t.Fatalf("DiscordAuth.Enabled must be false when PublicService.Enabled is false: %+v", gated)
+	}
+
+	// 开启 PublicService 与 DiscordAuth 后，EffectivePublicService 序列化绝不泄露 ClientSecret。
+	on := StaticProvider(AppConfig{
+		PublicService: PublicServiceSettings{
+			Enabled: BoolPtr(true),
+			DiscordAuth: DiscordAuthSettings{
+				Enabled:      BoolPtr(true),
+				ClientID:     "123456789012345678",
+				ClientSecret: "secret-should-never-marshal",
+			},
+		},
+	}).PublicService()
+	if !on.DiscordAuth.Enabled || !on.DiscordAuth.ClientSecretConfigured {
+		t.Fatalf("expected DiscordAuth enabled & configured: %+v", on.DiscordAuth)
+	}
+	b, err := json.Marshal(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "secret-should-never-marshal") || strings.Contains(string(b), `"client_secret"`) {
+		t.Fatalf("EffectivePublicService JSON leaked discord client_secret: %s", b)
+	}
+
+	// PublicServiceOf(nil) 也应返回合法归一化的 DiscordAuth。
+	nilPS := PublicServiceOf(nil)
+	if nilPS.DiscordAuth.Enabled || nilPS.DiscordAuth.PassEpoch != 1 || nilPS.DiscordAuth.AllowedRoleIDs == nil {
+		t.Fatalf("PublicServiceOf(nil) returned invalid DiscordAuth: %+v", nilPS.DiscordAuth)
+	}
+}

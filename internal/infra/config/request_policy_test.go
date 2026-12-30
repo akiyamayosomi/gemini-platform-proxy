@@ -1,0 +1,215 @@
+package config
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestRequestPolicy_DefaultsAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	t.Setenv("GPP_CONFIG", path)
+	defer InvalidateCache()
+
+	raw := `{
+		"non_stream_mode": "invalid_mode",
+		"unsupported_thinking_policy": "invalid_thinking",
+		"mixed_tools_policy": "invalid_mixed",
+		"anti_truncate_other_tools_policy": "invalid_other",
+		"error_response_mode": "invalid_err_mode",
+		"takeover_mode": {
+			"force_max_output_tokens": false,
+			"default_thinking_level": "非法档位",
+			"non_stream_mode": "STREAM",
+			"unsupported_thinking_policy": "REMOVE",
+			"mixed_tools_policy": "STRIP_EXTERNAL",
+			"anti_truncate_other_tools_policy": "STRIP_OTHER",
+			"search_grounding_mode": "FORCE_ON",
+			"safety_settings_mode": "MERGE",
+			"safety_settings": {},
+			"default_image_size": "2k",
+			"default_response_modalities": "仅图片",
+			"queue_timeout_seconds": -5,
+			"priority_headers_mode": "FORCE_OFF",
+			"error_response_mode": "CHAT_REPLY"
+		}
+	}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateCache()
+
+	p := GetProvider()
+	if p.NonStreamMode() != DefaultNonStreamMode ||
+		p.UnsupportedThinkingPolicy() != DefaultUnsupportedThinkingPolicy ||
+		p.MixedToolsPolicy() != DefaultMixedToolsPolicy ||
+		p.AntiTruncateOtherToolsPolicy() != DefaultAntiTruncateOtherToolsMode ||
+		p.InjectStreamToolArgs() != DefaultInjectStreamToolArgs ||
+		p.ErrorResponseMode() != DefaultErrorResponseMode {
+		t.Fatalf("无效常规策略未回退默认: non_stream=%q thinking=%q mixed=%q other=%q inject_stream_tool_args=%v error_response_mode=%q",
+			p.NonStreamMode(), p.UnsupportedThinkingPolicy(), p.MixedToolsPolicy(), p.AntiTruncateOtherToolsPolicy(), p.InjectStreamToolArgs(), p.ErrorResponseMode())
+	}
+	if RecommendedTakeoverModeSettings().InjectStreamToolArgs {
+		t.Fatal("接管模式推荐预设 inject_stream_tool_args 默认应为 false")
+	}
+	if RecommendedTakeoverModeSettings().ErrorResponseMode != ErrorResponseModeStandard {
+		t.Fatalf("接管模式推荐预设 error_response_mode 默认应为 standard，实际 %q", RecommendedTakeoverModeSettings().ErrorResponseMode)
+	}
+	if !ValidErrorResponseMode(ErrorResponseModeStandard) ||
+		!ValidErrorResponseMode(" AUTH_CHAT_REPLY ") ||
+		!ValidErrorResponseMode("chat_reply") ||
+		ValidErrorResponseMode("bogus") ||
+		NormalizeErrorResponseMode("AUTH_CHAT_REPLY") != ErrorResponseModeAuthChatReply ||
+		NormalizeErrorResponseMode("chat_reply") != ErrorResponseModeChatReply ||
+		NormalizeErrorResponseMode("bogus") != DefaultErrorResponseMode {
+		t.Fatal("ErrorResponseMode 校验或归一化异常")
+	}
+	if !ValidAntiTruncateOtherToolsPolicy(AntiTruncateOtherToolsError) ||
+		NormalizeAntiTruncateOtherToolsPolicy("ERROR") != AntiTruncateOtherToolsError {
+		t.Fatal("anti_truncate_other_tools_policy 应支持 error 档")
+	}
+
+	tm := p.TakeoverModeSettings()
+	if tm.ForceMaxOutputTokens {
+		t.Error("显式 false 的 takeover_mode.force_max_output_tokens 被误覆盖")
+	}
+	if tm.DefaultThinkingLevel != RecommendedTakeoverModeSettings().DefaultThinkingLevel {
+		t.Errorf("无效 default_thinking_level 未回退: %q", tm.DefaultThinkingLevel)
+	}
+	if tm.NonStreamMode != NonStreamModeStream ||
+		tm.UnsupportedThinkingPolicy != UnsupportedThinkingRemove ||
+		tm.MixedToolsPolicy != MixedToolsStripExternal ||
+		tm.AntiTruncateOtherToolsPolicy != AntiTruncateOtherToolsStripOther ||
+		tm.SearchGroundingMode != SearchGroundingForceOn ||
+		tm.SafetySettingsMode != SafetyModeMerge ||
+		len(tm.SafetySettings) != 0 ||
+		tm.DefaultImageSize != "2K" ||
+		tm.DefaultResponseModalities != "仅图片" ||
+		tm.QueueTimeoutSeconds != 0 ||
+		tm.PriorityHeadersMode != PriorityHeadersForceOff ||
+		tm.ErrorResponseMode != ErrorResponseModeChatReply {
+		t.Fatalf("takeover_mode 归一化结果异常: %+v", tm)
+	}
+}
+
+func TestParseTakeoverModeSettingsInput_PartialMergeAndValidation(t *testing.T) {
+	base := DefaultTakeoverModeSettings()
+	merged, err := ParseTakeoverModeSettingsInput(map[string]any{
+		"force_override_thinking":          true,
+		"force_return_thoughts_gemini":     true,
+		"non_stream_mode":                  "fake_stream",
+		"queue_timeout_seconds":            float64(90),
+		"priority_headers_mode":            "force_off",
+		"error_response_mode":              "auth_chat_reply",
+		"search_grounding_mode":            "force_on",
+		"anti_truncate_other_tools_policy": "error",
+		"inject_stream_tool_args":          true,
+		"force_anti_truncate":              true,
+		"strip_external_tools":             true,
+		"strip_structured_output":          true,
+		"force_thought_signature_fallback": false,
+		"force_convert_trailing_prefill":   false,
+		"safety_settings":                  map[string]any{"HARM_CATEGORY_HATE_SPEECH": "BLOCK_NONE"},
+	}, base)
+	if err != nil {
+		t.Fatalf("合法增量提交不应报错: %v", err)
+	}
+	if !merged.ForceOverrideThinking || !merged.ForceReturnThoughtsGemini ||
+		merged.NonStreamMode != NonStreamModeFakeStream ||
+		merged.QueueTimeoutSeconds != 90 ||
+		merged.PriorityHeadersMode != PriorityHeadersForceOff ||
+		merged.ErrorResponseMode != ErrorResponseModeAuthChatReply ||
+		merged.SearchGroundingMode != SearchGroundingForceOn ||
+		merged.AntiTruncateOtherToolsPolicy != AntiTruncateOtherToolsError ||
+		!merged.InjectStreamToolArgs ||
+		!merged.ForceAntiTruncate || !merged.StripExternalTools || !merged.StripStructuredOutput ||
+		merged.ForceThoughtSignatureFallback || merged.ForceConvertTrailingPrefill {
+		t.Fatalf("增量字段未正确生效: %+v", merged)
+	}
+	// 未提交字段应保留 base 值
+	if merged.DefaultThinkingLevel != base.DefaultThinkingLevel || merged.DefaultImageSize != base.DefaultImageSize {
+		t.Fatalf("未提交字段被意外篡改: %+v", merged)
+	}
+	if !reflect.DeepEqual(merged.SafetySettings, map[string]string{"HARM_CATEGORY_HATE_SPEECH": "BLOCK_NONE"}) {
+		t.Fatalf("safety_settings 覆盖失败: %+v", merged.SafetySettings)
+	}
+
+	invalidPayloads := []map[string]any{
+		{"non_stream_mode": "bogus"},
+		{"unsupported_thinking_policy": "ignore"},
+		{"mixed_tools_policy": "drop"},
+		{"anti_truncate_other_tools_policy": "reject"},
+		{"search_grounding_mode": "auto"},
+		{"priority_headers_mode": "always"},
+		{"error_response_mode": "always_200"},
+		{"error_response_mode": 123},
+		{"default_thinking_level": "极高"},
+		{"default_image_size": "16K"},
+		{"default_response_modalities": "纯文本"},
+		{"safety_settings_mode": "append"},
+		{"queue_timeout_seconds": float64(-1)},
+		{"queue_timeout_seconds": float64(1.5)},
+		{"force_override_thinking": "yes"},
+		{"inject_stream_tool_args": "true"},
+	}
+	for _, payload := range invalidPayloads {
+		if _, err := ParseTakeoverModeSettingsInput(payload, base); err == nil {
+			t.Errorf("非法 takeover_mode 输入 %v 应当返回错误", payload)
+		}
+	}
+}
+
+func TestWithRequestPolicyAndContextIsolation(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DefaultThinkingLevel = "低"
+	cfg.ForceMaxOutputTokens = false
+	cfg.NonStreamMode = NonStreamModeOff
+	cfg.InjectStreamToolArgs = false
+	cfg.ErrorResponseMode = ErrorResponseModeAuthChatReply
+	cfg.TakeoverMode = DefaultTakeoverModeSettings()
+	cfg.TakeoverMode.DefaultThinkingLevel = "高"
+	cfg.TakeoverMode.ForceMaxOutputTokens = true
+	cfg.TakeoverMode.NonStreamMode = NonStreamModeStream
+	cfg.TakeoverMode.ForceOverrideThinking = true
+	cfg.TakeoverMode.InjectStreamToolArgs = true
+	cfg.TakeoverMode.AntiTruncateOtherToolsPolicy = AntiTruncateOtherToolsError
+	cfg.TakeoverMode.QueueTimeoutSeconds = 45
+	cfg.TakeoverMode.ErrorResponseMode = ErrorResponseModeChatReply
+
+	base := StaticProvider(cfg)
+	if base.DefaultThinkingLevel() != "低" || base.ForceMaxOutputTokens() || base.InjectStreamToolArgs() ||
+		base.ErrorResponseMode() != ErrorResponseModeAuthChatReply || base.RequestPolicy().TakeoverMode ||
+		base.RequestPolicy().ErrorResponseMode != ErrorResponseModeAuthChatReply {
+		t.Fatalf("基础 provider 异常: %+v", base.RequestPolicy())
+	}
+
+	takeoverPolicy := TakeoverRequestPolicy(base)
+	ctx := WithContextRequestPolicy(context.Background(), takeoverPolicy)
+	if !IsTakeoverModeContext(ctx) {
+		t.Fatal("IsTakeoverModeContext 应返回 true")
+	}
+	if IsTakeoverModeContext(context.Background()) {
+		t.Fatal("普通 context 不应判定为接管模式")
+	}
+
+	eff := ProviderForContext(ctx, base)
+	if eff.DefaultThinkingLevel() != "高" || !eff.ForceMaxOutputTokens() || eff.NonStreamMode() != NonStreamModeStream ||
+		!eff.InjectStreamToolArgs() || eff.AntiTruncateOtherToolsPolicy() != AntiTruncateOtherToolsError ||
+		eff.ErrorResponseMode() != ErrorResponseModeChatReply {
+		t.Fatalf("WithRequestPolicy getter 覆写失败: level=%q max=%v non_stream=%q inject_stream=%v anti_other=%q err_mode=%q",
+			eff.DefaultThinkingLevel(), eff.ForceMaxOutputTokens(), eff.NonStreamMode(), eff.InjectStreamToolArgs(), eff.AntiTruncateOtherToolsPolicy(), eff.ErrorResponseMode())
+	}
+	if !eff.RequestPolicy().TakeoverMode || !eff.RequestPolicy().ForceOverrideThinking ||
+		!eff.RequestPolicy().InjectStreamToolArgs || eff.RequestPolicy().AntiTruncateOtherToolsPolicy != AntiTruncateOtherToolsError ||
+		eff.RequestPolicy().QueueTimeoutSeconds != 45 || eff.RequestPolicy().ErrorResponseMode != ErrorResponseModeChatReply {
+		t.Fatalf("EffectiveRequestPolicy 字段未完整透传: %+v", eff.RequestPolicy())
+	}
+	// 原 base 不受污染
+	if base.DefaultThinkingLevel() != "低" || base.ForceMaxOutputTokens() || base.NonStreamMode() != NonStreamModeOff ||
+		base.InjectStreamToolArgs() || base.ErrorResponseMode() != ErrorResponseModeAuthChatReply {
+		t.Fatal("原 base ConfigProvider 被意外污染")
+	}
+}

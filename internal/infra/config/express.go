@@ -8,8 +8,15 @@ import (
 	"unicode"
 )
 
-const DefaultExpressExitCooldownSeconds = 60
-const DefaultPrivateExpressPath = "temp"
+const (
+	DefaultExpressExitCooldownSeconds     = 60
+	DefaultExpressExitExplorationInterval = 5
+	DefaultExpressExitSuccessWindowHours  = 168
+	DefaultExpressExitRank2Threshold      = 3
+	DefaultExpressExitRank3Threshold      = 10
+	DefaultExpressExitAllowBorrowCooling  = true
+	DefaultPrivateExpressPath             = "temp"
+)
 
 type ExpressSettings struct {
 	Location                   string   `json:"location"`
@@ -24,6 +31,11 @@ type ExpressSettings struct {
 	StreamIdleTimeoutSeconds   int      `json:"stream_idle_timeout_seconds"`
 	ResponseIdleTimeoutSeconds int      `json:"response_idle_timeout_seconds"`
 	ExitCooldownSeconds        *int     `json:"exit_cooldown_seconds,omitempty"`
+	ExitExplorationInterval    *int     `json:"exit_exploration_interval,omitempty"`
+	ExitSuccessWindowHours     *int     `json:"exit_success_window_hours,omitempty"`
+	ExitRank2Threshold         *int     `json:"exit_rank2_threshold,omitempty"`
+	ExitRank3Threshold         *int     `json:"exit_rank3_threshold,omitempty"`
+	ExitAllowBorrowCooling     *bool    `json:"exit_allow_borrow_cooling,omitempty"`
 }
 
 const (
@@ -58,6 +70,55 @@ func (s ExpressSettings) ExitCooldownDuration() time.Duration {
 	return Duration(s.ExitCooldownSecs(), time.Second)
 }
 
+func (s ExpressSettings) ExitExplorationIntervalVal() int {
+	if s.ExitExplorationInterval == nil || *s.ExitExplorationInterval < 0 {
+		return DefaultExpressExitExplorationInterval
+	}
+	if *s.ExitExplorationInterval > 1000 {
+		return 1000
+	}
+	return *s.ExitExplorationInterval
+}
+
+func (s ExpressSettings) ExitSuccessWindowHoursVal() int {
+	if s.ExitSuccessWindowHours == nil || *s.ExitSuccessWindowHours < 1 {
+		return DefaultExpressExitSuccessWindowHours
+	}
+	if *s.ExitSuccessWindowHours > 720 {
+		return 720
+	}
+	return *s.ExitSuccessWindowHours
+}
+
+func (s ExpressSettings) ExitSuccessWindowDuration() time.Duration {
+	return Duration(s.ExitSuccessWindowHoursVal(), time.Hour)
+}
+
+func (s ExpressSettings) ExitRankThresholds() (int, int) {
+	rank2 := DefaultExpressExitRank2Threshold
+	if s.ExitRank2Threshold != nil && *s.ExitRank2Threshold >= 1 {
+		rank2 = *s.ExitRank2Threshold
+		if rank2 > 1000 {
+			rank2 = 1000
+		}
+	}
+	rank3 := DefaultExpressExitRank3Threshold
+	if s.ExitRank3Threshold != nil && *s.ExitRank3Threshold >= 1 {
+		rank3 = *s.ExitRank3Threshold
+		if rank3 > 10000 {
+			rank3 = 10000
+		}
+	}
+	if rank3 < rank2 {
+		rank3 = rank2
+	}
+	return rank2, rank3
+}
+
+func (s ExpressSettings) ExitAllowBorrowCoolingVal() bool {
+	return boolOr(s.ExitAllowBorrowCooling, DefaultExpressExitAllowBorrowCooling)
+}
+
 func DefaultExpressSettings() ExpressSettings {
 	return ExpressSettings{
 		Location:                   "global",
@@ -72,6 +133,11 @@ func DefaultExpressSettings() ExpressSettings {
 		StreamIdleTimeoutSeconds:   600,
 		ResponseIdleTimeoutSeconds: 1200,
 		ExitCooldownSeconds:        IntPtr(DefaultExpressExitCooldownSeconds),
+		ExitExplorationInterval:    IntPtr(DefaultExpressExitExplorationInterval),
+		ExitSuccessWindowHours:     IntPtr(DefaultExpressExitSuccessWindowHours),
+		ExitRank2Threshold:         IntPtr(DefaultExpressExitRank2Threshold),
+		ExitRank3Threshold:         IntPtr(DefaultExpressExitRank3Threshold),
+		ExitAllowBorrowCooling:     BoolPtr(DefaultExpressExitAllowBorrowCooling),
 	}
 }
 
@@ -97,7 +163,13 @@ func NormalizeExpressSettings(s ExpressSettings) ExpressSettings {
 	if s.ResponseIdleTimeoutSeconds < 1 {
 		s.ResponseIdleTimeoutSeconds = 1200
 	}
+	rank2, rank3 := s.ExitRankThresholds()
 	s.ExitCooldownSeconds = IntPtr(s.ExitCooldownSecs())
+	s.ExitExplorationInterval = IntPtr(s.ExitExplorationIntervalVal())
+	s.ExitSuccessWindowHours = IntPtr(s.ExitSuccessWindowHoursVal())
+	s.ExitRank2Threshold = IntPtr(rank2)
+	s.ExitRank3Threshold = IntPtr(rank3)
+	s.ExitAllowBorrowCooling = BoolPtr(s.ExitAllowBorrowCoolingVal())
 	return s
 }
 

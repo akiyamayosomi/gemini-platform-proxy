@@ -83,3 +83,33 @@ func TestPublicFieldOrderAndLegacyCurrencySelection(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectRotationValidAndNormalize(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"random_start", ProjectRotationRandomStart},
+		{"  RANDOM_START ", ProjectRotationRandomStart},
+		{"random", ProjectRotationRandom},
+		{"sequential", ProjectRotationSequential},
+		{"continue", ProjectRotationContinue},
+		{" CONTINUE ", ProjectRotationContinue},
+	}
+	for _, tc := range valid {
+		if !ValidProjectRotation(tc.in) {
+			t.Errorf("ValidProjectRotation(%q) = false, want true", tc.in)
+		}
+		if got := NormalizeProjectRotation(tc.in); got != tc.want {
+			t.Errorf("NormalizeProjectRotation(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "   ", "round_robin", "invalid"} {
+		if ValidProjectRotation(bad) {
+			t.Errorf("ValidProjectRotation(%q) = true, want false", bad)
+		}
+		if got := NormalizeProjectRotation(bad); got != DefaultProjectRotation {
+			t.Errorf("NormalizeProjectRotation(%q) = %q, want default %q", bad, got, DefaultProjectRotation)
+		}
+	}
+}

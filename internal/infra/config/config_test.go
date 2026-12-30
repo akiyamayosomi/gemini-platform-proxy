@@ -84,15 +84,24 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		t.Fatalf("decoded config.example.json 与 DefaultConfig() 不一致:\ngot:  %+v\nwant: %+v", decodedExample, expectedFromExample)
 	}
 
-	// 验证双层外观常量：DefaultConfig() 显式使用 mostima 背景的 200 / 10 / 2 / "contain"，
-	// 而空 AppConfig{} 走 getter 时返回通用基准默认常量 100 / 0 / 0 / "cover"。
+	// 验证双层外观常量：DefaultConfig() 显式使用线上精调配置，
+	// 而空 AppConfig{} 走 getter 时返回中性基准默认常量（偏移 0%、焦点 50%、缩放 100%、cover、mobile_bg_custom=false）。
 	pDef := StaticProvider(def)
 	if pDef.ExpressSettings().PrivatePath != "temp" {
 		t.Fatalf("DefaultConfig 独立访问路径默认名称应为 temp, got %q", pDef.ExpressSettings().PrivatePath)
 	}
-	if pDef.BgZoom() != 200 || pDef.BgOffsetX() != 10 || pDef.BgOffsetY() != 2 || pDef.BgSize() != "contain" {
-		t.Fatalf("DefaultConfig 背景变换不匹配: zoom=%d x=%d y=%d size=%q",
-			pDef.BgZoom(), pDef.BgOffsetX(), pDef.BgOffsetY(), pDef.BgSize())
+	if pDef.BgZoom() != 200 || pDef.BgOffsetX() != 9 || pDef.BgOffsetY() != 8 || pDef.BgSize() != "contain" ||
+		pDef.BgFocusX() != 50 || pDef.BgFocusY() != 50 || pDef.BgPositionX() != "center" || pDef.BgPosition() != "center" {
+		t.Fatalf("DefaultConfig 桌面背景参数不匹配: zoom=%d x=%g y=%g size=%q focus=(%g,%g) pos=(%q,%q)",
+			pDef.BgZoom(), pDef.BgOffsetX(), pDef.BgOffsetY(), pDef.BgSize(),
+			pDef.BgFocusX(), pDef.BgFocusY(), pDef.BgPositionX(), pDef.BgPosition())
+	}
+	if !pDef.MobileBgCustom() || pDef.MobileBgSize() != "cover" ||
+		pDef.MobileBgFocusX() != 44 || pDef.MobileBgFocusY() != 44 ||
+		pDef.MobileBgZoom() != 167 || pDef.MobileBgOffsetX() != 1 || pDef.MobileBgOffsetY() != 0 {
+		t.Fatalf("DefaultConfig 窄屏背景参数不匹配: custom=%v size=%q focus=(%g,%g) zoom=%d offset=(%g,%g)",
+			pDef.MobileBgCustom(), pDef.MobileBgSize(), pDef.MobileBgFocusX(), pDef.MobileBgFocusY(),
+			pDef.MobileBgZoom(), pDef.MobileBgOffsetX(), pDef.MobileBgOffsetY())
 	}
 	if pDef.VeilOpacity() != 67 || pDef.CardOpacity() != 67 || pDef.GlassBlur() != 0 || pDef.CardRadius() != 16 {
 		t.Fatalf("DefaultConfig 玻璃卡片样式不匹配: veil=%d card=%d blur=%d radius=%d",
@@ -105,13 +114,25 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 	}
 
 	pEmpty := StaticProvider(AppConfig{})
-	if DefaultBgZoom != 100 || DefaultBgOffsetX != 0 || DefaultBgOffsetY != 0 || DefaultBgSize != "cover" {
-		t.Fatalf("通用基准常量被意外修改: zoom=%d x=%d y=%d size=%q",
-			DefaultBgZoom, DefaultBgOffsetX, DefaultBgOffsetY, DefaultBgSize)
+	if DefaultBgZoom != 100 || DefaultBgOffsetX != 0 || DefaultBgOffsetY != 0 || DefaultBgSize != "cover" ||
+		DefaultBgFocusX != 50 || DefaultBgFocusY != 50 ||
+		DefaultMobileBgCustom != false || DefaultMobileBgSize != "cover" ||
+		DefaultMobileBgFocusX != 50 || DefaultMobileBgFocusY != 50 ||
+		DefaultMobileBgZoom != 100 || DefaultMobileBgOffsetX != 0 || DefaultMobileBgOffsetY != 0 {
+		t.Fatalf("中性基准常量被意外修改: zoom=%d offset=(%v,%v) focus=(%v,%v) size=%q mobile=(%v,%q,%v,%v,%d,%v,%v)",
+			DefaultBgZoom, DefaultBgOffsetX, DefaultBgOffsetY, DefaultBgFocusX, DefaultBgFocusY, DefaultBgSize,
+			DefaultMobileBgCustom, DefaultMobileBgSize, DefaultMobileBgFocusX, DefaultMobileBgFocusY,
+			DefaultMobileBgZoom, DefaultMobileBgOffsetX, DefaultMobileBgOffsetY)
 	}
-	if pEmpty.BgZoom() != 100 || pEmpty.BgOffsetX() != 0 || pEmpty.BgOffsetY() != 0 || pEmpty.BgSize() != "cover" {
-		t.Fatalf("空 AppConfig{} getter 未回退通用基准常量: zoom=%d x=%d y=%d size=%q",
-			pEmpty.BgZoom(), pEmpty.BgOffsetX(), pEmpty.BgOffsetY(), pEmpty.BgSize())
+	if pEmpty.BgZoom() != 100 || pEmpty.BgOffsetX() != 0 || pEmpty.BgOffsetY() != 0 || pEmpty.BgSize() != "cover" ||
+		pEmpty.BgFocusX() != 50 || pEmpty.BgFocusY() != 50 ||
+		pEmpty.MobileBgCustom() != false || pEmpty.MobileBgSize() != "cover" ||
+		pEmpty.MobileBgFocusX() != 50 || pEmpty.MobileBgFocusY() != 50 ||
+		pEmpty.MobileBgZoom() != 100 || pEmpty.MobileBgOffsetX() != 0 || pEmpty.MobileBgOffsetY() != 0 {
+		t.Fatalf("空 AppConfig{} getter 未回退中性基准常量: zoom=%d offset=(%g,%g) focus=(%g,%g) size=%q mobile=(%v,%q,%g,%g,%d,%g,%g)",
+			pEmpty.BgZoom(), pEmpty.BgOffsetX(), pEmpty.BgOffsetY(), pEmpty.BgFocusX(), pEmpty.BgFocusY(), pEmpty.BgSize(),
+			pEmpty.MobileBgCustom(), pEmpty.MobileBgSize(), pEmpty.MobileBgFocusX(), pEmpty.MobileBgFocusY(),
+			pEmpty.MobileBgZoom(), pEmpty.MobileBgOffsetX(), pEmpty.MobileBgOffsetY())
 	}
 	if pEmpty.VeilOpacity() != 67 || pEmpty.CardOpacity() != 67 || pEmpty.GlassBlur() != 0 || pEmpty.CardRadius() != 16 {
 		t.Fatalf("空 AppConfig{} 样式常量回退不匹配: veil=%d card=%d blur=%d radius=%d",
@@ -153,23 +174,22 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		t.Fatalf("Express 默认值不匹配: %+v", ex)
 	}
 
-	wantPrices := map[string][3]float64{
-		"gemini-4-argon":    {4, 20, 0.2},
-		"gemini-4-carbon":   {4, 20, 0.2},
-		"gemini-3.8-flash":  {0.75, 3.75, 0.075},
-		"gemini-4-hydrogen": {1.5, 7.5, 0.075},
-		"gemini-4-neon":     {3, 15, 0.15},
-	}
+	wantPrices := DefaultModelPrices()
 	gotPrices := ModelPrices(pDef)
-	if len(gotPrices) != len(wantPrices) {
-		t.Fatalf("ModelPrices 数量=%d, want %d: %+v", len(gotPrices), len(wantPrices), gotPrices)
+	if !reflect.DeepEqual(gotPrices, wantPrices) {
+		t.Fatalf("ModelPrices 与 DefaultModelPrices() 不一致: got=%d want=%d", len(gotPrices), len(wantPrices))
 	}
-	for _, mp := range gotPrices {
-		want, ok := wantPrices[mp.Model]
-		if !ok || mp.InputPerMillion == nil || mp.OutputPerMillion == nil || mp.CachedInputPerMillion == nil ||
-			*mp.InputPerMillion != want[0] || *mp.OutputPerMillion != want[1] || *mp.CachedInputPerMillion != want[2] {
-			t.Fatalf("模型单价不匹配 %q: got=%+v want=%v", mp.Model, mp, want)
-		}
+	if pDef.NonStreamMode() != DefaultNonStreamMode ||
+		pDef.UnsupportedThinkingPolicy() != DefaultUnsupportedThinkingPolicy ||
+		pDef.MixedToolsPolicy() != DefaultMixedToolsPolicy ||
+		pDef.AntiTruncateOtherToolsPolicy() != DefaultAntiTruncateOtherToolsMode ||
+		pDef.InjectStreamToolArgs() != DefaultInjectStreamToolArgs {
+		t.Fatalf("新增常规请求策略默认值不匹配: non_stream=%q thinking=%q mixed=%q other=%q inject=%v",
+			pDef.NonStreamMode(), pDef.UnsupportedThinkingPolicy(), pDef.MixedToolsPolicy(),
+			pDef.AntiTruncateOtherToolsPolicy(), pDef.InjectStreamToolArgs())
+	}
+	if !reflect.DeepEqual(pDef.TakeoverModeSettings(), DefaultTakeoverModeSettings()) {
+		t.Fatalf("TakeoverMode 默认值不匹配: got=%+v", pDef.TakeoverModeSettings())
 	}
 
 	layout := PublicTableLayout(pDef)
@@ -203,12 +223,26 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		{"glass_blur", float64(DefaultGlassBlur)},
 		{"card_radius", float64(DefaultCardRadius)},
 		{"bg_zoom", float64(200)},
-		{"bg_offset_x", float64(10)},
-		{"bg_offset_y", float64(2)},
+		{"bg_offset_x", float64(9)},
+		{"bg_offset_y", float64(8)},
 		{"bg_size", "contain"},
 		{"bg_position_x", DefaultBgPositionX},
 		{"bg_position", DefaultBgPosition},
+		{"bg_focus_x", float64(50)},
+		{"bg_focus_y", float64(50)},
+		{"mobile_bg_custom", true},
+		{"mobile_bg_size", "cover"},
+		{"mobile_bg_focus_x", float64(44)},
+		{"mobile_bg_focus_y", float64(44)},
+		{"mobile_bg_zoom", float64(167)},
+		{"mobile_bg_offset_x", float64(1)},
+		{"mobile_bg_offset_y", float64(0)},
 		{"browser_fingerprint_preset", def.BrowserFingerprintPreset},
+		{"non_stream_mode", DefaultNonStreamMode},
+		{"unsupported_thinking_policy", DefaultUnsupportedThinkingPolicy},
+		{"mixed_tools_policy", DefaultMixedToolsPolicy},
+		{"anti_truncate_other_tools_policy", DefaultAntiTruncateOtherToolsMode},
+		{"inject_stream_tool_args", DefaultInjectStreamToolArgs},
 	}
 	for _, c := range cases {
 		got, ok := example[c.key]
@@ -399,8 +433,11 @@ func TestV4ConfigDefaultsAndNormalization(t *testing.T) {
 		pDef.PublicService().ProjectRotation != ProjectRotationSequential {
 		t.Fatalf("default rotation mismatch: personal=%q public=%q", pDef.PersonalProjectRotation(), pDef.PublicService().ProjectRotation)
 	}
-	if pDef.BgZoom() != 200 || pDef.BgOffsetX() != 10 || pDef.BgOffsetY() != 2 || pDef.BgSize() != "contain" {
-		t.Fatalf("default bg transform mismatch: zoom=%d x=%d y=%d size=%q", pDef.BgZoom(), pDef.BgOffsetX(), pDef.BgOffsetY(), pDef.BgSize())
+	if pDef.BgZoom() != 200 || pDef.BgOffsetX() != 9 || pDef.BgOffsetY() != 8 || pDef.BgSize() != "contain" ||
+		pDef.BgFocusX() != 50 || pDef.BgFocusY() != 50 || !pDef.MobileBgCustom() || pDef.MobileBgZoom() != 167 {
+		t.Fatalf("default bg transform mismatch: zoom=%d x=%g y=%g size=%q focus=(%g,%g) mobCustom=%v mobZoom=%d",
+			pDef.BgZoom(), pDef.BgOffsetX(), pDef.BgOffsetY(), pDef.BgSize(),
+			pDef.BgFocusX(), pDef.BgFocusY(), pDef.MobileBgCustom(), pDef.MobileBgZoom())
 	}
 
 	dir := t.TempDir()
@@ -412,9 +449,15 @@ func TestV4ConfigDefaultsAndNormalization(t *testing.T) {
 		"max_request_mb": -10,
 		"personal_project_rotation": " SEQUENTIAL ",
 		"public_service": {"enabled": true, "project_rotation": " RANDOM "},
-		"bg_zoom": 400,
-		"bg_offset_x": -99,
-		"bg_offset_y": 88,
+		"bg_zoom": 600,
+		"bg_offset_x": -120.5,
+		"bg_offset_y": 135.8,
+		"bg_focus_x": 44.34,
+		"bg_focus_y": 88.86,
+		"mobile_bg_zoom": 520,
+		"mobile_bg_offset_x": -44.36,
+		"mobile_bg_offset_y": 12.24,
+		"card_radius": 40,
 		"subscription_daily_times": ["18:30", "04:00", "12:00", "04:00"]
 	}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
@@ -431,8 +474,13 @@ func TestV4ConfigDefaultsAndNormalization(t *testing.T) {
 	if p.PublicService().ProjectRotation != ProjectRotationRandom {
 		t.Fatalf("PublicService().ProjectRotation=%q, want random", p.PublicService().ProjectRotation)
 	}
-	if p.BgZoom() != 250 || p.BgOffsetX() != -50 || p.BgOffsetY() != 50 {
-		t.Fatalf("clamped bg transform mismatch: zoom=%d x=%d y=%d", p.BgZoom(), p.BgOffsetX(), p.BgOffsetY())
+	if p.BgZoom() != 500 || p.BgOffsetX() != -100 || p.BgOffsetY() != 100 ||
+		p.BgFocusX() != 44.3 || p.BgFocusY() != 88.9 ||
+		p.MobileBgZoom() != 500 || p.MobileBgOffsetX() != -44.4 || p.MobileBgOffsetY() != 12.2 ||
+		p.CardRadius() != 32 {
+		t.Fatalf("clamped bg transform mismatch: zoom=%d x=%g y=%g focus=(%g,%g) mobZoom=%d mobOffset=(%g,%g) radius=%d",
+			p.BgZoom(), p.BgOffsetX(), p.BgOffsetY(), p.BgFocusX(), p.BgFocusY(),
+			p.MobileBgZoom(), p.MobileBgOffsetX(), p.MobileBgOffsetY(), p.CardRadius())
 	}
 	sub := Subscription(p)
 	wantTimes := []string{"04:00", "12:00", "18:30"}
@@ -440,23 +488,25 @@ func TestV4ConfigDefaultsAndNormalization(t *testing.T) {
 		t.Fatalf("subscription daily_times=%v daily_time=%q", sub.DailyTimes, sub.DailyTime)
 	}
 
-	// 验证空 daily_times 回退到 daily_time，非法轮询回退默认 sequential，且下界 bg_zoom=10 -> 50。
+	// 验证空 daily_times 回退到 daily_time，非法轮询回退默认 sequential，且下界 bg_zoom=5 -> 10、card_radius=0 保留 0。
 	rawFallback := `{
 		"max_request_mb": 0,
 		"personal_project_rotation": "invalid-mode",
 		"public_service": {"enabled": false, "project_rotation": "bad"},
-		"bg_zoom": 10,
+		"bg_zoom": 5,
+		"mobile_bg_zoom": 10,
+		"card_radius": 0,
 		"subscription_daily_time": "09:15"
 	}`
 	if err := os.WriteFile(path, []byte(rawFallback), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	InvalidateCache()
-	if p.MaxRequestMB() != 128 || p.BgZoom() != 50 ||
+	if p.MaxRequestMB() != 128 || p.BgZoom() != 10 || p.MobileBgZoom() != 10 || p.CardRadius() != 0 ||
 		p.PersonalProjectRotation() != ProjectRotationSequential ||
 		p.PublicService().ProjectRotation != ProjectRotationSequential {
-		t.Fatalf("fallback normalization failed: maxMB=%d zoom=%d pRot=%s pubRot=%s",
-			p.MaxRequestMB(), p.BgZoom(), p.PersonalProjectRotation(), p.PublicService().ProjectRotation)
+		t.Fatalf("fallback normalization failed: maxMB=%d zoom=%d mobZoom=%d radius=%d pRot=%s pubRot=%s",
+			p.MaxRequestMB(), p.BgZoom(), p.MobileBgZoom(), p.CardRadius(), p.PersonalProjectRotation(), p.PublicService().ProjectRotation)
 	}
 	subFallback := Subscription(p)
 	if !slices.Equal(subFallback.DailyTimes, []string{"09:15"}) || subFallback.DailyTime != "09:15" {
@@ -468,5 +518,84 @@ func TestV4ConfigDefaultsAndNormalization(t *testing.T) {
 	if NormalizeProjectRotation("random_start") != ProjectRotationRandomStart ||
 		NormalizeProjectRotation("") != ProjectRotationSequential {
 		t.Fatalf("NormalizeProjectRotation mismatch")
+	}
+}
+
+func TestTimezoneAndLogDiagnosticsConfigDefaultsAndCompat(t *testing.T) {
+	// 1. DefaultConfig 与空 AppConfig{} Getter 均返回正确默认值。
+	for _, p := range []ConfigProvider{StaticProvider(DefaultConfig()), StaticProvider(AppConfig{})} {
+		if p.Timezone() != "Asia/Shanghai" {
+			t.Fatalf("Timezone = %q, want Asia/Shanghai", p.Timezone())
+		}
+		if p.RuntimeLogRetentionDays() != 7 {
+			t.Fatalf("RuntimeLogRetentionDays = %d, want 7", p.RuntimeLogRetentionDays())
+		}
+		if p.HTTPLogIncludeProbe() {
+			t.Fatal("HTTPLogIncludeProbe default should be false")
+		}
+		if !p.HTTPLogRedactSensitive() {
+			t.Fatal("HTTPLogRedactSensitive default should be true")
+		}
+		if p.FailureDiagnosticMaxKB() != 64 {
+			t.Fatalf("FailureDiagnosticMaxKB = %d, want 64", p.FailureDiagnosticMaxKB())
+		}
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	t.Setenv("GPP_CONFIG", path)
+	defer InvalidateCache()
+
+	// 2. 老 config.json 缺失这 5 个字段时向后兼容默认值。
+	if err := os.WriteFile(path, []byte(`{"port_api":2156}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateCache()
+	p := GetProvider()
+	if p.Timezone() != "Asia/Shanghai" || p.RuntimeLogRetentionDays() != 7 ||
+		p.HTTPLogIncludeProbe() || !p.HTTPLogRedactSensitive() || p.FailureDiagnosticMaxKB() != 64 {
+		t.Fatalf("legacy fallback mismatch: tz=%q ret=%d probe=%v redact=%v maxKB=%d",
+			p.Timezone(), p.RuntimeLogRetentionDays(), p.HTTPLogIncludeProbe(),
+			p.HTTPLogRedactSensitive(), p.FailureDiagnosticMaxKB())
+	}
+
+	// 3. 显式配置边界：0（不限制）、false、合法 IANA 时区、保留天数上限。
+	if err := os.WriteFile(path, []byte(`{
+		"timezone": " America/New_York ",
+		"runtime_log_retention_days": 500,
+		"http_log_include_probe": true,
+		"http_log_redact_sensitive": false,
+		"failure_diagnostic_max_kb": 0
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateCache()
+	if p.Timezone() != "America/New_York" || p.RuntimeLogRetentionDays() != 365 ||
+		!p.HTTPLogIncludeProbe() || p.HTTPLogRedactSensitive() || p.FailureDiagnosticMaxKB() != 0 {
+		t.Fatalf("explicit config mismatch: tz=%q ret=%d probe=%v redact=%v maxKB=%d",
+			p.Timezone(), p.RuntimeLogRetentionDays(), p.HTTPLogIncludeProbe(),
+			p.HTTPLogRedactSensitive(), p.FailureDiagnosticMaxKB())
+	}
+
+	// 4. 非法时区（含 Local）回退 Asia/Shanghai，正数 failure_diagnostic_max_kb 钳位 16..1024。
+	for _, tc := range []struct {
+		raw       string
+		wantTZ    string
+		wantMaxKB int
+		wantRet   int
+	}{
+		{`{"timezone":"Local","runtime_log_retention_days":-3,"failure_diagnostic_max_kb":4}`, "Asia/Shanghai", 16, 7},
+		{`{"timezone":"Invalid/Zone","runtime_log_retention_days":1,"failure_diagnostic_max_kb":4096}`, "Asia/Shanghai", 1024, 1},
+		{`{"timezone":"UTC","failure_diagnostic_max_kb":-10}`, "UTC", 64, 7},
+	} {
+		if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		InvalidateCache()
+		if p.Timezone() != tc.wantTZ || p.FailureDiagnosticMaxKB() != tc.wantMaxKB || p.RuntimeLogRetentionDays() != tc.wantRet {
+			t.Fatalf("raw=%s got tz=%q maxKB=%d ret=%d, want %q/%d/%d",
+				tc.raw, p.Timezone(), p.FailureDiagnosticMaxKB(), p.RuntimeLogRetentionDays(),
+				tc.wantTZ, tc.wantMaxKB, tc.wantRet)
+		}
 	}
 }

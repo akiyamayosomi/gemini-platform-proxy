@@ -20,6 +20,7 @@
     "credentials_page_enabled": true,
     "nickname_binding_enabled": true,
     "root_redirect_to_status": true,
+    "status_success_rate_include_canceled": true,
     "private_key": ""
   },
   "public_active_fields": [
@@ -87,10 +88,10 @@
       "cached_input_per_million": 0.2
     },
     {
-      "model": "gemini-3.8-flash",
-      "input_per_million": 0.75,
-      "output_per_million": 3.75,
-      "cached_input_per_million": 0.075
+      "model": "gemini-4-neon",
+      "input_per_million": 3,
+      "output_per_million": 15,
+      "cached_input_per_million": 0.15
     },
     {
       "model": "gemini-4-hydrogen",
@@ -99,10 +100,148 @@
       "cached_input_per_million": 0.075
     },
     {
-      "model": "gemini-4-neon",
-      "input_per_million": 3,
-      "output_per_million": 15,
+      "model": "gemini-helium",
+      "input_per_million": 1.5,
+      "output_per_million": 7.5,
+      "cached_input_per_million": 0.075
+    },
+    {
+      "model": "gemini-3.8-flash",
+      "input_per_million": 0.75,
+      "output_per_million": 3.75,
+      "cached_input_per_million": 0.075
+    },
+    {
+      "model": "gemini-3.7-flash",
+      "input_per_million": 0.75,
+      "output_per_million": 3.75,
+      "cached_input_per_million": 0.075
+    },
+    {
+      "model": "gemini-3.6-flash",
+      "input_per_million": 0.75,
+      "output_per_million": 3.75,
+      "cached_input_per_million": 0.075
+    },
+    {
+      "model": "gemini-3.5-flash",
+      "input_per_million": 1.5,
+      "output_per_million": 9,
       "cached_input_per_million": 0.15
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "input_per_million": 0.3,
+      "output_per_million": 2.5,
+      "cached_input_per_million": 0.03
+    },
+    {
+      "model": "gemini-3.1-pro-preview",
+      "input_per_million": 2,
+      "output_per_million": 12,
+      "cached_input_per_million": 0.2
+    },
+    {
+      "model": "gemini-3.1-pro-preview-customtools",
+      "input_per_million": 2,
+      "output_per_million": 12,
+      "cached_input_per_million": 0.2
+    },
+    {
+      "model": "gemini-3.1-flash-lite",
+      "input_per_million": 0.25,
+      "output_per_million": 1.5,
+      "cached_input_per_million": 0.025
+    },
+    {
+      "model": "gemini-3-flash-preview",
+      "input_per_million": 0.5,
+      "output_per_million": 3,
+      "cached_input_per_million": 0.05
+    },
+    {
+      "model": "gemini-2.5-pro",
+      "input_per_million": 1.25,
+      "output_per_million": 10,
+      "cached_input_per_million": 0.125
+    },
+    {
+      "model": "gemini-2.5-flash",
+      "input_per_million": 0.3,
+      "output_per_million": 2.5,
+      "cached_input_per_million": 0.03
+    },
+    {
+      "model": "gemini-2.5-flash-lite",
+      "input_per_million": 0.1,
+      "output_per_million": 0.4,
+      "cached_input_per_million": 0.01
+    },
+    {
+      "model": "gemini-nano-banana-3",
+      "input_per_million": 1.5,
+      "output_per_million": 30,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-nano-banana-2.1",
+      "input_per_million": 1.5,
+      "output_per_million": 30,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-3.1-flash-image",
+      "input_per_million": 0.5,
+      "output_per_million": 60,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-3.1-flash-lite-image",
+      "input_per_million": 0.25,
+      "output_per_million": 30,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-3-pro-image",
+      "input_per_million": 2,
+      "output_per_million": 120,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-2.5-flash-image",
+      "input_per_million": 0.3,
+      "output_per_million": 30,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-3.8-flash-tts",
+      "input_per_million": 0.5,
+      "output_per_million": 9,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-3.8-flash-lite-tts",
+      "input_per_million": 0.5,
+      "output_per_million": 6,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-3.1-flash-tts-preview",
+      "input_per_million": 1,
+      "output_per_million": 20,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-2.5-flash-tts",
+      "input_per_million": 0.5,
+      "output_per_million": 10,
+      "cached_input_per_million": null
+    },
+    {
+      "model": "gemini-2.5-pro-preview-tts",
+      "input_per_million": 1,
+      "output_per_million": 20,
+      "cached_input_per_million": null
     }
   ],
   "batch_test_concurrency": 16,
@@ -124,13 +263,59 @@
     "attempt_wait_timeout_seconds": 600,
     "stream_idle_timeout_seconds": 600,
     "response_idle_timeout_seconds": 1200,
-    "exit_cooldown_seconds": 60
+    "exit_cooldown_seconds": 60,
+    "exit_exploration_interval": 5,
+    "exit_success_window_hours": 168,
+    "exit_rank2_threshold": 3,
+    "exit_rank3_threshold": 10,
+    "exit_allow_borrow_cooling": true
   },
   "port_api": 2156,
   "admin_password": "",
   "force_max_output_tokens": true,
   "force_return_thoughts": false,
   "strip_trailing_thoughts": false,
+  "non_stream_mode": "off",
+  "unsupported_thinking_policy": "error",
+  "mixed_tools_policy": "disable_stream_args",
+  "anti_truncate_other_tools_policy": "coexist",
+  "inject_stream_tool_args": false,
+  "force_convert_trailing_system": false,
+  "error_response_mode": "standard",
+  "takeover_mode": {
+    "force_max_output_tokens": true,
+    "force_return_thoughts": true,
+    "force_return_thoughts_gemini": false,
+    "strip_trailing_thoughts": true,
+    "default_thinking_level": "高",
+    "force_override_thinking": false,
+    "non_stream_mode": "upstream_stream",
+    "unsupported_thinking_policy": "default",
+    "ignore_client_sampling_params": true,
+    "strip_explicit_cache": true,
+    "mixed_tools_policy": "disable_stream_args",
+    "anti_truncate_other_tools_policy": "coexist",
+    "inject_stream_tool_args": false,
+    "force_anti_truncate": false,
+    "search_grounding_mode": "keep",
+    "strip_external_tools": false,
+    "strip_structured_output": false,
+    "safety_settings_mode": "replace",
+    "safety_settings": {
+      "HARM_CATEGORY_HATE_SPEECH": "OFF",
+      "HARM_CATEGORY_DANGEROUS_CONTENT": "OFF",
+      "HARM_CATEGORY_SEXUALLY_EXPLICIT": "OFF",
+      "HARM_CATEGORY_HARASSMENT": "OFF"
+    },
+    "default_image_size": "4K",
+    "default_response_modalities": "图文",
+    "force_thought_signature_fallback": true,
+    "force_convert_trailing_prefill": true,
+    "force_convert_trailing_system": false,
+    "queue_timeout_seconds": 0,
+    "priority_headers_mode": "keep",
+    "error_response_mode": "standard"
+  },
   "safety_settings_mode": "replace",
   "safety_settings": {
     "HARM_CATEGORY_HATE_SPEECH": "OFF",
@@ -184,20 +369,34 @@
   "bg_saturate": 100,
   "bg_blur": 0,
   "bg_zoom": 200,
-  "bg_offset_x": 10,
-  "bg_offset_y": 2,
+  "bg_offset_x": 9,
+  "bg_offset_y": 8,
   "bg_size": "contain",
   "bg_position_x": "center",
   "bg_position": "center",
+  "bg_focus_x": 50,
+  "bg_focus_y": 50,
+  "mobile_bg_custom": true,
+  "mobile_bg_size": "cover",
+  "mobile_bg_focus_x": 44,
+  "mobile_bg_focus_y": 44,
+  "mobile_bg_zoom": 167,
+  "mobile_bg_offset_x": 1,
+  "mobile_bg_offset_y": 0,
   "card_radius": 16,
   "default_image_size": "4K",
   "default_thinking_level": "中",
   "default_response_modalities": "图文",
   "history_retention_days": 90,
+  "timezone": "Asia/Shanghai",
+  "runtime_log_retention_days": 7,
   "http_log_enabled": false,
+  "http_log_include_probe": false,
+  "http_log_redact_sensitive": true,
   "http_log_retention_days": 30,
   "http_log_body_cap_kb": 64,
   "failure_diagnostic_retention_days": 3,
+  "failure_diagnostic_max_kb": 64,
   "health_disable_threshold": 3,
   "browser_fingerprint_enabled": false,
   "browser_fingerprint_mode": "preset",
