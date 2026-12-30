@@ -33,6 +33,7 @@ function stopAllPageTasks() {
   if (typeof stopNodeProgressPolling === 'function') stopNodeProgressPolling();
   if (typeof cancelProxyBatchTest === 'function') cancelProxyBatchTest();
   if (typeof closeColorPalette === 'function') closeColorPalette();
+  if (typeof stopSystemTimezoneClock === 'function') stopSystemTimezoneClock();
 }
 
 function syncRuntimeModeUI(info) {
@@ -98,6 +99,21 @@ function syncRuntimeModeUI(info) {
 
 let _shellTransitionTimer = null;
 
+let _appTimezoneSyncedFromServer = false;
+
+async function syncAppTimezoneFromSettings() {
+  if (_appTimezoneSyncedFromServer) return;
+  if (typeof API === 'undefined' || !API.settings || typeof API.settings.get !== 'function') return;
+  try {
+    const res = await API.settings.get();
+    const s = (res && (res.settings || res)) || {};
+    if (s.timezone && typeof setAppTimezone === 'function') {
+      setAppTimezone(s.timezone, s.timezone_label);
+      _appTimezoneSyncedFromServer = true;
+    }
+  } catch (_) {}
+}
+
 function showApp() {
   if (_shellTransitionTimer) {
     clearTimeout(_shellTransitionTimer);
@@ -116,6 +132,7 @@ function showApp() {
     app.classList.remove('hidden');
     requestAnimationFrame(() => app.classList.add('in'));
   }
+  syncAppTimezoneFromSettings();
   go('overview', true);
 }
 
@@ -399,6 +416,10 @@ async function submitChangePassword() {
 (async () => {
   try {
     const r = await API.checkAuth();
+    if (r && r.timezone && typeof setAppTimezone === 'function') {
+      setAppTimezone(r.timezone, r.timezone_label);
+      _appTimezoneSyncedFromServer = true;
+    }
     if (typeof initAppearanceFromAuth === 'function') initAppearanceFromAuth(r);
     if (r.authenticated) {
       showApp();

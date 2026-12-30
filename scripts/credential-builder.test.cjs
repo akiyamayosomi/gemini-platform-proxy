@@ -118,6 +118,9 @@ function mount(saved, request = () => { throw Error('must not transmit credentia
       this.textContent = '';
       this.innerHTML = '';
       this.className = '';
+      this.href = '';
+      this.src = '';
+      this.attrs = {};
       this.dataset = {};
       this.style = {
         _map: {},
@@ -142,11 +145,18 @@ function mount(saved, request = () => { throw Error('must not transmit credentia
       if (!this.parts.has(selector)) this.parts.set(selector, new Element());
       return this.parts.get(selector);
     }
-    click() { return this.events.click?.({ preventDefault() {} }); }
+    click(ev) {
+      let prevented = false;
+      const eventObj = ev || { preventDefault() { prevented = true; } };
+      const res = this.events.click?.(eventObj);
+      if (res && typeof res.then === 'function') return res;
+      return prevented;
+    }
     showModal() { this.open = true; }
     close() { this.open = false; this.events.close?.(); }
-    setAttribute() {}
-    removeAttribute() {}
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'href') this.href = String(v); }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; if (k === 'href') this.href = ''; if (k === 'src') this.src = ''; }
     focus() { this.events.focus?.(); }
     blur() { this.events.blur?.(); }
     select() { this.selectedCount = (this.selectedCount || 0) + 1; }
@@ -159,9 +169,12 @@ function mount(saved, request = () => { throw Error('must not transmit credentia
   if (opts.appearance) {
     get('publicAppearance').textContent = JSON.stringify(opts.appearance);
   }
+  const headerEl = new Element();
+  const mainEl = new Element();
   const document = {
     documentElement: new Element(),
     getElementById: get,
+    querySelector: sel => (sel === '.public-header' ? headerEl : (sel === 'main' ? mainEl : null)),
     createElement: (tag) => {
       const el = new Element();
       if (tag === 'a') {
@@ -175,12 +188,17 @@ function mount(saved, request = () => { throw Error('must not transmit credentia
     querySelectorAll: () => [],
     body: new Element(),
   };
+  let reloadCount = 0;
   const ctxGlobals = {
     document,
     window: {
-      location: { origin: opts.origin || 'https://example.test' },
+      location: {
+        origin: opts.origin || 'https://example.test',
+        reload: opts.noReload ? undefined : () => { reloadCount++; },
+      },
       localStorage: local,
       alert: text => alerts.push(text),
+      confirm: opts.confirm || (() => true),
     },
     navigator: { clipboard: { writeText: async () => {} } },
     crypto: 'crypto' in opts ? opts.crypto : webcrypto,
@@ -197,7 +215,7 @@ function mount(saved, request = () => { throw Error('must not transmit credentia
   };
   const context = vm.createContext(ctxGlobals);
   vm.runInContext(fs.readFileSync(filename, 'utf8'), context);
-  return { get, local, alerts, downloads, rootStyle: document.documentElement.style._map, api: ctxGlobals.CredentialBuilder };
+  return { get, headerEl, mainEl, local, alerts, downloads, reloads: () => reloadCount, rootStyle: document.documentElement.style._map, api: ctxGlobals.CredentialBuilder };
 }
 
 test('ECDH P-256 + HKDF-SHA256 (gemini-platform-proxy-vxe1) + AES-256-GCM seals vxe1. bundle with zero plaintext leakage and exact decryption round-trip', async () => {
@@ -362,8 +380,12 @@ test('local records and exported files round-trip without server storage and kee
 
   const source = fs.readFileSync(filename, 'utf8');
   assert.ok(!/document\.cookie|XMLHttpRequest|sendBeacon|localStorage\.clear/.test(source));
-  assert.equal([...source.matchAll(/fetch\s*\(/g)].length, 1);
-  assert.match(source, /fetch\('\/credentials',\{method:'POST'/);
+  const fetchTargets = [...source.matchAll(/fetch\s*\(\s*(['"`][^'"`]+['"`])/g)].map(m => m[1].slice(1, -1)).sort();
+  assert.deepEqual(fetchTargets, ['/auth/discord/logout', '/auth/discord/rotate-pass', '/credentials']);
+  assert.equal([...source.matchAll(/fetch\s*\(/g)].length, 3);
+  assert.match(source, /fetch\('\/credentials',\{method:'POST',credentials:'same-origin'/);
+  assert.match(source, /fetch\('\/auth\/discord\/logout',\{method:'POST',credentials:'same-origin'/);
+  assert.match(source, /fetch\('\/auth\/discord\/rotate-pass',\{method:'POST',credentials:'same-origin'/);
 
   const h = mount(input);
   h.get('export').click();
@@ -961,4 +983,424 @@ test('credential-builder noticeModal starts hidden in static HTML (zero FOUC), o
   visit2.openNoticeBtn.events.click();
   assert.equal(visit2.noticeModal.hidden, false);
   assert.equal(visit2.noticeModal.className, 'notice-modal-backdrop');
+});
+
+test('Discord auth disabled keeps gate/status bar hidden and sealAccounts remains 100% backward compatible', async () => {
+  const srv = await getTestServerKeys();
+  const accounts = [{ project_id: 'proj-compat', key: 'AQ.compatKey1234' }];
+
+  // Without discordPass -> exact legacy payload { v: 1, accounts } (no dp key)
+  const tokenNoPass = await builder.sealAccounts(srv.publicKeyStr, accounts);
+  const plainNoPass = await unsealBundle(srv.keyPair, srv.rawPub, tokenNoPass);
+  assert.deepEqual(plainNoPass, { v: 1, accounts });
+  assert.equal('dp' in plainNoPass, false);
+
+  // Empty/whitespace discordPass -> also omits dp key
+  const tokenEmptyPass = await builder.sealAccounts(srv.publicKeyStr, accounts, '   ');
+  const plainEmptyPass = await unsealBundle(srv.keyPair, srv.rawPub, tokenEmptyPass);
+  assert.deepEqual(plainEmptyPass, { v: 1, accounts });
+  assert.equal('dp' in plainEmptyPass, false);
+
+  // Non-empty discordPass -> embeds dp field
+  const tokenWithPass = await builder.sealAccounts(srv.publicKeyStr, accounts, 'dp1.payload.sig');
+  const plainWithPass = await unsealBundle(srv.keyPair, srv.rawPub, tokenWithPass);
+  assert.deepEqual(plainWithPass, { v: 1, accounts, dp: 'dp1.payload.sig' });
+
+  // Disabled discord_auth on page keeps gate & status bar hidden and builder visible
+  const h = mount(sample(srv.publicKeyStr), undefined, {
+    appearance: {
+      default_server_url: 'https://example.test:54088',
+      public_key: srv.publicKeyStr,
+      discord_auth: { enabled: false, authenticated: false, verified: false },
+    },
+  });
+  assert.equal(h.get('discordGateCard').hidden, true);
+  assert.equal(h.get('discordStatusBar').hidden, true);
+  assert.equal(h.get('builder').hidden, false);
+  assert.equal(h.get('fillDiscordNicknameBtn').hidden, true);
+
+  await h.get('builder').events.submit({ preventDefault() {} });
+  const unsealed = await unsealBundle(srv.keyPair, srv.rawPub, h.get('password').value);
+  assert.equal('dp' in unsealed, false);
+});
+
+test('Discord auth gate hides #builder, maps all reason codes & custom_notice safely, handles not_configured and logout/switch', async () => {
+  const srv = await getTestServerKeys();
+  const requests = [];
+
+  // 1. Unauthenticated visitor with custom_notice (including XSS payload)
+  const hNotLogged = mount(null, undefined, {
+    appearance: {
+      default_server_url: 'https://example.test',
+      public_key: '',
+      discord_auth: {
+        enabled: true,
+        authenticated: false,
+        verified: false,
+        reason_code: 'not_logged_in',
+        reason: '',
+        custom_notice: '<script>alert(1)</script>\n请先加入社区后再验证',
+        login_url: '/auth/discord/login?return_to=%2Fcredentials',
+      },
+    },
+  });
+  assert.equal(hNotLogged.get('builder').hidden, true);
+  assert.equal(hNotLogged.get('discordStatusBar').hidden, true);
+  assert.equal(hNotLogged.get('discordGateCard').hidden, false);
+  assert.equal(hNotLogged.get('discordGatePill').textContent, '尚未登录');
+  assert.equal(hNotLogged.get('discordGateReason').hidden, true, 'not_logged_in must hide default reason box');
+  assert.equal(hNotLogged.get('discordGateReason').textContent, '');
+  assert.equal(hNotLogged.get('discordGateAccount').hidden, true);
+  assert.equal(hNotLogged.get('discordGateNotice').hidden, false);
+  assert.equal(hNotLogged.get('discordGateNotice').textContent, '<script>alert(1)</script>\n请先加入社区后再验证');
+  assert.equal(hNotLogged.get('discordGateNotice').innerHTML, '');
+  assert.equal(hNotLogged.get('discordGateLoginBtn').href, '/auth/discord/login?return_to=%2Fcredentials');
+  assert.equal(hNotLogged.get('discordGateLoginBtn').getAttribute('aria-disabled'), null);
+  assert.equal(hNotLogged.get('discordGateLoginText').textContent, '使用 Discord 登录');
+
+  // Expired reason preserves renewal button text unchanged
+  const hExpired = mount(null, undefined, {
+    appearance: {
+      default_server_url: 'https://example.test',
+      discord_auth: {
+        enabled: true,
+        authenticated: true,
+        verified: false,
+        reason_code: 'expired',
+        login_url: '/auth/discord/login?return_to=%2Fcredentials',
+      },
+    },
+  });
+  assert.equal(hExpired.get('discordGatePill').textContent, '代理密码已过期');
+  assert.equal(hExpired.get('discordGateLoginText').textContent, '使用 Discord 续期代理密码');
+
+  // Calling buildArtifacts when enabled but pass missing throws clear Chinese error
+  await assert.rejects(
+    () => hNotLogged.api.buildArtifacts({
+      server: 'https://example.test',
+      public_key: srv.publicKeyStr,
+      accounts: [{ project_id: 'p1', key: 'AQ.k1' }],
+    }),
+    /Discord/,
+  );
+
+  // 2. not_configured disables login button and blocks click
+  const hNotConf = mount(null, undefined, {
+    appearance: {
+      default_server_url: 'https://example.test',
+      public_key: '',
+      discord_auth: {
+        enabled: true,
+        authenticated: false,
+        verified: false,
+        reason_code: 'not_configured',
+        login_url: 'javascript:alert(1)',
+      },
+    },
+  });
+  assert.equal(hNotConf.get('discordGateCard').hidden, false);
+  assert.equal(hNotConf.get('discordGateLoginBtn').href, '');
+  assert.equal(hNotConf.get('discordGateLoginBtn').getAttribute('aria-disabled'), 'true');
+  assert.match(hNotConf.get('discordGateReason').textContent, /未完成|配置/);
+  assert.equal(hNotConf.get('discordGateLoginBtn').click(), true, 'disabled login link must preventDefault on click');
+
+  // 3. Authenticated but missing_role shows current account + logout/switch button calling POST /auth/discord/logout
+  const hMissingRole = mount(null, async (url, opts) => {
+    requests.push({ url, opts });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, {
+    appearance: {
+      default_server_url: 'https://example.test',
+      public_key: '',
+      discord_auth: {
+        enabled: true,
+        authenticated: true,
+        verified: false,
+        reason_code: 'missing_role',
+        reason: '缺少「正式成员」身份组',
+        login_url: '/auth/discord/login?return_to=%2Fcredentials',
+        user: {
+          id: '123456789012345678',
+          username: 'alice',
+          display_name: '社区爱丽丝',
+          avatar_url: 'https://cdn.discordapp.com/avatars/123/abc.png',
+        },
+      },
+    },
+  });
+  assert.equal(hMissingRole.get('discordGateAccount').hidden, false);
+  assert.equal(hMissingRole.get('discordGateDisplayName').textContent, '社区爱丽丝');
+  assert.equal(hMissingRole.get('discordGateUsername').textContent, '@alice');
+  assert.equal(hMissingRole.get('discordGateAvatarImg').src, 'https://cdn.discordapp.com/avatars/123/abc.png');
+  assert.equal(hMissingRole.get('discordGatePill').textContent, '不符合身份要求');
+  assert.equal(hMissingRole.get('discordGateReason').hidden, false);
+  assert.equal(hMissingRole.get('discordGateReason').textContent, '不符合身份要求');
+
+  // Avatar error gracefully falls back to initial badge via JS event listener
+  hMissingRole.get('discordGateAvatarImg').events.error();
+  assert.equal(hMissingRole.get('discordGateAvatarImg').hidden, true);
+  assert.equal(hMissingRole.get('discordGateAvatarFallback').hidden, false);
+  assert.equal(hMissingRole.get('discordGateAvatarFallback').textContent, '社');
+
+  await hMissingRole.get('discordGateLogoutBtn').click();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/auth/discord/logout');
+  assert.equal(requests[0].opts.method, 'POST');
+  assert.equal(requests[0].opts.credentials, 'same-origin');
+  assert.equal(hMissingRole.reloads(), 1);
+});
+
+test('Discord auth verified status bar seals dp pass, never leaks pass to draft/export, supports rotate-pass confirmation & nickname autofill', async () => {
+  const srv = await getTestServerKeys();
+  const requests = [];
+  const initialPass = 'dp1.eyJ1IjoiMTIzIiwidiI6MX0.sig1';
+  const rotatedPass = 'dp1.eyJ1IjoiMTIzIiwidiI6Mn0.sig2';
+  const longDiscordName = '社区超级无敌可爱爱丽丝一二三四五六七八九十甲乙丙丁戊己庚辛壬癸超过三十二字';
+  assert.ok(Array.from(longDiscordName).length > 32);
+
+  const h = mount(sample(srv.publicKeyStr), async (url, opts) => {
+    requests.push({ url, opts });
+    if (url === '/auth/discord/rotate-pass') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ pass: rotatedPass, token_version: 2, pass_issued_at: 1700050000, expires_at: 0 }),
+      };
+    }
+    if (url === '/auth/discord/logout') {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (url === '/credentials') {
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            let sent = false;
+            return {
+              async read() {
+                if (sent) return { done: true, value: undefined };
+                sent = true;
+                return { done: false, value: new TextEncoder().encode('{"ok":true}\n') };
+              },
+              async cancel() {},
+            };
+          },
+        },
+      };
+    }
+    throw Error('unexpected fetch: ' + url);
+  }, {
+    appearance: {
+      default_server_url: 'https://example.test:54088',
+      public_key: srv.publicKeyStr,
+      nickname_binding_enabled: true,
+      discord_auth: {
+        enabled: true,
+        authenticated: true,
+        verified: true,
+        login_url: '/auth/discord/login?return_to=%2Fcredentials',
+        require_on_nickname_binding: true,
+        pass: initialPass,
+        user: {
+          id: '123456789012345678',
+          username: 'alice',
+          global_name: 'Alice',
+          guild_nick: '社区爱丽丝',
+          display_name: longDiscordName,
+          avatar_url: 'https://cdn.discordapp.com/avatars/123/abc.png',
+          verified_at: 1700000000,
+          pass_issued_at: 1700000000,
+          expires_at: 1702592000,
+          token_version: 1,
+        },
+      },
+    },
+  });
+
+  // Status bar renders user identity, expiry date, renew inline button and rotate-pass button near generate
+  assert.equal(h.get('discordGateCard').hidden, true);
+  assert.equal(h.get('builder').hidden, false);
+  assert.equal(h.get('discordStatusBar').hidden, false);
+  assert.equal(h.get('discordRotatePassBtn').hidden, false);
+  assert.equal(h.get('discordDisplayName').textContent, longDiscordName);
+  assert.equal(h.get('discordUsername').textContent, '@alice');
+  assert.match(h.get('discordExpiry').textContent, /^代理密码有效期至 \d{4}-\d{2}-\d{2} \d{2}:\d{2}（UTC\+8）$/);
+  assert.equal(h.get('discordRenewBtn').href, '/auth/discord/login?return_to=%2Fcredentials');
+  assert.match(h.get('rotatePassIssuedInfo').textContent, /^当前的代理密码起效于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}（UTC\+8）$/);
+
+  // 1. Submitting form embeds initialPass into encrypted vxe1. payload without leaking to localStorage or exported JSON
+  await h.get('builder').events.submit({ preventDefault() {} });
+  assert.ok(h.get('password').value.startsWith('vxe1.'));
+  const unsealed1 = await unsealBundle(srv.keyPair, srv.rawPub, h.get('password').value);
+  assert.equal(unsealed1.dp, initialPass);
+
+  const savedRaw = h.local.getItem(builder.STORAGE_KEY);
+  assert.ok(savedRaw && !savedRaw.includes(initialPass) && !savedRaw.includes('discord_pass'));
+  const exportedStr = builder.exportDraft({ ...sample(srv.publicKeyStr), discord_pass: initialPass });
+  assert.ok(!exportedStr.includes(initialPass) && !exportedStr.includes('discord_pass'));
+
+  // 2. Rotate-pass opens confirmation dialog; cancel keeps old output untouched
+  h.get('discordRotatePassBtn').click();
+  assert.equal(h.get('rotatePassDialog').open, true);
+  h.get('rotatePassCancel').click();
+  assert.equal(h.get('rotatePassDialog').open, false);
+  assert.equal(requests.length, 0);
+  assert.ok(h.get('password').value.startsWith('vxe1.'));
+
+  // 3. Confirming rotate-pass calls POST /auth/discord/rotate-pass, clears old outputs, updates version/expiry/pass
+  h.get('discordRotatePassBtn').click();
+  await h.get('rotatePassConfirm').click();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/auth/discord/rotate-pass');
+  assert.equal(requests[0].opts.method, 'POST');
+  assert.equal(requests[0].opts.credentials, 'same-origin');
+  assert.equal(h.get('rotatePassDialog').open, false);
+  assert.equal(h.get('password').value, '');
+  assert.equal(h.get('proxyURL').value, '');
+  assert.equal(h.get('copyPassword').disabled, true);
+  assert.equal(h.get('copyURL').disabled, true);
+  assert.equal(h.get('discordExpiry').textContent, '代理密码长期有效');
+  assert.match(h.get('rotatePassIssuedInfo').textContent, /^当前的代理密码起效于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}（UTC\+8）$/);
+  assert.match(h.get('discordStatusNotice').textContent, /重新点击「生成接入配置」/);
+
+  // 4. Regenerating bundle now seals the rotatedPass
+  await h.get('builder').events.submit({ preventDefault() {} });
+  const unsealed2 = await unsealBundle(srv.keyPair, srv.rawPub, h.get('password').value);
+  assert.equal(unsealed2.dp, rotatedPass);
+
+  // 5. Nickname modal shows one-click Discord display_name autofill truncated to 32 runes and sends same-origin + rotatedPass
+  const nickOpen = h.get('accounts').children[0].querySelector('.nickname-open');
+  nickOpen.click();
+  assert.equal(h.get('fillDiscordNicknameBtn').hidden, false);
+  assert.equal(h.get('nicknameInput').value, '');
+  h.get('fillDiscordNicknameBtn').click();
+  assert.equal(Array.from(h.get('nicknameInput').value).length, 32);
+  assert.equal(h.get('nicknameInput').value, Array.from(longDiscordName).slice(0, 32).join(''));
+
+  await h.get('nicknameVerify').click();
+  const nickReq = requests.find(r => r.url === '/credentials');
+  assert.ok(nickReq, 'must submit POST /credentials');
+  assert.equal(nickReq.opts.credentials, 'same-origin');
+  const nickPayload = JSON.parse(nickReq.opts.body);
+  assert.equal(nickPayload.nickname, Array.from(longDiscordName).slice(0, 32).join(''));
+  const nickUnsealed = await unsealBundle(srv.keyPair, srv.rawPub, nickPayload.bundle);
+  assert.equal(nickUnsealed.dp, rotatedPass);
+
+  // 6. Logout button calls POST /auth/discord/logout and triggers reload
+  await h.get('discordLogoutBtn').click();
+  const logoutReq = requests.find(r => r.url === '/auth/discord/logout');
+  assert.ok(logoutReq);
+  assert.equal(logoutReq.opts.credentials, 'same-origin');
+  assert.equal(h.reloads(), 1);
+
+  // 7. CSP static hygiene audit on credential-builder.html
+  const html = fs.readFileSync(path.join(__dirname, '../internal/infra/admin/assets/credential-builder.html'), 'utf8');
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'HTML must not contain inline event handlers under strict CSP');
+  assert.doesNotMatch(html, /<form[^>]*\saction=/i, 'HTML must not set form action under form-action none CSP');
+  assert.ok(html.includes('id="discordGateCard"'));
+  assert.ok(html.includes('<span id="discordGatePill" class="discord-gate-pill">尚未登录</span>'));
+  assert.ok(html.includes('<h2 id="discordGateTitle">需要 Discord 登录验证</h2>'));
+  assert.ok(html.includes('<span id="discordGateLoginText">使用 Discord 登录</span>'));
+  assert.ok(html.includes('id="discordStatusBar"'));
+  assert.ok(html.includes('id="rotatePassDialog"'));
+  assert.ok(html.includes('id="fillDiscordNicknameBtn"'));
+});
+
+test('credential page hides .public-header and centers <main> when gate active and show_header_when_unauthenticated is false', async () => {
+  const srv = await getTestServerKeys();
+
+  // 1. Unverified + show_header_when_unauthenticated=false -> header hidden, main centered
+  const hHidden = mount(null, undefined, {
+    appearance: {
+      default_server_url: 'https://example.test',
+      discord_auth: {
+        enabled: true,
+        authenticated: false,
+        verified: false,
+        show_header_when_unauthenticated: false,
+        reason_code: 'not_logged_in',
+        login_url: '/auth/discord/login?return_to=%2Fcredentials',
+      },
+    },
+  });
+  assert.equal(hHidden.headerEl.hidden, true);
+  assert.equal(hHidden.mainEl.classList.contains('discord-gate-centered'), true);
+
+  // 2. Unverified + show_header_when_unauthenticated=true (default) -> header visible, not centered
+  const hVisible = mount(null, undefined, {
+    appearance: {
+      default_server_url: 'https://example.test',
+      discord_auth: {
+        enabled: true,
+        authenticated: false,
+        verified: false,
+        reason_code: 'not_logged_in',
+      },
+    },
+  });
+  assert.equal(hVisible.headerEl.hidden, false);
+  assert.equal(hVisible.mainEl.classList.contains('discord-gate-centered'), false);
+
+  // 3. Verified with show_header_when_unauthenticated=false -> restores header; 401 rotate-pass re-hides & centers
+  const hVerified = mount(sample(srv.publicKeyStr), async (url) => {
+    if (url === '/auth/discord/rotate-pass') {
+      return {
+        ok: false,
+        status: 401,
+        json: async () => ({ error: { code: 'discord_auth_required', reason_code: 'session_expired', message: '会话已过期' } }),
+      };
+    }
+    throw Error('unexpected fetch: ' + url);
+  }, {
+    appearance: {
+      default_server_url: 'https://example.test:54088',
+      public_key: srv.publicKeyStr,
+      discord_auth: {
+        enabled: true,
+        authenticated: true,
+        verified: true,
+        show_header_when_unauthenticated: false,
+        pass: 'dp1.valid.sig',
+        user: { id: '123', username: 'alice', display_name: 'Alice' },
+      },
+    },
+  });
+  assert.equal(hVerified.headerEl.hidden, false);
+  assert.equal(hVerified.mainEl.classList.contains('discord-gate-centered'), false);
+
+  hVerified.get('discordRotatePassBtn').click();
+  await hVerified.get('rotatePassConfirm').click();
+  assert.equal(hVerified.get('discordGateCard').hidden, false);
+  assert.equal(hVerified.headerEl.hidden, true);
+  assert.equal(hVerified.mainEl.classList.contains('discord-gate-centered'), true);
+});
+
+test('credential page formats Discord pass issued_at and expires_at using server-configured timezone & label', async () => {
+  const srv = await getTestServerKeys();
+  const issuedSec = Math.floor(Date.UTC(2026, 0, 15, 17, 30, 0) / 1000);  // 2026-01-15 12:30 EST (UTC-5)
+  const expiresSec = Math.floor(Date.UTC(2026, 0, 22, 17, 45, 0) / 1000); // 2026-01-22 12:45 EST (UTC-5)
+  const h = mount(sample(srv.publicKeyStr), undefined, {
+    appearance: {
+      default_server_url: 'https://example.test:54088',
+      public_key: srv.publicKeyStr,
+      timezone: 'America/New_York',
+      timezone_label: 'UTC-5',
+      discord_auth: {
+        enabled: true,
+        authenticated: true,
+        verified: true,
+        pass: 'dp1.valid.sig',
+        user: {
+          id: '123',
+          username: 'nyuser',
+          display_name: 'NY User',
+          pass_issued_at: issuedSec,
+          expires_at: expiresSec,
+        },
+      },
+    },
+  });
+  assert.equal(h.get('discordExpiry').textContent, '代理密码有效期至 2026-01-22 12:45（UTC-5）');
+  assert.equal(h.get('rotatePassIssuedInfo').textContent, '当前的代理密码起效于 2026-01-15 12:30（UTC-5）');
 });

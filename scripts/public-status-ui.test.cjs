@@ -482,7 +482,7 @@ test('personal card reads local draft project ids without keys, supports manual 
   assert.ok(!ranksHtml.includes(oldRankText),'unexpected old rank copy '+oldRankText);
  }
  const metricsHtml=get('personalMetrics').innerHTML;
- for(const label of ['请求次数','成功','失败（含取消）','成功率','累计输入token','累计输出token','累计缓存token','累计花费','平均首包耗时','平均TTFT','平均总耗时','平均TPS']){
+ for(const label of ['请求次数','成功','失败（含取消）','成功率（含取消）','累计输入token','累计输出token','累计缓存token','累计花费','平均首包耗时','平均TTFT','平均总耗时','平均TPS']){
   assert.ok(metricsHtml.includes(`<span>${label}</span>`),'missing metric '+label);
  }
  for(const removed of ['服务PVP人次','平均PVP时长','其中抗截断','最快 ','长解码续传','思考 Token','累计 429','请求总数','估算花费','平均总首字','平均尝试首字','加权平均 TPS']){
@@ -565,7 +565,7 @@ test('personal card reads local draft project ids without keys, supports manual 
  await settle();await settle();
  get('pRangeYesterday').events.click();
  await settle();await settle();
- assert.equal(get('personalPeriod').textContent,'上一完整统计日（前一日早 8 点至今日早 8 点）');
+ assert.equal(get('personalPeriod').textContent,'上一完整统计日（UTC+8 前一日早 8 点至今日早 8 点）');
 
  // Keyboard navigation order across all 5 personal range tabs: today -> yesterday -> 7d -> 30d -> all
  let focusedId='';
@@ -1060,9 +1060,9 @@ test('load card renders 72h UTC+8 hourly success strip with exact thresholds, gu
 
  assert.equal(h.get('loadHourly').hidden,false);
  const out=h.get('loadHourly').innerHTML;
- // Updated title with UTC+8 and removed verbose copy/counts
- assert.ok(out.includes('<strong>近72小时每小时成功率 · UTC+8</strong>'));
- for(const removed of ['每格 1 小时','总成功率','含取消','成功 13','/ 共 ','(5/5)','title=']){
+ // Updated title with UTC+8 and include-canceled scope label, while keeping concise copy
+ assert.ok(out.includes('<strong>近72小时每小时成功率（含取消） · UTC+8</strong>'));
+ for(const removed of ['每格 1 小时','总成功率','成功 13','/ 共 ','(5/5)','title=']){
   assert.ok(!out.includes(removed),'unexpected verbose text: '+removed);
  }
  // Floating readout lives inside .load-hourly-plot directly above bars and starts hidden
@@ -1082,7 +1082,7 @@ test('load card renders 72h UTC+8 hourly success strip with exact thresholds, gu
  assert.ok(out.includes('tone-high" style="--bar-h:75%"'));
  assert.ok(out.includes('tone-low is-zero" style="--bar-h:0%"'));
  // Current hour rate sits in top-right header (after title, before chart/plot), without raw counts; 48h/24h axis labels carry calibrated classes
- const headPos=out.indexOf('load-hourly-head'),titlePos=out.indexOf('<strong>近72小时每小时成功率 · UTC+8</strong>'),curPos=out.indexOf('class="load-hourly-current"'),chartPos=out.indexOf('load-hourly-chart'),axisPos=out.indexOf('load-hourly-axis'),footPos=out.indexOf('load-hourly-foot');
+ const headPos=out.indexOf('load-hourly-head'),titlePos=out.indexOf('<strong>近72小时每小时成功率（含取消） · UTC+8</strong>'),curPos=out.indexOf('class="load-hourly-current"'),chartPos=out.indexOf('load-hourly-chart'),axisPos=out.indexOf('load-hourly-axis'),footPos=out.indexOf('load-hourly-foot');
  assert.ok(headPos>=0 && titlePos>headPos && curPos>titlePos && chartPos>curPos && axisPos>chartPos && footPos>axisPos);
  assert.ok(out.includes('当前小时成功率 <b class="hourly-val tone-high">100.00%</b>'));
  assert.ok(out.includes('<span class="axis-mid axis-48h">48h 前</span><span class="axis-mid axis-24h">24h 前</span>'));
@@ -1535,4 +1535,1044 @@ test('load card third metric switches between available_nodes (proxy) and 服务
  assert.ok(copied[0].includes('联网搜索：是'));
  assert.ok(copied[0].includes('优先路由头：否'));
  assert.ok(copied[0].includes('缓存命中率：75.0%'));
+});
+
+test('Plan B delta polling merges active upserts/removed/order, advances local timers accurately, handles summary_unchanged, 304, paging reset and boot_id switch',async()=>{
+ const assets=path.join(__dirname,'../internal/infra/admin/assets');
+ const els=new Map(),timers=new Map(),liveAgeCells=[];
+ let nextTimer=0,clock=100000;
+ const reqLog=[];
+ const get=id=>{
+  if(!els.has(id)){
+   els.set(id,{
+    id,value:id==='historyLimit'?'20':'',textContent:'',className:'',hidden:false,disabled:false,writes:0,attrs:{},events:{},
+    addEventListener(n,f){(this.events[n]=this.events[n]||[]).push(f);},
+    setAttribute(k,v){this.attrs[k]=v;},
+    set innerHTML(v){this.html=v;this.writes++;},
+    get innerHTML(){return this.html||'';}
+   });
+  }
+  return els.get(id);
+ };
+ const activeCols=[
+  {id:'model',label:'模型',kind:'text'},
+  {id:'state',label:'状态',kind:'text'},
+  {id:'elapsed_ms',label:'总时间',kind:'duration'},
+  {id:'current_wait_ms',label:'排队时间',kind:'waiting'},
+  {id:'brewing_ms',label:'思考酝酿耗时',kind:'duration'},
+  {id:'retry_wait_ms',label:'重试等待耗时',kind:'duration'},
+  {id:'output_tokens',label:'输出Token',kind:'number'},
+ ];
+ const historyCols=[{id:'request_id',label:'请求ID',kind:'text'},{id:'result',label:'结果',kind:'text'}];
+ let responder=null;
+ class ClockDate extends Date{constructor(...a){super(...(a.length?a:[clock]));}static now(){return clock;}}
+ const ctx=vm.createContext({
+  document:{
+   hasFocus:()=>true,hidden:false,getElementById:get,
+   querySelectorAll:sel=>sel==='[data-active-age]'?liveAgeCells:[],
+   addEventListener(){}
+  },
+  window:{addEventListener(){}},
+  Date:ClockDate,
+  AbortController,
+  setTimeout:(fn,d)=>{timers.set(++nextTimer,{fn,at:clock+d});return nextTimer;},
+  clearTimeout:id=>timers.delete(id),
+  fetch:async(url,opts)=>{
+   reqLog.push({url,cache:opts?.cache,headers:{...(opts?.headers||{})}});
+   assert.equal(opts.credentials,'omit');
+   assert.equal(opts.cache,'no-cache');
+   return responder(url,opts);
+  }
+ });
+ const tick=async(n=1)=>{
+  for(let i=0;i<n;i++){
+   const [id,item]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
+   timers.delete(id);
+   clock=item.at;
+   item.fn();
+   await settle();await settle();
+  }
+ };
+ const mkResp=(body,status=200,etag='')=>({
+  ok:status>=200&&status<300,
+  status,
+  headers:{get:k=>k.toLowerCase()==='etag'?etag:null},
+  json:async()=>body
+ });
+
+ // 1. 首次全量下发：包含 4 种状态行（不勾选 id 列，仅凭 _k 识别）与 boot_id / summary_rev / active_rev
+ responder=()=>mkResp({
+  boot_id:'bootaaaa11112222',summary_rev:10,active_rev:20,updated_at:100000,
+  history_available:true,available_nodes:8,active_count:3,output_count:2,
+  run:{since:1,requests:5,success:4,errors:1,canceled:0},
+  run_today:{since:1,requests:5,success:4,errors:1,canceled:0},
+  policy:{enabled:true,version:'v1',retry_interval_seconds:3,switch_after_429:4},
+  leaderboard:{winners:[{username:'u1',success:4,most_used_model:'gemini-4-argon'}]},
+  active_columns:activeCols,
+  active:[
+   {_k:'k_pvp',model:'m-pvp',state:'PVP中 (ง •̀_•́)ง',elapsed_ms:2000,current_wait_ms:500,brewing_ms:null,retry_wait_ms:300,output_tokens:0},
+   {_k:'k_brew',model:'m-brew',state:'酝酿中 (･ω･?)',elapsed_ms:4000,current_wait_ms:null,brewing_ms:1000,retry_wait_ms:400,output_tokens:0},
+   {_k:'k_out',model:'m-out',state:'输出中 (ﾉ>ω<)ﾉ',elapsed_ms:6000,current_wait_ms:200,brewing_ms:1500,retry_wait_ms:500,output_tokens:30},
+   {_k:'k_done',model:'m-done',state:'成功结束 (๑•̀ㅂ•́)و',elapsed_ms:9000,current_wait_ms:null,brewing_ms:1200,retry_wait_ms:600,output_tokens:80},
+  ],
+  history_columns:historyCols,
+  history:[{request_id:'h-p1',result:'成功'}],
+  history_total:40,history_page:1,history_limit:20,
+ },200,'W/"etag-full-1"');
+
+ vm.runInContext(fs.readFileSync(path.join(assets,'public-status.js'),'utf8'),ctx);
+ await settle();await settle();
+ assert.equal(reqLog[0].url,'/status/data');
+ assert.ok(get('active').innerHTML.includes('m-pvp'));
+ assert.ok(get('history').innerHTML.includes('h-p1'));
+
+ // 准备模拟 [data-active-age] 单元格，验证本地推进 1000ms 时不重建表格 DOM 且规则 100% 匹配后端
+ const cells={};
+ for(let rowIdx=0;rowIdx<4;rowIdx++){
+  for(const field of ['elapsed_ms','current_wait_ms','brewing_ms','retry_wait_ms']){
+   const c={dataset:{activeAge:String(rowIdx),liveField:field},textContent:'',attrs:{},setAttribute(k,v){this.attrs[k]=v;}};
+   cells[`${rowIdx}:${field}`]=c;
+   liveAgeCells.push(c);
+  }
+ }
+
+ // 2. 第 2 秒 1s delta（空 upserts）：按 dt=1000 本地推进纯计时字段，retry_wait_ms 与已结束行冻结，输出中行不推进 current_wait_ms/brewing_ms
+ const activeWritesBeforeTick=get('active').writes;
+ responder=(url)=>{
+  assert.equal(url,'/status/data?part=active&boot=bootaaaa11112222&arev=20');
+  return mkResp({
+   delta:true,boot_id:'bootaaaa11112222',active_rev:20,updated_at:101000,
+   active_count:3,output_count:2,upserts:[],removed:[]
+  },200,'W/"etag-act-20"');
+ };
+ await tick(1);
+ assert.equal(get('active').writes,activeWritesBeforeTick,'clock-only delta must update cells in place without full table rewrite');
+ // Row 0 (PVP中): elapsed 2->3s, current_wait 0.5->1.5s, brewing -, retry_wait 0.30s unchanged
+ assert.equal(cells['0:elapsed_ms'].textContent,'3.00s');
+ assert.equal(cells['0:current_wait_ms'].textContent,'1.50s');
+ assert.equal(cells['0:brewing_ms'].textContent,'-');
+ assert.equal(cells['0:retry_wait_ms'].textContent,'0.30s');
+ // Row 1 (酝酿中): elapsed 4->5s, brewing 1->2s, retry_wait 0.40s unchanged
+ assert.equal(cells['1:elapsed_ms'].textContent,'5.00s');
+ assert.equal(cells['1:brewing_ms'].textContent,'2.00s');
+ assert.equal(cells['1:retry_wait_ms'].textContent,'0.40s');
+ // Row 2 (输出中): elapsed 6->7s, current_wait 0.20s unchanged, brewing 1.50s unchanged, retry_wait 0.50s unchanged
+ assert.equal(cells['2:elapsed_ms'].textContent,'7.00s');
+ assert.equal(cells['2:current_wait_ms'].textContent,'0.20s');
+ assert.equal(cells['2:brewing_ms'].textContent,'1.50s');
+ assert.equal(cells['2:retry_wait_ms'].textContent,'0.50s');
+ // Row 3 (成功结束): 全部冻结不动
+ assert.equal(cells['3:elapsed_ms'].textContent,'9.00s');
+ assert.equal(cells['3:brewing_ms'].textContent,'1.20s');
+ assert.equal(cells['3:retry_wait_ms'].textContent,'0.60s');
+
+ // 3. 第 3 秒 1s delta 返回 304 Not Modified：验证携带 If-None-Match，不报错，更新时间显示，跳过重渲染
+ const activeWritesBefore304=get('active').writes;
+ responder=(url,opts)=>{
+  assert.equal(url,'/status/data?part=active&boot=bootaaaa11112222&arev=20');
+  assert.equal(opts.headers['If-None-Match'],'W/"etag-act-20"');
+  return mkResp(null,304,'W/"etag-act-20"');
+ };
+ await tick(1);
+ assert.equal(get('message').textContent,'');
+ assert.ok(get('updated').textContent.startsWith('更新于 '));
+ assert.equal(get('active').writes,activeWritesBefore304);
+
+ // 4. 第 4 秒 1s delta：合并 upserts（校准 k_out + 新增 k_new）、移除 k_done、并按 order 重排
+ responder=(url)=>{
+  assert.equal(url,'/status/data?part=active&boot=bootaaaa11112222&arev=20');
+  return mkResp({
+   delta:true,boot_id:'bootaaaa11112222',active_rev:21,updated_at:103000,
+   active_count:3,output_count:2,
+   upserts:[
+    {_k:'k_out',model:'m-out',state:'输出中 (ﾉ>ω<)ﾉ',elapsed_ms:9100,current_wait_ms:null,brewing_ms:1500,retry_wait_ms:500,output_tokens:99},
+    {_k:'k_new',model:'m-new',state:'准备请求 (･ω･)ﾉ',elapsed_ms:100,current_wait_ms:100,brewing_ms:null,retry_wait_ms:null,output_tokens:0},
+   ],
+   removed:['k_done'],
+   order:['k_new','k_out','k_pvp','k_brew']
+  },200,'W/"etag-act-21"');
+ };
+ await tick(1);
+ const htmlAfterDelta=get('active').innerHTML;
+ assert.ok(htmlAfterDelta.includes('m-new'));
+ assert.ok(!htmlAfterDelta.includes('m-done'));
+ assert.ok(htmlAfterDelta.includes('99'));
+ // k_out 使用服务端精确校准值 9.10s（而非再叠加 dt），k_pvp 从 3.00s + dt(2000ms) 推进到 5.00s
+ assert.ok(htmlAfterDelta.includes('9.10s'));
+ assert.ok(htmlAfterDelta.includes('5.00s'));
+ assert.ok(htmlAfterDelta.indexOf('m-new')<htmlAfterDelta.indexOf('m-out'));
+ assert.ok(htmlAfterDelta.indexOf('m-out')<htmlAfterDelta.indexOf('m-pvp'));
+
+ // 5. 第 5 秒 active、第 6 秒 5s full 轮询：带 boot + srev + arev，命中 summary_unchanged=true 复用慢变块并刷新实时 run/available_nodes
+ responder=()=>mkResp({delta:true,boot_id:'bootaaaa11112222',active_rev:21,updated_at:104000,active_count:3,output_count:2,upserts:[],removed:[]},200,'W/"etag-act-21b"');
+ await tick(1);
+ const histWritesBeforeSU=get('history').writes;
+ responder=(url)=>{
+  assert.equal(url,'/status/data?boot=bootaaaa11112222&srev=10&arev=21');
+  return mkResp({
+   summary_unchanged:true,delta:true,
+   boot_id:'bootaaaa11112222',summary_rev:10,active_rev:21,updated_at:105000,
+   run:{since:1,requests:9,success:8,errors:1,canceled:0},
+   available_nodes:12,active_count:3,output_count:2,
+   upserts:[],removed:[]
+  },200,'W/"etag-su-1"');
+ };
+ await tick(1);
+ assert.equal(get('history').writes,histWritesBeforeSU,'summary_unchanged must preserve cached history without redundant rewrite');
+ assert.ok(get('history').innerHTML.includes('h-p1'));
+ assert.ok(get('policy').innerHTML.includes('v1'));
+ assert.ok(get('load').innerHTML.includes('12'));
+ assert.ok(get('run').innerHTML.includes('9'));
+
+ // 6. 翻页（点击下一页）必须重置 summaryRev=0（URL 不带 srev），立即拉取第 2 页完整数据
+ responder=(url)=>{
+  assert.equal(url,'/status/data?page=2&limit=20&boot=bootaaaa11112222&arev=21');
+  return mkResp({
+   boot_id:'bootaaaa11112222',summary_rev:11,active_rev:21,updated_at:105100,
+   history_available:true,available_nodes:12,active_count:3,output_count:2,
+   run:{since:1,requests:9,success:8,errors:1,canceled:0},
+   run_today:{since:1,requests:9,success:8,errors:1,canceled:0},
+   policy:{enabled:true,version:'v1',retry_interval_seconds:3,switch_after_429:4},
+   delta:true,upserts:[],removed:[],
+   history_columns:historyCols,
+   history:[{request_id:'h-p2',result:'成功'}],
+   history_total:40,history_page:2,history_limit:20,
+  },200,'W/"etag-p2"');
+ };
+ get('historyNext').events.click[0]();
+ await settle();await settle();
+ assert.ok(get('history').innerHTML.includes('h-p2'));
+
+ // 7. 暂停后手动恢复刷新也必须重置 summaryRev=0（不带 srev）
+ get('pause').events.click[0]();
+ responder=(url)=>{
+  assert.ok(!url.includes('srev='),'manual resume must reset summaryRev=0 to fetch full target page');
+  return mkResp({
+   boot_id:'bootaaaa11112222',summary_rev:11,active_rev:21,updated_at:105200,
+   history_available:true,available_nodes:12,active_count:3,output_count:2,
+   run:{since:1,requests:9,success:8,errors:1,canceled:0},
+   policy:{enabled:true,version:'v1',retry_interval_seconds:3,switch_after_429:4},
+   delta:true,upserts:[],removed:[],
+   history_columns:historyCols,
+   history:[{request_id:'h-p2',result:'成功'}],
+   history_total:40,history_page:2,history_limit:20,
+  },200,'W/"etag-p2-resumed"');
+ };
+ get('pause').events.click[0]();
+ await settle();await settle();
+
+ // 8. 蓝绿切槽/重启导致 boot_id 变化：后端回退 full_active=true，前端清空旧行重建并切换新 boot_id，同时下一次立即拉全量同步新槽位
+ responder=(url)=>{
+  assert.ok(url.includes('boot=bootaaaa11112222'));
+  return mkResp({
+   full_active:true,boot_id:'bootbbbb99998888',active_rev:1,updated_at:106200,
+   active_count:1,output_count:0,
+   active_columns:activeCols,
+   active:[{_k:'k_green',model:'m-green-slot',state:'PVP中 (ง •̀_•́)ง',elapsed_ms:500,current_wait_ms:500,brewing_ms:null,retry_wait_ms:null,output_tokens:0}],
+   winners:[]
+  },200,'W/"etag-green-1"');
+ };
+ await tick(1);
+ assert.ok(get('active').innerHTML.includes('m-green-slot'));
+ assert.ok(!get('active').innerHTML.includes('m-pvp'));
+ assert.ok(!get('active').innerHTML.includes('m-new'));
+
+ // 切槽后下一次轮询应自动转为全量拉取新槽位汇总，且携带新 boot_id 与新 arev=1（不携带旧 srev）
+ responder=(url)=>{
+  assert.equal(url,'/status/data?page=2&limit=20&boot=bootbbbb99998888&arev=1');
+  return mkResp({
+   boot_id:'bootbbbb99998888',summary_rev:1,active_rev:1,updated_at:107200,
+   history_available:true,available_nodes:9,active_count:1,output_count:0,
+   run:{since:1,requests:1,success:1,errors:0,canceled:0},
+   policy:{enabled:true,version:'v2-green',retry_interval_seconds:3,switch_after_429:4},
+   delta:true,upserts:[],removed:[],
+   history_columns:historyCols,
+   history:[{request_id:'h-green',result:'成功'}],
+   history_total:1,history_page:1,history_limit:20,
+  },200,'W/"etag-green-full"');
+ };
+ await tick(1);
+ assert.ok(get('policy').innerHTML.includes('v2-green'));
+ assert.ok(get('history').innerHTML.includes('h-green'));
+});
+
+test('status page Discord gate blocks polling when required & unverified, shows optional badge when verified, and stops polling on runtime 401 discord_auth_required',async()=>{
+ const assets=path.join(__dirname,'../internal/infra/admin/assets');
+ const statusHtml=fs.readFileSync(path.join(assets,'public-status.html'),'utf8');
+ const statusCss=fs.readFileSync(path.join(assets,'public-status.css'),'utf8');
+
+ // Static HTML & CSP compliance checks
+ assert.ok(statusHtml.includes('<script id="publicStatusGate" type="application/json">{{PUBLIC_STATUS_GATE}}</script>'));
+ assert.ok(statusHtml.includes('id="discordGateCard"'));
+ assert.ok(statusHtml.includes('id="statusDiscordBadge"'));
+ assert.ok(statusHtml.includes('id="statusContent"'));
+ assert.ok(statusHtml.includes('<span id="discordGatePill" class="discord-gate-pill">尚未登录</span>'));
+ assert.ok(statusHtml.includes('<h2 id="discordGateTitle">需要 Discord 登录验证</h2>'));
+ assert.ok(statusHtml.includes('<span id="discordGateLoginText">使用 Discord 登录</span>'));
+ assert.doesNotMatch(statusHtml,/\son[a-z]+\s*=/i,'public-status.html must have zero inline event handlers');
+ assert.equal((statusCss.match(/!important/gi)||[]).length,0,'public-status.css must still contain zero !important');
+
+ function mountStatusWithGate(gateObj,responder,opts={}){
+  const els=new Map(),timers=new Map(),docListeners={},winListeners={},reqLog=[];
+  let nextTimer=0,clock=20000,reloadCount=0;
+  const store=new Map(opts.store||[]);
+  const get=id=>{
+   if(!els.has(id)){
+    const el={
+     id,value:id==='personalHistoryLimit'?'10':id==='historyLimit'?'20':'',
+     textContent:'',className:'',hidden:id==='noticeModal'||id==='discordGateCard'||id==='statusDiscordBadge',
+     disabled:false,href:'',src:'',attrs:{},dataset:{},events:{},
+     classList:{add(){},remove(){}},
+     addEventListener(n,f){(this.events[n]=this.events[n]||[]).push(f);},
+     setAttribute(k,v){this.attrs[k]=String(v);if(k==='href')this.href=String(v);},
+     getAttribute(k){return k in this.attrs?this.attrs[k]:null;},
+     removeAttribute(k){delete this.attrs[k];if(k==='href')this.href='';if(k==='src')this.src='';},
+     set innerHTML(v){this.html=v;},
+     get innerHTML(){return this.html||'';}
+    };
+    els.set(id,el);
+   }
+   return els.get(id);
+  };
+  if(gateObj!==undefined){
+   get('publicStatusGate').textContent=typeof gateObj==='string'?gateObj:JSON.stringify(gateObj);
+  }
+  const ctx=vm.createContext({
+   document:{
+    hasFocus:()=>true,hidden:false,getElementById:get,querySelectorAll:()=>[],
+    addEventListener:(n,f)=>{(docListeners[n]=docListeners[n]||[]).push(f);}
+   },
+   window:{
+    location:{origin:'https://status.example.test',reload:()=>{reloadCount++;}},
+    localStorage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)},
+    addEventListener:(n,f)=>{(winListeners[n]=winListeners[n]||[]).push(f);}
+   },
+   Date:Object.assign(function(...a){return new Date(...(a.length?a:[clock]));},{now:()=>clock}),
+   AbortController,
+   setTimeout:(fn,delay)=>{timers.set(++nextTimer,{fn,at:clock+delay});return nextTimer;},
+   clearTimeout:id=>timers.delete(id),
+   fetch:async(url,fetchOpts)=>{
+    reqLog.push({url,opts:fetchOpts});
+    return responder(url,fetchOpts);
+   }
+  });
+  vm.runInContext(fs.readFileSync(path.join(assets,'public-status.js'),'utf8'),ctx);
+  return {
+   get,timers,reqLog,reloads:()=>reloadCount,
+   triggerFocus:()=>{for(const f of winListeners.focus||[])f();},
+   triggerPageshow:()=>{for(const f of winListeners.pageshow||[])f();},
+   tick:async()=>{
+    const [id,item]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
+    timers.delete(id);clock=item.at;item.fn();
+    await settle();await settle();
+   }
+  };
+ }
+
+ // 1. required=true && verified=false -> blocks polling & personal fetch, shows gate card, keeps notice button usable
+ const hBlocked=mountStatusWithGate(
+  {
+   enabled:true,required:true,authenticated:true,verified:false,
+   reason_code:'not_in_guild',reason:'',custom_notice:'<b>社区提示</b> 请先加群',
+   credential_notice:'<自定义公告>\n欢迎访问 https://arena.example.test/guide 查看接入说明',
+   login_url:'/auth/discord/login?return_to=%2Fstatus',
+   user:{id:'100',username:'bob',display_name:'社区小蓝',avatar_url:''}
+  },
+  async(url)=>{
+   if(url==='/auth/discord/logout')return {ok:true,status:200,json:async()=>({ok:true})};
+   throw Error('must not poll while gate is locked: '+url);
+  },
+  {store:[['gpp_status_personal',JSON.stringify(['proj-a'])]]}
+ );
+ await settle();await settle();
+ assert.equal(hBlocked.reqLog.length,0,'must not call /status/data or /status/personal when gate locked');
+ assert.equal(hBlocked.timers.size,0,'must not schedule poll timers when gate locked');
+ assert.ok(hBlocked.get('noticeModalBody').innerHTML.includes('&lt;自定义公告&gt;'),'unauthenticated /status notice modal must sync custom credential_notice from publicStatusGate');
+ assert.ok(hBlocked.get('noticeModalBody').innerHTML.includes('<a href="https://arena.example.test/guide">https://arena.example.test/guide</a>'));
+ assert.ok(!hBlocked.get('noticeModalBody').innerHTML.includes('Gemini Platform Proxy 在线代理服务'));
+ assert.equal(hBlocked.get('discordGateCard').hidden,false);
+ assert.equal(hBlocked.get('statusContent').hidden,true);
+ assert.equal(hBlocked.get('liveBadge').hidden,true);
+ assert.equal(hBlocked.get('refresh').hidden,true);
+ assert.equal(hBlocked.get('pause').hidden,true);
+ assert.equal(hBlocked.get('statusDiscordBadge').hidden,true);
+ assert.equal(hBlocked.get('discordGateNotice').textContent,'<b>社区提示</b> 请先加群');
+ assert.equal(hBlocked.get('discordGateNotice').innerHTML,'');
+ assert.equal(hBlocked.get('discordGatePill').textContent,'不符合身份要求');
+ assert.equal(hBlocked.get('discordGateReason').hidden,false);
+ assert.equal(hBlocked.get('discordGateReason').textContent,'不符合身份要求');
+ assert.equal(hBlocked.get('discordGateAccount').hidden,false);
+ assert.equal(hBlocked.get('discordGateDisplayName').textContent,'社区小蓝');
+ assert.equal(hBlocked.get('discordGateUsername').textContent,'@bob');
+ assert.equal(hBlocked.get('discordGateLoginBtn').href,'/auth/discord/login?return_to=%2Fstatus');
+ // Notice modal does not auto-cover gate, but manual open button works
+ assert.equal(hBlocked.get('noticeModal').hidden,true);
+ for(const fn of hBlocked.get('openNoticeBtn').events.click||[])fn();
+ assert.equal(hBlocked.get('noticeModal').hidden,false);
+ // Focus / pageshow / pause click must NOT start polling while locked
+ hBlocked.triggerFocus();hBlocked.triggerPageshow();
+ for(const fn of hBlocked.get('pause').events.click||[])fn();
+ await settle();
+ assert.equal(hBlocked.reqLog.length,0);
+ assert.equal(hBlocked.timers.size,0);
+ // Logout button works inside gate card
+ for(const fn of hBlocked.get('discordGateLogoutBtn').events.click||[])await fn();
+ assert.equal(hBlocked.reqLog.length,1);
+ assert.equal(hBlocked.reqLog[0].url,'/auth/discord/logout');
+ assert.equal(hBlocked.reqLog[0].opts.credentials,'same-origin');
+ assert.equal(hBlocked.reloads(),1);
+
+ // 2. required=false && enabled=true && verified=true -> normal polling + optional header verified badge + logout
+ const okStatusPayload={
+  refresh:{pause_when_unfocused:true},updated_at:20000,history_available:true,
+  run:{since:1,requests:2,success:2,errors:0,canceled:0},
+  policy:{enabled:true,retry_interval_seconds:3,switch_after_429:4},
+  active:[],active_columns:[],history:[],history_columns:[]
+ };
+ const hOptional=mountStatusWithGate(
+  {
+   enabled:true,required:false,authenticated:true,verified:true,
+   user:{id:'200',username:'alice',display_name:'社区爱丽丝',avatar_url:'https://cdn.discordapp.com/avatars/200/x.png'}
+  },
+  async(url)=>{
+   if(url==='/auth/discord/logout')return {ok:true,status:200,json:async()=>({ok:true})};
+   return {ok:true,status:200,json:async()=>okStatusPayload};
+  }
+ );
+ await settle();await settle();
+ assert.equal(hOptional.get('discordGateCard').hidden,true);
+ assert.equal(hOptional.get('statusContent').hidden,false);
+ assert.equal(hOptional.get('statusDiscordBadge').hidden,false);
+ assert.equal(hOptional.get('statusDiscordLabel').textContent,'已验证: 社区爱丽丝');
+ assert.equal(hOptional.reqLog[0].url,'/status/data');
+ assert.equal(hOptional.reqLog[0].opts.credentials,'same-origin');
+ for(const fn of hOptional.get('statusDiscordLogoutBtn').events.click||[])await fn();
+ assert.equal(hOptional.reqLog.at(-1).url,'/auth/discord/logout');
+ assert.equal(hOptional.reloads(),1);
+
+ // 3. Runtime 401 discord_auth_required on /status/data stops polling and switches back to gate card
+ let pollCount=0;
+ const hRevoked=mountStatusWithGate(
+  {
+   enabled:true,required:true,authenticated:true,verified:true,
+   login_url:'/auth/discord/login?return_to=%2Fstatus',
+   user:{id:'300',username:'carol',display_name:'卡罗尔'}
+  },
+  async()=>{
+   pollCount++;
+   if(pollCount===1)return {ok:true,status:200,json:async()=>okStatusPayload};
+   return {
+    ok:false,status:401,
+    json:async()=>({error:{code:'discord_auth_required',reason_code:'revoked',message:'你的验证状态已被管理员吊销，请重新登录'}})
+   };
+  }
+ );
+ await settle();await settle();
+ assert.equal(hRevoked.get('statusContent').hidden,false);
+ assert.equal(hRevoked.timers.size,1);
+ await hRevoked.tick();
+ assert.equal(hRevoked.timers.size,0,'must stop all polling timers after 401 discord_auth_required');
+ assert.equal(hRevoked.get('statusContent').hidden,true);
+ assert.equal(hRevoked.get('discordGateCard').hidden,false);
+ assert.equal(hRevoked.get('statusDiscordBadge').hidden,true);
+ assert.equal(hRevoked.get('discordGateReason').textContent,'你的验证状态已被管理员吊销，请重新登录');
+ assert.equal(hRevoked.get('discordGatePill').textContent,'需要重新验证');
+
+ // 3b. Plain not_logged_in hides default reason box, showing only custom_notice (if provided)
+ const hNotLogged=mountStatusWithGate(
+  {
+   enabled:true,required:true,authenticated:false,verified:false,
+   reason_code:'not_logged_in',reason:'请先使用 Discord 账号登录并完成社区身份验证',custom_notice:'',
+   login_url:'/auth/discord/login?return_to=%2Fstatus'
+  },
+  async()=>{throw Error('must not poll');}
+ );
+ await settle();
+ assert.equal(hNotLogged.get('discordGateCard').hidden,false);
+ assert.equal(hNotLogged.get('discordGatePill').textContent,'尚未登录');
+ assert.equal(hNotLogged.get('discordGateLoginText').textContent,'使用 Discord 登录');
+ assert.equal(hNotLogged.get('discordGateReason').hidden,true);
+ assert.equal(hNotLogged.get('discordGateNotice').hidden,true);
+
+ // 4. Runtime 401 discord_auth_required on /status/personal also stops polling and switches to gate card
+ const hPersonalRevoked=mountStatusWithGate(
+  {
+   enabled:true,required:true,authenticated:true,verified:true,
+   login_url:'/auth/discord/login?return_to=%2Fstatus',
+   user:{id:'400',username:'dave',display_name:'戴夫'}
+  },
+  async(url)=>{
+   if(url==='/status/personal'){
+    return {
+     ok:false,status:401,
+     text:async()=>JSON.stringify({error:{code:'discord_auth_required',reason_code:'expired',message:'通行证已过期，请重新验证'}})
+    };
+   }
+   return {ok:true,status:200,json:async()=>okStatusPayload};
+  }
+ );
+ await settle();await settle();
+ assert.equal(hPersonalRevoked.timers.size,1);
+ hPersonalRevoked.get('personalQueryInput').value='proj-dave';
+ for(const fn of hPersonalRevoked.get('personalQueryBtn').events.click||[])await fn();
+ await settle();await settle();
+ assert.equal(hPersonalRevoked.timers.size,0,'personal 401 discord_auth_required must stop polling');
+ assert.equal(hPersonalRevoked.get('statusContent').hidden,true);
+ assert.equal(hPersonalRevoked.get('discordGateCard').hidden,false);
+ assert.equal(hPersonalRevoked.get('discordGateReason').textContent,'通行证已过期，请重新验证');
+ assert.equal(hPersonalRevoked.get('discordGatePill').textContent,'代理密码已过期');
+ assert.equal(hPersonalRevoked.get('discordGateLoginText').textContent,'使用 Discord 续期代理密码');
+
+ // 5. identity_not_met maps to unified reason text without leaking guild/role requirement
+ const hIdentity=mountStatusWithGate(
+  {
+   enabled:true,required:true,authenticated:true,verified:false,
+   reason_code:'identity_not_met',reason:'',
+   login_url:'/auth/discord/login?return_to=%2Fstatus',
+   user:{id:'500',username:'eve',display_name:'Eve'}
+  },
+  async()=>{throw Error('must not poll');}
+ );
+ await settle();
+ assert.equal(hIdentity.get('discordGatePill').textContent,'不符合身份要求');
+ assert.equal(hIdentity.get('discordGateReason').textContent,'不符合身份要求');
+ assert.equal(hIdentity.get('discordGateLoginText').textContent,'使用 Discord 登录');
+});
+
+test('leaderboard switches between ranks 1-5 and 6-10 using global rank-1 scale, preserves page across tab changes, and handles <=5 empty page',async()=>{
+ const makeWinners=n=>Array.from({length:n},(_,i)=>({
+  username:`player-${i+1}`,
+  success:(n-i)*10,
+  most_used_model:'gemini-4-argon'
+ }));
+ const winners10=makeWinners(10); // player-1=100, player-6=50 -> 50% of rank 1, player-10=10 -> 10% of rank 1
+ const rateLimits3=[
+  {username:'rl-1',requests:5,total_429:12,max_single_429:5,max_wait_ms:5000,total_wait_ms:10000},
+  {username:'rl-2',requests:4,total_429:6,max_single_429:3,max_wait_ms:3000,total_wait_ms:6000},
+  {username:'rl-3',requests:2,total_429:1,max_single_429:1,max_wait_ms:1000,total_wait_ms:1000}
+ ];
+ const payload={
+  refresh:{pause_when_unfocused:false},updated_at:30000,history_available:true,
+  run:{since:1,requests:100,success:90,errors:10,canceled:0},
+  policy:{enabled:true,retry_interval_seconds:3,switch_after_429:4},
+  leaderboard:{winners:winners10,rate_limits:rateLimits3,fastest:[],hardest:[],spending:[]},
+  active:[],active_columns:[],history:[],history_columns:[]
+ };
+ const h=harness();
+ h.setData(payload);
+ await settle();await settle();
+ await h.tick(5);
+
+ // Default page shows 1-5
+ let html1=h.get('leaderboard').innerHTML;
+ assert.ok(html1.includes('1–5 名')&&html1.includes('6–10 名'));
+ assert.ok(html1.includes('data-rank="1"')&&html1.includes('<span class="lb-rank">1</span>')&&html1.includes('player-1'));
+ assert.ok(html1.includes('data-rank="5"')&&html1.includes('<span class="lb-rank">5</span>')&&html1.includes('player-5'));
+ assert.ok(!html1.includes('player-6'));
+
+ // Switch to 6-10 via delegated click on #leaderboard
+ h.get('leaderboard').events.click({target:{dataset:{lbpage:'1'}}});
+ let html2=h.get('leaderboard').innerHTML;
+ assert.ok(!html2.includes('>player-1<'));
+ assert.ok(!html2.includes('data-rank="1"')&&!html2.includes('data-rank="2"')&&!html2.includes('data-rank="3"'),'ranks 6-10 must not get top-3 medal styling');
+ assert.ok(html2.includes('data-rank="6"')&&html2.includes('<span class="lb-rank">6</span>')&&html2.includes('>player-6<'));
+ assert.ok(html2.includes('data-rank="10"')&&html2.includes('<span class="lb-rank">10</span>')&&html2.includes('>player-10<'));
+ const statusCssText=fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/public-status.css'),'utf8');
+ assert.ok(statusCssText.includes('.lb-row[data-rank="1"] .lb-rank')&&!statusCssText.includes('.lb-row:nth-child(1) .lb-rank'));
+ // Progress bar scale must stay anchored to global #1 (player-1=100 -> player-6=50%, player-10=10%)
+ assert.ok(html2.includes('style="--lb-pct:50%"'),'rank 6 (50 vs #1=100) must use global #1 scale (50%)');
+ assert.ok(html2.includes('style="--lb-pct:10%"'),'rank 10 (10 vs #1=100) must use global #1 scale (10%)');
+
+ // Switching sidebar tab preserves 6-10 state: on a 3-item board it stays on 6-10 empty state
+ h.get('lbTab1').events.click();
+ let htmlRl2=h.get('leaderboard').innerHTML;
+ const rlBoardChunk=htmlRl2.split('data-lb-board="1"')[1].split('data-lb-board="2"')[0];
+ assert.ok(!rlBoardChunk.includes('rl-1'),'preserving 6-10 on <=5 board must not repeat 1-5 rows');
+ assert.ok(rlBoardChunk.includes('暂无上榜记录'),'preserving 6-10 on <=5 board must show empty board message');
+ // Switching back to 1-5 shows the 3 rows on tab 1
+ h.get('leaderboard').events.click({target:{dataset:{lbpage:'0'}}});
+ let htmlRl1=h.get('leaderboard').innerHTML;
+ const rlBoardChunk1=htmlRl1.split('data-lb-board="1"')[1].split('data-lb-board="2"')[0];
+ assert.ok(rlBoardChunk1.includes('rl-1')&&rlBoardChunk1.includes('rl-3'));
+});
+
+test('status page hides .public-header and centers <main> when show_header_when_unauthenticated is false under active gate, and restores otherwise',async()=>{
+ const assets=path.join(__dirname,'../internal/infra/admin/assets');
+ const statusCss=fs.readFileSync(path.join(assets,'public-status.css'),'utf8');
+ assert.ok(statusCss.includes('main.discord-gate-centered'),'public-status.css must define main.discord-gate-centered');
+ assert.ok(statusCss.includes('min-height: 100dvh'));
+ assert.equal((statusCss.match(/!important/gi)||[]).length,0,'public-status.css must still contain zero !important');
+
+ function mountHeaderTest(gateObj,responder){
+  const els=new Map(),timers=new Map();
+  let nextTimer=0,clock=30000;
+  const makeNode=(id)=>{
+   const cls=new Set();
+   return {
+    id,value:'',textContent:'',className:'',hidden:id==='noticeModal'||id==='discordGateCard'||id==='statusDiscordBadge',
+    disabled:false,href:'',src:'',attrs:{},dataset:{},events:{},
+    classList:{add:c=>cls.add(c),remove:c=>cls.delete(c),contains:c=>cls.has(c)},
+    addEventListener(n,f){(this.events[n]=this.events[n]||[]).push(f);},
+    setAttribute(k,v){this.attrs[k]=String(v);if(k==='href')this.href=String(v);},
+    getAttribute(k){return k in this.attrs?this.attrs[k]:null;},
+    removeAttribute(k){delete this.attrs[k];},
+    set innerHTML(v){this.html=v;},
+    get innerHTML(){return this.html||'';}
+   };
+  };
+  const headerEl=makeNode('publicHeader');
+  const mainEl=makeNode('publicMain');
+  const get=id=>{if(!els.has(id))els.set(id,makeNode(id));return els.get(id);};
+  get('publicStatusGate').textContent=JSON.stringify(gateObj);
+  const ctx=vm.createContext({
+   document:{
+    hasFocus:()=>true,hidden:false,getElementById:get,querySelectorAll:()=>[],
+    querySelector:sel=>sel==='.public-header'?headerEl:(sel==='main'?mainEl:null),
+    addEventListener(){}
+   },
+   window:{
+    location:{origin:'https://status.example.test',reload(){}},
+    localStorage:{getItem:()=>null,setItem(){},removeItem(){}},
+    addEventListener(){}
+   },
+   Date:Object.assign(function(...a){return new Date(...(a.length?a:[clock]));},{now:()=>clock}),
+   AbortController,
+   setTimeout:(fn,delay)=>{timers.set(++nextTimer,{fn,at:clock+delay});return nextTimer;},
+   clearTimeout:id=>timers.delete(id),
+   fetch:responder||(async()=>{throw Error('unexpected fetch');})
+  });
+  vm.runInContext(fs.readFileSync(path.join(assets,'public-status.js'),'utf8'),ctx);
+  return {
+   get,headerEl,mainEl,timers,
+   tick:async()=>{
+    const [id,item]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
+    timers.delete(id);clock=item.at;item.fn();
+    await settle();await settle();
+   }
+  };
+ }
+
+ // 1. Unauthenticated + show_header_when_unauthenticated=false -> hides header and adds centered class
+ const hHidden=mountHeaderTest({
+  enabled:true,required:true,authenticated:false,verified:false,
+  show_header_when_unauthenticated:false,
+  reason_code:'not_logged_in',login_url:'/auth/discord/login?return_to=%2Fstatus'
+ });
+ await settle();
+ assert.equal(hHidden.headerEl.hidden,true);
+ assert.equal(hHidden.mainEl.classList.contains('discord-gate-centered'),true);
+
+ // 2. Unauthenticated + show_header_when_unauthenticated=true (or omitted) -> keeps header visible and not centered
+ const hShown=mountHeaderTest({
+  enabled:true,required:true,authenticated:false,verified:false,
+  reason_code:'not_logged_in',login_url:'/auth/discord/login?return_to=%2Fstatus'
+ });
+ await settle();
+ assert.equal(hShown.headerEl.hidden,false);
+ assert.equal(hShown.mainEl.classList.contains('discord-gate-centered'),false);
+
+ // 3. Verified -> restores header and removes centered class; runtime 401 re-hides header when false
+ let reqNum=0;
+ const hRuntime=mountHeaderTest(
+  {
+   enabled:true,required:true,authenticated:true,verified:true,
+   show_header_when_unauthenticated:false,
+   user:{id:'700',username:'neo',display_name:'Neo'}
+  },
+  async()=>{
+   reqNum++;
+   if(reqNum===1)return {ok:true,status:200,json:async()=>({refresh:{},updated_at:30000,run:{},policy:{},active:[],active_columns:[],history:[],history_columns:[]})};
+   return {ok:false,status:401,json:async()=>({error:{code:'discord_auth_required',reason_code:'session_expired',message:'已过期'}})};
+  }
+ );
+ await settle();await settle();
+ assert.equal(hRuntime.headerEl.hidden,false);
+ assert.equal(hRuntime.mainEl.classList.contains('discord-gate-centered'),false);
+ await hRuntime.tick();
+ assert.equal(hRuntime.headerEl.hidden,true);
+ assert.equal(hRuntime.mainEl.classList.contains('discord-gate-centered'),true);
+});
+
+test('success_rate_include_canceled switches run metrics, 72h hourly bars and readout cleanly between include/exclude canceled modes with intercepted notes',async()=>{
+ const h=harness();await settle();await settle();
+ const curHour=Date.UTC(2026,11,8,16,0,0)/1000;
+ const startHour=curHour-71*3600;
+ const buckets=Array.from({length:72},(_,i)=>({hour:startHour+i*3600,requests:0,success:0,canceled:0}));
+ // Bucket 2: 10 req, 6 ok, 2 canceled => include: 60.00% (mid), exclude: 6/8 = 75.00% (high)
+ buckets[2]={hour:startHour+2*3600,requests:10,success:6,canceled:2};
+ // Bucket 3: 3 req, 0 ok, 3 canceled => include: 0.00% (low is-zero), exclude: 0/0 (empty)
+ buckets[3]={hour:startHour+3*3600,requests:3,success:0,canceled:3};
+ // Bucket 71 (current): 5 req, 3 ok, 1 canceled => include: 60.00% (mid), exclude: 3/4 = 75.00% (high)
+ buckets[71]={hour:curHour,requests:5,success:3,canceled:1};
+
+ // 1. Include canceled = true (and intercepted > 0)
+ h.setData({
+  success_rate_include_canceled:true,
+  run:{since:1,requests:10,success:6,errors:4,canceled:2,intercepted:3},
+  run_today:{since:1,requests:10,success:6,errors:4,canceled:2,intercepted:4},
+  run_yesterday:{since:1,requests:3,success:0,errors:3,canceled:3,intercepted:0},
+  hourly_success_72h:{timezone:'UTC+8',hours:72,buckets}
+ });
+ await h.tick(5);
+
+ const runInc=h.get('run').innerHTML;
+ assert.ok(runInc.includes('<span>总请求次数</span><strong class="">10</strong><small class="metric-note">另请求非法 3 条</small>'));
+ assert.ok(runInc.includes('<span>失败（含取消）</span><strong class="">4</strong><small class="metric-note">其中取消 2 条</small>'));
+ assert.ok(runInc.includes('<span>成功率（含取消）</span><strong class="">60.00%</strong>'));
+ assert.ok(h.get('runToday').innerHTML.includes('另请求非法 4 条'));
+ assert.ok(!h.get('runYesterday').innerHTML.includes('另请求非法'));
+ assert.ok(h.get('runYesterday').innerHTML.includes('0.00%'));
+
+ const hourlyInc=h.get('loadHourly').innerHTML;
+ assert.ok(hourlyInc.includes('<strong>近72小时每小时成功率（含取消） · UTC+8</strong>'));
+ assert.ok(hourlyInc.includes('当前小时成功率 <b class="hourly-val tone-mid">60.00%</b>'));
+ assert.ok(hourlyInc.includes('tone-mid" style="--bar-h:60%"'));
+ assert.ok(hourlyInc.includes('tone-low is-zero" style="--bar-h:0%"'));
+
+ // Scrub bucket 2 in include-canceled mode
+ const loadHourlyEl=h.get('loadHourly');
+ const readoutEl=h.get('loadHourlyReadout');
+ readoutEl.style={setProperty(){}};
+ readoutEl.offsetWidth=200;
+ loadHourlyEl.getBoundingClientRect=()=>({left:0,right:720,width:720});
+ loadHourlyEl.querySelector=sel=>sel==='.load-hourly-bars'||sel==='.load-hourly-plot'?{getBoundingClientRect:()=>({left:0,width:720})}:null;
+ loadHourlyEl.querySelectorAll=sel=>sel==='.load-hourly-slot'?Array.from({length:72},(_,i)=>({getBoundingClientRect:()=>({left:i*10,width:7})})):[];
+ loadHourlyEl.events.pointermove({
+  pointerType:'mouse',
+  clientX:25,
+  target:{closest:sel=>sel==='.load-hourly-plot'?{}:sel==='[data-hourly-idx]'?{dataset:{hourlyIdx:'2'}}:null}
+ });
+ assert.ok(readoutEl.innerHTML.includes('60.00%'));
+ assert.ok(readoutEl.innerHTML.includes('含取消'));
+ assert.ok(readoutEl.innerHTML.includes('取消 2 条'));
+
+ // 2. Switch to success_rate_include_canceled = false with IDENTICAL buckets payload
+ h.setData({success_rate_include_canceled:false});
+ await h.tick(5);
+
+ const runExc=h.get('run').innerHTML;
+ assert.ok(runExc.includes('<span>总请求次数</span><strong class="">10</strong><small class="metric-note">另请求非法 3 条</small>'));
+ assert.ok(runExc.includes('<span>失败（不含取消）</span><strong class="">2</strong><small class="metric-note">另取消 2 条</small>'));
+ assert.ok(runExc.includes('<span>成功率（不含取消）</span><strong class="">75.00%</strong>'));
+ // All-canceled yesterday window yields '-' instead of 0% or NaN
+ assert.ok(h.get('runYesterday').innerHTML.includes('<span>失败（不含取消）</span><strong class="">0</strong><small class="metric-note">另取消 3 条</small>'));
+ assert.ok(h.get('runYesterday').innerHTML.includes('<span>成功率（不含取消）</span><strong class="">-</strong>'));
+ assert.ok(!h.get('runYesterday').innerHTML.includes('NaN'));
+
+ const hourlyExc=h.get('loadHourly').innerHTML;
+ assert.ok(hourlyExc.includes('<strong>近72小时每小时成功率（不含取消） · UTC+8</strong>'));
+ assert.ok(hourlyExc.includes('当前小时成功率 <b class="hourly-val tone-high">75.00%</b>'));
+ // Bucket 2 switches from 60% mid to 75% high; bucket 3 (all canceled) becomes empty slot
+ assert.ok(hourlyExc.includes('tone-high" style="--bar-h:75%"'));
+ assert.ok(!hourlyExc.includes('tone-low is-zero'));
+ // Active readout refreshes immediately to exclude-canceled scope
+ assert.ok(hourlyExc.includes('75.00%'));
+ assert.ok(hourlyExc.includes('不含取消'));
+ assert.ok(hourlyExc.includes('取消 2 条'));
+
+ // Hovering all-canceled bucket 3 under exclude-canceled shows '无有效请求' + canceled count
+ loadHourlyEl.events.pointermove({
+  pointerType:'mouse',
+  clientX:35,
+  target:{closest:sel=>sel==='.load-hourly-plot'?{}:sel==='[data-hourly-idx]'?{dataset:{hourlyIdx:'3'}}:null}
+ });
+ assert.ok(readoutEl.innerHTML.includes('无有效请求'));
+ assert.ok(readoutEl.innerHTML.includes('不含取消'));
+ assert.ok(readoutEl.innerHTML.includes('取消 3 条'));
+});
+
+test('personal summary and model breakdown switch denominators, column titles and display intercepted counts accurately',async()=>{
+ const storeMap=new Map([['gpp_status_personal',JSON.stringify(['proj-dual'])]]);
+ const els=new Map(),timers=new Map();
+ let next=0,clock=10000,includeFlag=true,personalFetches=0;
+ const get=id=>{
+  if(!els.has(id)){
+   els.set(id,{
+    id,value:id==='personalHistoryLimit'?'10':'',textContent:'',className:'',hidden:false,disabled:false,writes:0,attrs:{},events:{},
+    addEventListener(n,f){(this.events[n]=this.events[n]||[]).push(f);},
+    setAttribute(k,v){this.attrs[k]=v;},
+    set innerHTML(v){this.html=v;this.writes++;},
+    get innerHTML(){return this.html||'';}
+   });
+  }
+  return els.get(id);
+ };
+ const personalBase={
+  found:true,range:'today',since_ms:1000,updated_at:10000,merged_count:1,
+  identities:[{label:'proj-dual',matched_by:'project_id'}],
+  display_names:['proj-dual'],
+  summary:{
+   requests:10,success:6,errors:4,canceled:2,intercepted:5,
+   prompt_tokens:100,output_tokens:200,cached_tokens:20,
+   cost_usd:1.2,cost_cny:8.6,avg_first_ms:300,avg_attempt_ms:200,avg_total_ms:1200,avg_tps:50,
+   models:[
+    {model:'gemini-4-argon',requests:8,success:6,canceled:2,intercepted:3,prompt_tokens:80,output_tokens:200,thought_tokens:20,cost_usd:1.0,cost_cny:7.2,avg_first_ms:300,avg_tps:50,total_429:1},
+    {model:'gemini-4-cancel-only',requests:2,success:0,canceled:2,intercepted:0,prompt_tokens:20,output_tokens:0,thought_tokens:0,cost_usd:0.2,cost_cny:1.4,avg_first_ms:0,avg_tps:null,total_429:0}
+   ]
+  },
+  today_ranks:{},active:[],active_columns:[],history:[],history_total:0,history_page:1,history_limit:10,history_columns:[]
+ };
+ const ctx=vm.createContext({
+  document:{hasFocus:()=>true,hidden:false,getElementById:get,querySelectorAll:()=>[],addEventListener(){}},
+  window:{localStorage:{getItem:k=>storeMap.get(k)??null,setItem:(k,v)=>storeMap.set(k,String(v)),removeItem:k=>storeMap.delete(k)},addEventListener(){}},
+  Date:Object.assign(function(...a){return new Date(...(a.length?a:[clock]));},{now:()=>clock}),
+  AbortController,
+  setTimeout:(fn,d)=>{timers.set(++next,{fn,at:clock+d});return next;},
+  clearTimeout:id=>timers.delete(id),
+  fetch:async url=>{
+   if(url==='/status/personal'){
+    personalFetches++;
+    return {ok:true,status:200,json:async()=>({...personalBase,success_rate_include_canceled:includeFlag})};
+   }
+   return {ok:true,status:200,json:async()=>({refresh:{pause_when_unfocused:true},updated_at:clock,history_available:true,success_rate_include_canceled:includeFlag,run:{since:1,requests:10,success:6,errors:4,canceled:2},policy:{enabled:true,retry_interval_seconds:3,switch_after_429:4},active:[],active_columns:[],history:[],history_columns:[]})};
+  }
+ });
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/public-status.js'),'utf8'),ctx);
+ await settle();await settle();
+
+ // 1. Include canceled = true
+ const mInc=get('personalMetrics').innerHTML;
+ assert.ok(mInc.includes('<span>请求次数</span><strong class="">10</strong><small class="metric-note">另请求非法 5 条</small>'));
+ assert.ok(mInc.includes('<span>失败（含取消）</span><strong class="">4</strong><small class="metric-note">其中取消 2 条</small>'));
+ assert.ok(mInc.includes('<span>成功率（含取消）</span><strong class="">60.00%</strong>'));
+ const modInc=get('personalModels').innerHTML;
+ assert.ok(modInc.includes('<th>请求非法</th>'));
+ assert.ok(modInc.includes('<th>成功率（含取消）</th>'));
+ assert.ok(modInc.includes('<span class="intercept-count">3</span>'));
+ assert.ok(modInc.includes('75.00%')); // 6/8
+ assert.ok(modInc.includes('0.00%'));  // 0/2
+
+ // 2. Hot-toggle to includeFlag = false -> next 5s full poll immediately refreshes /status/personal without waiting 15s
+ const fetchesBeforeToggle=personalFetches;
+ includeFlag=false;
+ for(let i=0;i<5;i++){
+  const [id,item]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
+  timers.delete(id);clock=item.at;item.fn();
+  await settle();await settle();
+ }
+ assert.equal(personalFetches,fetchesBeforeToggle+1,'toggling success_rate_include_canceled on /status/data must trigger immediate personal stats sync');
+
+ const mExc=get('personalMetrics').innerHTML;
+ assert.ok(mExc.includes('<span>请求次数</span><strong class="">10</strong><small class="metric-note">另请求非法 5 条</small>'));
+ assert.ok(mExc.includes('<span>失败（不含取消）</span><strong class="">2</strong><small class="metric-note">另取消 2 条</small>'));
+ assert.ok(mExc.includes('<span>成功率（不含取消）</span><strong class="">75.00%</strong>'));
+ const modExc=get('personalModels').innerHTML;
+ assert.ok(modExc.includes('<th>成功率（不含取消）</th>'));
+ assert.ok(modExc.includes('100.00%')); // 6/(8-2)
+ assert.ok(modExc.includes('<td class="col-number">-</td>')); // 0/(2-2) -> '-'
+ assert.ok(!modExc.includes('NaN'));
+});
+
+test('recent request table renders distinct 请求非法 badge with sanitized summary, separates from 5xx errors, and forbids 本地拦截 copy',async()=>{
+ const assets=path.join(__dirname,'../internal/infra/admin/assets');
+ const statusJs=fs.readFileSync(path.join(assets,'public-status.js'),'utf8');
+ const statusCss=fs.readFileSync(path.join(assets,'public-status.css'),'utf8');
+ assert.ok(!statusJs.includes('本地拦截'),'public-status.js must never contain forbidden term 本地拦截');
+ assert.ok(!statusCss.includes('本地拦截'),'public-status.css must never contain forbidden term 本地拦截');
+ assert.equal((statusCss.match(/!important/gi)||[]).length,0,'public-status.css must keep zero !important');
+
+ const els=new Map(),copied=[];
+ const get=id=>{
+  if(!els.has(id)){
+   els.set(id,{
+    id,value:'',textContent:'',className:'',hidden:false,disabled:false,open:false,attrs:{},events:{},
+    addEventListener(n,f){(this.events[n]=this.events[n]||[]).push(f);},
+    setAttribute(k,v){this.attrs[k]=v;},
+    showModal(){this.open=true;},
+    close(){this.open=false;},
+    set innerHTML(v){this.html=v;},
+    get innerHTML(){return this.html||'';}
+   });
+  }
+  return els.get(id);
+ };
+ const historyCols=[
+  {id:'result',label:'结果',kind:'text'},
+  {id:'raw_status',label:'处理状态',kind:'text'},
+  {id:'finish_reason',label:'结束原因',kind:'finish'},
+  {id:'status',label:'HTTP 状态码',kind:'number'},
+ ];
+ const historyRows=[
+  {
+   local_intercept:true,
+   result:'请求非法',
+   raw_status:'请求非法',
+   finish_reason:{label:'请求非法',detail:'请求体超过上限 <413> AIzaSySecretTokenShouldHide12345'},
+   status:413
+  },
+  {
+   result:'请求非法',
+   raw_status:'请求非法',
+   finish_reason:null,
+   error_reason:'并发数超过配额上限',
+   status:429
+  },
+  {
+   local_intercept:false,
+   result:'失败',
+   raw_status:'失败收场 (つд⊂)',
+   finish_reason:{label:'HTTP 502',detail:'upstream bad gateway'},
+   status:502
+  }
+ ];
+ const ctx=vm.createContext({
+  document:{hasFocus:()=>true,hidden:false,getElementById:get,querySelectorAll:()=>[],addEventListener(){}},
+  window:{getSelection:()=>'',addEventListener(){}},
+  navigator:{clipboard:{writeText:async text=>copied.push(text)}},
+  Date:Object.assign(function(...a){return new Date(...(a.length?a:[10000]));},{now:()=>10000}),
+  AbortController,
+  setTimeout:()=>1,
+  clearTimeout(){},
+  fetch:async()=>({
+   ok:true,status:200,
+   json:async()=>({
+    refresh:{pause_when_unfocused:true},updated_at:10000,history_available:true,
+    run:{since:1,requests:1,success:0,errors:1,canceled:0,intercepted:2},
+    policy:{enabled:true,retry_interval_seconds:3,switch_after_429:4},
+    active:[],active_columns:[],
+    history_columns:historyCols,
+    history:historyRows
+   })
+  })
+ });
+ vm.runInContext(statusJs,ctx);
+ await settle();await settle();
+
+ const histHtml=get('history').innerHTML;
+ assert.ok(!histHtml.includes('本地拦截'));
+ assert.ok(!histHtml.includes('AIzaSySecretTokenShouldHide12345'),'secret in intercept reason must be masked');
+ assert.ok(histHtml.includes('[已隐藏凭据]'));
+ assert.ok(histHtml.includes('&lt;413&gt;'));
+ assert.ok(histHtml.includes('并发数超过配额上限'));
+ // Two intercepted rows get is-intercepted row class and pvp-intercept badge; 5xx row stays pvp-red / finish-error
+ assert.equal((histHtml.match(/class="detail-row is-intercepted"/g)||[]).length,2);
+ assert.ok(histHtml.includes('<span class="pvp-state pvp-intercept">请求非法</span>'));
+ assert.ok(histHtml.includes('<span class="intercept-summary">请求体超过上限 &lt;413&gt; [已隐藏凭据]</span>'));
+ assert.ok(histHtml.includes('<span class="pvp-state pvp-red">失败收场 (つд⊂)</span>'));
+ assert.ok(histHtml.includes('<span class="finish-error" title="upstream bad gateway">HTTP 502</span>'));
+ // Ensure intercepted rows never get finish-error or pvp-red
+ const trList=histHtml.split('<tr ');
+ const interceptTr1=trList.find(s=>s.includes('请求体超过上限'));
+ const interceptTr2=trList.find(s=>s.includes('并发数超过配额上限'));
+ assert.ok(interceptTr1 && !interceptTr1.includes('pvp-red') && !interceptTr1.includes('finish-error'));
+ assert.ok(interceptTr2 && !interceptTr2.includes('pvp-red') && !interceptTr2.includes('finish-error'));
+
+ // Opening detail modal on intercepted row displays pvp-intercept badge and masked detail
+ const fakeTr={dataset:{detailTable:'history',detailIdx:'0'}};
+ for(const fn of get('history').events.click||[]){
+  fn({target:{closest:sel=>sel==='tr[data-detail-table]'?fakeTr:null}});
+ }
+ assert.equal(get('rowDetailModal').open,true);
+ const detailHtml=get('rowDetailBody').innerHTML;
+ assert.ok(detailHtml.includes('<span class="pvp-state pvp-intercept">请求非法</span>'));
+ assert.ok(detailHtml.includes('[已隐藏凭据]'));
+ assert.ok(!detailHtml.includes('finish-error'));
+ assert.ok(!detailHtml.includes('本地拦截'));
+ for(const fn of get('copyRowDetailBtn').events.click||[])await fn();
+ assert.equal(copied.length,1);
+ assert.ok(copied[0].includes('请求非法'));
+ assert.ok(!copied[0].includes('AIzaSySecretTokenShouldHide12345'));
+
+ // When error_reason column is explicitly enabled, result column shows standalone badge without duplicating summary
+ const hWithErr=harness();await settle();await settle();
+ hWithErr.setData({
+  history_columns:[{id:'result',label:'结果',kind:'text'},{id:'error_reason',label:'详细错误',kind:'text'}],
+  history:[{local_intercept:true,result:'请求非法',error_reason:'单项目并发超限 AIzaSyHideThisSecretKey999'}]
+ });
+ await hWithErr.tick(5);
+ const withErrHtml=hWithErr.get('history').innerHTML;
+ assert.ok(withErrHtml.includes('<span class="pvp-state pvp-intercept">请求非法</span>'));
+ assert.ok(!withErrHtml.includes('intercept-summary'),'result column must not duplicate summary when error_reason column is shown');
+ assert.ok(withErrHtml.includes('单项目并发超限 [已隐藏凭据]'));
+ assert.ok(!withErrHtml.includes('AIzaSyHideThisSecretKey999'));
+});
+
+test('public status renders 72h chart, tables, header updated clock, period hints and personal range dynamically in server-configured timezone',async()=>{
+ const storeMap=new Map([['gpp_status_personal',JSON.stringify(['proj-tz'])]]);
+ const els=new Map(),timers=new Map();
+ let next=0,clock=Date.UTC(2026,6,15,16,30,45); // 2026-07-15 16:30:45 UTC
+ let currentTz='America/New_York',currentTzLabel='UTC-4';
+ const curHour=Date.UTC(2026,6,15,16,0,0)/1000; // 12:00 EDT (UTC-4), 01:00 JST next day (UTC+9)
+ const startHour=curHour-71*3600;
+ const buckets=Array.from({length:72},(_,i)=>({hour:startHour+i*3600,requests:i===71?4:0,success:i===71?4:0,canceled:0}));
+ const get=id=>{
+  if(!els.has(id)){
+   els.set(id,{
+    id,value:id==='personalHistoryLimit'?'10':'',textContent:'',className:'',hidden:false,disabled:false,writes:0,attrs:{},events:{},
+    addEventListener(n,f){(this.events[n]=this.events[n]||[]).push(f);},
+    setAttribute(k,v){this.attrs[k]=v;},
+    set innerHTML(v){this.html=v;this.writes++;},
+    get innerHTML(){return this.html||'';}
+   });
+  }
+  return els.get(id);
+ };
+ const ctx=vm.createContext({
+  document:{hasFocus:()=>true,hidden:false,getElementById:get,querySelectorAll:()=>[],addEventListener(){}},
+  window:{localStorage:{getItem:k=>storeMap.get(k)??null,setItem:(k,v)=>storeMap.set(k,String(v)),removeItem:k=>storeMap.delete(k)},addEventListener(){}},
+  Date:Object.assign(function(...a){return new Date(...(a.length?a:[clock]));},{now:()=>clock}),
+  AbortController,
+  setTimeout:(fn,d)=>{timers.set(++next,{fn,at:clock+d});return next;},
+  clearTimeout:id=>timers.delete(id),
+  fetch:async url=>{
+   if(url==='/status/personal'){
+    return {
+     ok:true,status:200,
+     json:async()=>({
+      found:true,range:'today',timezone:currentTz,timezone_label:currentTzLabel,
+      since_ms:Date.UTC(2026,6,15,12,0,0),updated_at:clock,merged_count:1,
+      identities:[{label:'proj-tz',matched_by:'project_id'}],
+      display_names:['proj-tz'],
+      summary:{requests:1,success:1,errors:0,canceled:0},
+      today_ranks:{},active:[],active_columns:[],
+      history:[{started_at:curHour}],history_columns:[{id:'started_at',label:'发起时间',kind:'time'}],
+      history_total:1,history_page:1,history_limit:10
+     })
+    };
+   }
+   return {
+    ok:true,status:200,
+    json:async()=>({
+     refresh:{pause_when_unfocused:true},
+     timezone:currentTz,timezone_label:currentTzLabel,
+     updated_at:clock,history_available:true,
+     run:{since:Date.UTC(2026,6,15,12,0,0),requests:4,success:4,errors:0,canceled:0},
+     policy:{enabled:true,retry_interval_seconds:3,switch_after_429:4},
+     hourly_success_72h:{timezone:currentTz,timezone_label:currentTzLabel,hours:72,buckets},
+     active:[],active_columns:[],
+     history:[{started_at:curHour}],
+     history_columns:[{id:'started_at',label:'发起时间',kind:'time'}]
+    })
+   };
+  }
+ });
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/public-status.js'),'utf8'),ctx);
+ await settle();await settle();
+
+ // 1. America/New_York (UTC-4): 16:30:45Z -> 12:30:45, 16:00Z -> 12:00, 12:00Z -> 08:00
+ assert.equal(get('updated').textContent,'更新于 12:30:45');
+ assert.equal(get('leaderboardTzLabel').textContent,'UTC-4');
+ assert.equal(get('runTodayTzLabel').textContent,'UTC-4');
+ assert.equal(get('runYesterdayTzLabel').textContent,'UTC-4');
+ assert.ok(get('period').textContent.includes('2026-07-15 08:00:00（UTC-4）'));
+ assert.ok(get('loadHourly').innerHTML.includes('<strong>近72小时每小时成功率（含取消） · UTC-4</strong>'));
+ assert.ok(get('loadHourly').innerHTML.includes('当前 12:00'));
+ assert.ok(get('history').innerHTML.includes('<span>2026-07-15</span><span>12:00:00</span>'));
+ assert.equal(get('personalUpdated').textContent,'更新于 12:30:45');
+ assert.equal(get('personalPeriod').textContent,'本日统计始于 2026-07-15 08:00:00（UTC-4）');
+ assert.ok(get('personalHistory').innerHTML.includes('<span>2026-07-15</span><span>12:00:00</span>'));
+
+ // 2. Hot-switch server timezone to Asia/Tokyo (UTC+9): 16:30:45Z -> 01:30:45 (+1 day), 16:00Z -> 01:00 (+1 day)
+ currentTz='Asia/Tokyo';
+ currentTzLabel='UTC+9';
+ for(let i=0;i<5;i++){
+  const [id,item]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
+  timers.delete(id);clock=item.at;item.fn();
+  await settle();await settle();
+ }
+ assert.equal(get('leaderboardTzLabel').textContent,'UTC+9');
+ assert.ok(get('loadHourly').innerHTML.includes('<strong>近72小时每小时成功率（含取消） · UTC+9</strong>'));
+ assert.ok(get('loadHourly').innerHTML.includes('当前 01:00'));
+ assert.ok(get('history').innerHTML.includes('<span>2026-07-16</span><span>01:00:00</span>'));
+ assert.ok(get('period').textContent.includes('2026-07-15 21:00:00（UTC+9）'));
 });

@@ -17,12 +17,208 @@ const DEFAULT_GLASS_METRICS = {
   bg_size: 'cover',
   bg_position_x: 'center',
   bg_position: 'center',
+  bg_focus_x: 50,
+  bg_focus_y: 50,
+  mobile_bg_custom: false,
+  mobile_bg_size: 'cover',
+  mobile_bg_focus_x: 50,
+  mobile_bg_focus_y: 50,
+  mobile_bg_zoom: 100,
+  mobile_bg_offset_x: 0,
+  mobile_bg_offset_y: 0,
+};
+
+let currentBgPreviewAspect = 'desktop';
+
+const GLASS_NUMBER_FIELD_SPECS = {
+  card_radius: { sliderId: 'sliderCardRadius', inputId: 'inputCardRadius', valId: 'valCardRadius', min: 0, max: 32, decimals: 0, unit: 'px' },
+  bg_zoom: { sliderId: 'sliderBgZoom', inputId: 'inputBgZoom', valId: 'valBgZoom', min: 10, max: 500, decimals: 0, unit: '%' },
+  bg_offset_x: { sliderId: 'sliderBgOffsetX', inputId: 'inputBgOffsetX', valId: 'valBgOffsetX', min: -100, max: 100, decimals: 1, unit: '%' },
+  bg_offset_y: { sliderId: 'sliderBgOffsetY', inputId: 'inputBgOffsetY', valId: 'valBgOffsetY', min: -100, max: 100, decimals: 1, unit: '%' },
+  bg_focus_x: { sliderId: 'sliderBgFocusX', inputId: 'inputBgFocusX', valId: 'valBgFocusX', min: 0, max: 100, decimals: 1, unit: '%' },
+  bg_focus_y: { sliderId: 'sliderBgFocusY', inputId: 'inputBgFocusY', valId: 'valBgFocusY', min: 0, max: 100, decimals: 1, unit: '%' },
+  mobile_bg_focus_x: { sliderId: 'sliderMobileBgFocusX', inputId: 'inputMobileBgFocusX', valId: 'valMobileBgFocusX', min: 0, max: 100, decimals: 1, unit: '%' },
+  mobile_bg_focus_y: { sliderId: 'sliderMobileBgFocusY', inputId: 'inputMobileBgFocusY', valId: 'valMobileBgFocusY', min: 0, max: 100, decimals: 1, unit: '%' },
+  mobile_bg_zoom: { sliderId: 'sliderMobileBgZoom', inputId: 'inputMobileBgZoom', valId: 'valMobileBgZoom', min: 10, max: 500, decimals: 0, unit: '%' },
+  mobile_bg_offset_x: { sliderId: 'sliderMobileBgOffsetX', inputId: 'inputMobileBgOffsetX', valId: 'valMobileBgOffsetX', min: -100, max: 100, decimals: 1, unit: '%' },
+  mobile_bg_offset_y: { sliderId: 'sliderMobileBgOffsetY', inputId: 'inputMobileBgOffsetY', valId: 'valMobileBgOffsetY', min: -100, max: 100, decimals: 1, unit: '%' },
 };
 
 function clampInt(val, min, max, fallback) {
   const n = parseInt(String(val ?? ''), 10);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+function clampFloat(val, min, max, fallback, decimals = 1) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(String(val).trim());
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(min, Math.min(max, n));
+  const factor = Math.pow(10, decimals);
+  const rounded = Math.round(clamped * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function mapLegacyPosXToFocus(posX, fallback = 50) {
+  if (typeof legacyBgPosXToFocus === 'function') return legacyBgPosXToFocus(posX, fallback);
+  if (posX === 'left') return 0;
+  if (posX === 'right') return 100;
+  if (posX === 'center') return 50;
+  return fallback;
+}
+
+function mapLegacyPosYToFocus(posY, fallback = 50) {
+  if (typeof legacyBgPosYToFocus === 'function') return legacyBgPosYToFocus(posY, fallback);
+  if (posY === 'top') return 0;
+  if (posY === 'bottom') return 100;
+  if (posY === 'center') return 50;
+  return fallback;
+}
+
+function mapFocusToLegacyPosX(focusX) {
+  if (typeof bgFocusToLegacyPosX === 'function') return bgFocusToLegacyPosX(focusX);
+  if (focusX <= 25) return 'left';
+  if (focusX >= 75) return 'right';
+  return 'center';
+}
+
+function mapFocusToLegacyPosY(focusY) {
+  if (typeof bgFocusToLegacyPosY === 'function') return bgFocusToLegacyPosY(focusY);
+  if (focusY <= 25) return 'top';
+  if (focusY >= 75) return 'bottom';
+  return 'center';
+}
+
+function resolveFocusPercent(rawFocus, rawLegacyPos, legacyMapper, fallback) {
+  if (rawFocus !== undefined && rawFocus !== null && rawFocus !== '') {
+    const n = Number(String(rawFocus).trim());
+    if (Number.isFinite(n)) return clampFloat(n, 0, 100, fallback, 1);
+  }
+  if (rawLegacyPos !== undefined && rawLegacyPos !== null && rawLegacyPos !== '') {
+    return clampFloat(legacyMapper(rawLegacyPos, fallback), 0, 100, fallback, 1);
+  }
+  return clampFloat(fallback, 0, 100, 50, 1);
+}
+
+function syncFocusPresetButtons(presetKey, value) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const targetNum = Number(value);
+  document.querySelectorAll(`[data-focus-preset="${presetKey}"]`).forEach(btn => {
+    const btnVal = btn.dataset ? Number(btn.dataset.focusVal) : NaN;
+    const active = Number.isFinite(targetNum) && Number.isFinite(btnVal) && Math.abs(btnVal - targetNum) < 1e-6;
+    if (btn.classList) btn.classList.toggle('is-active', !!active);
+    if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+function isPreviewEditingMobile() {
+  return currentBgPreviewAspect !== 'desktop' && !!currentAppearanceSettings.mobile_bg_custom;
+}
+
+function updateBgPreview() {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+  const frame = document.getElementById('bgPreviewCanvas');
+  const bgLayer = document.getElementById('bgPreviewBgLayer');
+  const crosshair = document.getElementById('bgPreviewCrosshair');
+  const coordEl = document.getElementById('bgPreviewCoordReadout');
+  const badgeEl = document.getElementById('bgPreviewTargetBadge');
+  const hintEl = document.getElementById('bgPreviewHint');
+
+  const isMob = isPreviewEditingMobile();
+  const s = currentAppearanceSettings || DEFAULT_GLASS_METRICS;
+  const focusX = clampFloat(isMob ? s.mobile_bg_focus_x : s.bg_focus_x, 0, 100, 50, 1);
+  const focusY = clampFloat(isMob ? s.mobile_bg_focus_y : s.bg_focus_y, 0, 100, 50, 1);
+  const size = (isMob ? s.mobile_bg_size : s.bg_size) === 'contain' ? 'contain' : 'cover';
+  const zoom = clampInt(isMob ? s.mobile_bg_zoom : s.bg_zoom, 10, 500, 100);
+  const offsetX = clampFloat(isMob ? s.mobile_bg_offset_x : s.bg_offset_x, -100, 100, 0, 1);
+  const offsetY = clampFloat(isMob ? s.mobile_bg_offset_y : s.bg_offset_y, -100, 100, 0, 1);
+  const bgBlur = clampInt(s.bg_blur, 0, 24, DEFAULT_GLASS_METRICS.bg_blur);
+  const bgBright = clampInt(s.bg_brightness, 20, 150, DEFAULT_GLASS_METRICS.bg_brightness);
+  const bgSat = clampInt(s.bg_saturate, 0, 180, DEFAULT_GLASS_METRICS.bg_saturate);
+  const veil = clampInt(s.veil_opacity, 0, 90, DEFAULT_GLASS_METRICS.veil_opacity);
+  const scale = ((zoom / 100) * (bgBlur > 0 ? 1.03 : 1)).toFixed(4);
+
+  const rootBg = (document.documentElement && document.documentElement.style && typeof document.documentElement.style.getPropertyValue === 'function')
+    ? document.documentElement.style.getPropertyValue('--bg-img').trim()
+    : '';
+  const bgVal = String(s.background_display || s.background_image || rootBg || '').trim();
+
+  if (frame) {
+    if (frame.dataset) frame.dataset.aspect = currentBgPreviewAspect;
+    if (frame.style && typeof frame.style.setProperty === 'function') {
+      if (bgVal && isSafeCssBgValue(bgVal)) {
+        frame.style.setProperty('--preview-bg-img', bgVal);
+      }
+      frame.style.setProperty('--preview-size', size);
+      frame.style.setProperty('--preview-pos-x', focusX + '%');
+      frame.style.setProperty('--preview-pos-y', focusY + '%');
+      frame.style.setProperty('--preview-offset-x', offsetX + '%');
+      frame.style.setProperty('--preview-offset-y', offsetY + '%');
+      frame.style.setProperty('--preview-scale', scale);
+      frame.style.setProperty('--preview-brightness', (bgBright / 100).toFixed(2));
+      frame.style.setProperty('--preview-saturate', (bgSat / 100).toFixed(2));
+      frame.style.setProperty('--preview-blur', bgBlur + 'px');
+      frame.style.setProperty('--preview-veil-alpha', (veil / 100).toFixed(2));
+    }
+  }
+
+  if (bgLayer && bgLayer.style) {
+    const lowerBg = bgVal.toLowerCase();
+    const isSolid = !!bgVal && !lowerBg.includes('url(') && !lowerBg.includes('gradient(') && isSafeCssBgValue(bgVal);
+    if (isSolid) {
+      bgLayer.style.backgroundImage = 'none';
+      bgLayer.style.backgroundColor = bgVal;
+    } else {
+      bgLayer.style.backgroundImage = '';
+      bgLayer.style.backgroundColor = '#140f0b';
+    }
+  }
+
+  if (crosshair && crosshair.style) {
+    crosshair.style.left = focusX + '%';
+    crosshair.style.top = focusY + '%';
+  }
+  if (coordEl) {
+    coordEl.textContent = `焦点 ${focusX}% × ${focusY}%`;
+  }
+  if (badgeEl) {
+    if (currentBgPreviewAspect === 'desktop') {
+      badgeEl.textContent = '当前编辑：桌面端焦点';
+      badgeEl.className = 'pill pill-gold';
+    } else if (isMob) {
+      badgeEl.textContent = '当前编辑：窄屏/移动端独立焦点';
+      badgeEl.className = 'pill pill-blue';
+    } else {
+      badgeEl.textContent = '当前预览：沿用桌面端焦点';
+      badgeEl.className = 'pill pill-dim';
+    }
+  }
+  if (hintEl) {
+    const aspectLabel = currentBgPreviewAspect === 'desktop'
+      ? '宽屏（16:9）'
+      : (currentBgPreviewAspect === 'narrow' ? '窄窗口（4:5）' : '手机竖屏（9:19.5）');
+    if (isMob) {
+      hintEl.textContent = `在${aspectLabel}画幅点击或拖动十字准星将实时更新窄屏/移动端独立焦点（仅视口 ≤ 650px 或竖屏生效）。`;
+    } else if (currentBgPreviewAspect !== 'desktop') {
+      hintEl.textContent = `当前未开启窄屏独立参数，${aspectLabel}画幅直接沿用桌面端焦点；拖动十字准星将同步调整桌面端焦点。`;
+    } else {
+      hintEl.textContent = `在${aspectLabel}画幅点击或拖动十字准星将实时更新桌面端水平与垂直焦点。`;
+    }
+  }
+}
+
+function setBgPreviewAspect(aspect) {
+  const next = (aspect === 'narrow' || aspect === 'mobile') ? aspect : 'desktop';
+  currentBgPreviewAspect = next;
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('[data-preview-aspect]').forEach(btn => {
+      const active = btn.dataset && btn.dataset.previewAspect === next;
+      if (btn.classList) btn.classList.toggle('active', !!active);
+      if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+  updateBgPreview();
 }
 
 function syncRangeControl(sliderEl, numVal, unitSuffix) {
@@ -38,21 +234,37 @@ function syncRangeControl(sliderEl, numVal, unitSuffix) {
   }
 }
 
-function applyGlassMetricsToRoot(src) {
+function applyGlassMetricsToRoot(src, opts) {
   const s = src && typeof src === 'object' ? src : {};
+  const skipInputId = opts && opts.skipInputId ? String(opts.skipInputId) : '';
   const veil = clampInt(s.veil_opacity, 0, 90, DEFAULT_GLASS_METRICS.veil_opacity);
   const card = clampInt(s.card_opacity, 10, 95, DEFAULT_GLASS_METRICS.card_opacity);
   const blur = clampInt(s.glass_blur, 0, 40, DEFAULT_GLASS_METRICS.glass_blur);
   const bgBrightness = clampInt(s.bg_brightness, 20, 150, DEFAULT_GLASS_METRICS.bg_brightness);
   const bgSaturate = clampInt(s.bg_saturate, 0, 180, DEFAULT_GLASS_METRICS.bg_saturate);
   const bgBlur = clampInt(s.bg_blur, 0, 24, DEFAULT_GLASS_METRICS.bg_blur);
-  const cardRadius = clampInt(s.card_radius, 8, 28, DEFAULT_GLASS_METRICS.card_radius);
-  const bgZoom = clampInt(s.bg_zoom, 50, 250, DEFAULT_GLASS_METRICS.bg_zoom);
-  const bgOffsetX = clampInt(s.bg_offset_x, -50, 50, DEFAULT_GLASS_METRICS.bg_offset_x);
-  const bgOffsetY = clampInt(s.bg_offset_y, -50, 50, DEFAULT_GLASS_METRICS.bg_offset_y);
+  const cardRadius = clampInt(s.card_radius, 0, 32, DEFAULT_GLASS_METRICS.card_radius);
+  const bgZoom = clampInt(s.bg_zoom, 10, 500, DEFAULT_GLASS_METRICS.bg_zoom);
+  const bgOffsetX = clampFloat(s.bg_offset_x, -100, 100, DEFAULT_GLASS_METRICS.bg_offset_x, 1);
+  const bgOffsetY = clampFloat(s.bg_offset_y, -100, 100, DEFAULT_GLASS_METRICS.bg_offset_y, 1);
   const bgSize = s.bg_size === 'contain' ? 'contain' : 'cover';
-  const bgPositionX = (s.bg_position_x === 'left' || s.bg_position_x === 'right') ? s.bg_position_x : 'center';
-  const bgPosition = (s.bg_position === 'top' || s.bg_position === 'bottom') ? s.bg_position : 'center';
+
+  const bgFocusX = resolveFocusPercent(s.bg_focus_x, s.bg_position_x, mapLegacyPosXToFocus, DEFAULT_GLASS_METRICS.bg_focus_x);
+  const bgFocusY = resolveFocusPercent(s.bg_focus_y, s.bg_position, mapLegacyPosYToFocus, DEFAULT_GLASS_METRICS.bg_focus_y);
+  const bgPositionX = (s.bg_position_x === 'left' || s.bg_position_x === 'right' || s.bg_position_x === 'center') && s.bg_focus_x === undefined
+    ? s.bg_position_x
+    : mapFocusToLegacyPosX(bgFocusX);
+  const bgPosition = (s.bg_position === 'top' || s.bg_position === 'bottom' || s.bg_position === 'center') && s.bg_focus_y === undefined
+    ? s.bg_position
+    : mapFocusToLegacyPosY(bgFocusY);
+
+  const mobileBgCustom = s.mobile_bg_custom === true;
+  const mobileBgSize = s.mobile_bg_size === 'contain' ? 'contain' : 'cover';
+  const mobileBgFocusX = clampFloat(s.mobile_bg_focus_x, 0, 100, bgFocusX, 1);
+  const mobileBgFocusY = clampFloat(s.mobile_bg_focus_y, 0, 100, bgFocusY, 1);
+  const mobileBgZoom = clampInt(s.mobile_bg_zoom, 10, 500, DEFAULT_GLASS_METRICS.mobile_bg_zoom);
+  const mobileBgOffsetX = clampFloat(s.mobile_bg_offset_x, -100, 100, DEFAULT_GLASS_METRICS.mobile_bg_offset_x, 1);
+  const mobileBgOffsetY = clampFloat(s.mobile_bg_offset_y, -100, 100, DEFAULT_GLASS_METRICS.mobile_bg_offset_y, 1);
 
   currentAppearanceSettings.veil_opacity = veil;
   currentAppearanceSettings.card_opacity = card;
@@ -67,6 +279,15 @@ function applyGlassMetricsToRoot(src) {
   currentAppearanceSettings.bg_size = bgSize;
   currentAppearanceSettings.bg_position_x = bgPositionX;
   currentAppearanceSettings.bg_position = bgPosition;
+  currentAppearanceSettings.bg_focus_x = bgFocusX;
+  currentAppearanceSettings.bg_focus_y = bgFocusY;
+  currentAppearanceSettings.mobile_bg_custom = mobileBgCustom;
+  currentAppearanceSettings.mobile_bg_size = mobileBgSize;
+  currentAppearanceSettings.mobile_bg_focus_x = mobileBgFocusX;
+  currentAppearanceSettings.mobile_bg_focus_y = mobileBgFocusY;
+  currentAppearanceSettings.mobile_bg_zoom = mobileBgZoom;
+  currentAppearanceSettings.mobile_bg_offset_x = mobileBgOffsetX;
+  currentAppearanceSettings.mobile_bg_offset_y = mobileBgOffsetY;
 
   if (typeof document !== 'undefined' && document.documentElement && document.documentElement.style) {
     const rootStyle = document.documentElement.style;
@@ -82,9 +303,25 @@ function applyGlassMetricsToRoot(src) {
     rootStyle.setProperty('--bg-scale', ((bgZoom / 100) * (bgBlur > 0 ? 1.03 : 1)).toFixed(4));
     rootStyle.setProperty('--radius', cardRadius + 'px');
     rootStyle.setProperty('--bg-size', bgSize);
-    rootStyle.setProperty('--bg-pos-x', bgPositionX);
-    rootStyle.setProperty('--bg-pos-y', bgPosition);
-    rootStyle.setProperty('--bg-pos', bgPositionX + ' ' + bgPosition);
+    rootStyle.setProperty('--bg-pos-x', bgFocusX + '%');
+    rootStyle.setProperty('--bg-pos-y', bgFocusY + '%');
+    rootStyle.setProperty('--bg-pos', bgFocusX + '% ' + bgFocusY + '%');
+  }
+
+  if (typeof syncMobileBgOverrideStyle === 'function') {
+    syncMobileBgOverrideStyle({
+      mobile_bg_custom: mobileBgCustom,
+      mobile_bg_size: mobileBgSize,
+      mobile_bg_focus_x: mobileBgFocusX,
+      mobile_bg_focus_y: mobileBgFocusY,
+      mobile_bg_zoom: mobileBgZoom,
+      mobile_bg_offset_x: mobileBgOffsetX,
+      mobile_bg_offset_y: mobileBgOffsetY,
+    }, {
+      focusX: bgFocusX,
+      focusY: bgFocusY,
+      bgBlur,
+    });
   }
 
   const getEl = id => (typeof document !== 'undefined' && typeof document.getElementById === 'function') ? document.getElementById(id) : null;
@@ -98,27 +335,49 @@ function applyGlassMetricsToRoot(src) {
   syncRangeControl(getEl('sliderBgZoom'), bgZoom, '%');
   syncRangeControl(getEl('sliderBgOffsetX'), bgOffsetX, '%');
   syncRangeControl(getEl('sliderBgOffsetY'), bgOffsetY, '%');
+  syncRangeControl(getEl('sliderBgFocusX'), bgFocusX, '%');
+  syncRangeControl(getEl('sliderBgFocusY'), bgFocusY, '%');
+  syncRangeControl(getEl('sliderMobileBgFocusX'), mobileBgFocusX, '%');
+  syncRangeControl(getEl('sliderMobileBgFocusY'), mobileBgFocusY, '%');
+  syncRangeControl(getEl('sliderMobileBgZoom'), mobileBgZoom, '%');
+  syncRangeControl(getEl('sliderMobileBgOffsetX'), mobileBgOffsetX, '%');
+  syncRangeControl(getEl('sliderMobileBgOffsetY'), mobileBgOffsetY, '%');
 
-  const vEl = getEl('valVeilOpacity');
-  const cEl = getEl('valCardOpacity');
-  const bEl = getEl('valGlassBlur');
-  const bbEl = getEl('valBgBrightness');
-  const bsEl = getEl('valBgSaturate');
-  const bblEl = getEl('valBgBlur');
-  const crEl = getEl('valCardRadius');
-  const bzEl = getEl('valBgZoom');
-  const boxEl = getEl('valBgOffsetX');
-  const boyEl = getEl('valBgOffsetY');
-  if (vEl) vEl.textContent = veil + '%';
-  if (cEl) cEl.textContent = card + '%';
-  if (bEl) bEl.textContent = blur + 'px';
-  if (bbEl) bbEl.textContent = bgBrightness + '%';
-  if (bsEl) bsEl.textContent = bgSaturate + '%';
-  if (bblEl) bblEl.textContent = bgBlur + 'px';
-  if (crEl) crEl.textContent = cardRadius + 'px';
-  if (bzEl) bzEl.textContent = bgZoom + '%';
-  if (boxEl) boxEl.textContent = bgOffsetX + '%';
-  if (boyEl) boyEl.textContent = bgOffsetY + '%';
+  const setNumInput = (id, numVal) => {
+    if (skipInputId && id === skipInputId) return;
+    const el = getEl(id);
+    if (el) el.value = String(numVal);
+  };
+  setNumInput('inputCardRadius', cardRadius);
+  setNumInput('inputBgZoom', bgZoom);
+  setNumInput('inputBgOffsetX', bgOffsetX);
+  setNumInput('inputBgOffsetY', bgOffsetY);
+  setNumInput('inputBgFocusX', bgFocusX);
+  setNumInput('inputBgFocusY', bgFocusY);
+  setNumInput('inputMobileBgFocusX', mobileBgFocusX);
+  setNumInput('inputMobileBgFocusY', mobileBgFocusY);
+  setNumInput('inputMobileBgZoom', mobileBgZoom);
+  setNumInput('inputMobileBgOffsetX', mobileBgOffsetX);
+  setNumInput('inputMobileBgOffsetY', mobileBgOffsetY);
+
+  const setText = (id, text) => { const el = getEl(id); if (el) el.textContent = text; };
+  setText('valVeilOpacity', veil + '%');
+  setText('valCardOpacity', card + '%');
+  setText('valGlassBlur', blur + 'px');
+  setText('valBgBrightness', bgBrightness + '%');
+  setText('valBgSaturate', bgSaturate + '%');
+  setText('valBgBlur', bgBlur + 'px');
+  setText('valCardRadius', cardRadius + 'px');
+  setText('valBgZoom', bgZoom + '%');
+  setText('valBgOffsetX', bgOffsetX + '%');
+  setText('valBgOffsetY', bgOffsetY + '%');
+  setText('valBgFocusX', bgFocusX + '%');
+  setText('valBgFocusY', bgFocusY + '%');
+  setText('valMobileBgFocusX', mobileBgFocusX + '%');
+  setText('valMobileBgFocusY', mobileBgFocusY + '%');
+  setText('valMobileBgZoom', mobileBgZoom + '%');
+  setText('valMobileBgOffsetX', mobileBgOffsetX + '%');
+  setText('valMobileBgOffsetY', mobileBgOffsetY + '%');
 
   const sizeEl = getEl('selectBgSize');
   if (sizeEl) sizeEl.value = bgSize;
@@ -126,6 +385,20 @@ function applyGlassMetricsToRoot(src) {
   if (posXEl) posXEl.value = bgPositionX;
   const posEl = getEl('selBgPosition') || getEl('selectBgPosition');
   if (posEl) posEl.value = bgPosition;
+
+  const chkMob = getEl('chkMobileBgCustom');
+  if (chkMob) chkMob.checked = mobileBgCustom;
+  const mobWrap = getEl('mobileBgControlsWrap');
+  if (mobWrap && mobWrap.classList) mobWrap.classList.toggle('is-inactive', !mobileBgCustom);
+  const mobSizeEl = getEl('selectMobileBgSize');
+  if (mobSizeEl) mobSizeEl.value = mobileBgSize;
+
+  syncFocusPresetButtons('desktop-x', bgFocusX);
+  syncFocusPresetButtons('desktop-y', bgFocusY);
+  syncFocusPresetButtons('mobile-x', mobileBgFocusX);
+  syncFocusPresetButtons('mobile-y', mobileBgFocusY);
+
+  updateBgPreview();
 
   return {
     veil_opacity: veil,
@@ -141,22 +414,23 @@ function applyGlassMetricsToRoot(src) {
     bg_size: bgSize,
     bg_position_x: bgPositionX,
     bg_position: bgPosition,
+    bg_focus_x: bgFocusX,
+    bg_focus_y: bgFocusY,
+    mobile_bg_custom: mobileBgCustom,
+    mobile_bg_size: mobileBgSize,
+    mobile_bg_focus_x: mobileBgFocusX,
+    mobile_bg_focus_y: mobileBgFocusY,
+    mobile_bg_zoom: mobileBgZoom,
+    mobile_bg_offset_x: mobileBgOffsetX,
+    mobile_bg_offset_y: mobileBgOffsetY,
   };
 }
 
 function onGlassSliderInput() {
-  const sVeil = $('#sliderVeilOpacity');
-  const sCard = $('#sliderCardOpacity');
-  const sBlur = $('#sliderGlassBlur');
-  const sBright = $('#sliderBgBrightness');
-  const sSat = $('#sliderBgSaturate');
-  const sBgBlur = $('#sliderBgBlur');
-  const sRadius = $('#sliderCardRadius');
-  const sBgZoom = $('#sliderBgZoom');
-  const sBgOffsetX = $('#sliderBgOffsetX');
-  const sBgOffsetY = $('#sliderBgOffsetY');
-  const sSize = $('#selectBgSize');
-  const pickVal = (el, fallback) => (el && el.value !== undefined && el.value !== '') ? el.value : fallback;
+  const pickVal = (sel, fallback) => {
+    const el = $(sel);
+    return (el && el.value !== undefined && el.value !== '') ? el.value : fallback;
+  };
   const pickFirstSel = (sels, fallback) => {
     for (const sel of sels) {
       const el = $(sel);
@@ -164,22 +438,120 @@ function onGlassSliderInput() {
     }
     return fallback;
   };
+  const rawFocusX = pickVal('#sliderBgFocusX', undefined);
+  const rawFocusY = pickVal('#sliderBgFocusY', undefined);
+  const legacyPosX = pickFirstSel(['#selBgPositionX', '#selectBgPositionX'], currentAppearanceSettings.bg_position_x);
+  const legacyPosY = pickFirstSel(['#selBgPosition', '#selectBgPosition'], currentAppearanceSettings.bg_position);
+  const focusX = rawFocusX !== undefined ? clampFloat(rawFocusX, 0, 100, DEFAULT_GLASS_METRICS.bg_focus_x, 1) : mapLegacyPosXToFocus(legacyPosX, currentAppearanceSettings.bg_focus_x ?? 50);
+  const focusY = rawFocusY !== undefined ? clampFloat(rawFocusY, 0, 100, DEFAULT_GLASS_METRICS.bg_focus_y, 1) : mapLegacyPosYToFocus(legacyPosY, currentAppearanceSettings.bg_focus_y ?? 50);
+
+  const chkMob = $('#chkMobileBgCustom');
+  const mobileCustom = chkMob ? !!chkMob.checked : !!currentAppearanceSettings.mobile_bg_custom;
+
   const next = applyGlassMetricsToRoot({
-    veil_opacity: pickVal(sVeil, currentAppearanceSettings.veil_opacity),
-    card_opacity: pickVal(sCard, currentAppearanceSettings.card_opacity),
-    glass_blur: pickVal(sBlur, currentAppearanceSettings.glass_blur),
-    bg_brightness: pickVal(sBright, currentAppearanceSettings.bg_brightness),
-    bg_saturate: pickVal(sSat, currentAppearanceSettings.bg_saturate),
-    bg_blur: pickVal(sBgBlur, currentAppearanceSettings.bg_blur),
-    card_radius: pickVal(sRadius, currentAppearanceSettings.card_radius),
-    bg_zoom: pickVal(sBgZoom, currentAppearanceSettings.bg_zoom),
-    bg_offset_x: pickVal(sBgOffsetX, currentAppearanceSettings.bg_offset_x),
-    bg_offset_y: pickVal(sBgOffsetY, currentAppearanceSettings.bg_offset_y),
-    bg_size: pickVal(sSize, currentAppearanceSettings.bg_size),
-    bg_position_x: pickFirstSel(['#selBgPositionX', '#selectBgPositionX'], currentAppearanceSettings.bg_position_x),
-    bg_position: pickFirstSel(['#selBgPosition', '#selectBgPosition'], currentAppearanceSettings.bg_position),
+    veil_opacity: pickVal('#sliderVeilOpacity', currentAppearanceSettings.veil_opacity),
+    card_opacity: pickVal('#sliderCardOpacity', currentAppearanceSettings.card_opacity),
+    glass_blur: pickVal('#sliderGlassBlur', currentAppearanceSettings.glass_blur),
+    bg_brightness: pickVal('#sliderBgBrightness', currentAppearanceSettings.bg_brightness),
+    bg_saturate: pickVal('#sliderBgSaturate', currentAppearanceSettings.bg_saturate),
+    bg_blur: pickVal('#sliderBgBlur', currentAppearanceSettings.bg_blur),
+    card_radius: pickVal('#sliderCardRadius', currentAppearanceSettings.card_radius),
+    bg_zoom: pickVal('#sliderBgZoom', currentAppearanceSettings.bg_zoom),
+    bg_offset_x: pickVal('#sliderBgOffsetX', currentAppearanceSettings.bg_offset_x),
+    bg_offset_y: pickVal('#sliderBgOffsetY', currentAppearanceSettings.bg_offset_y),
+    bg_size: pickVal('#selectBgSize', currentAppearanceSettings.bg_size),
+    bg_focus_x: focusX,
+    bg_focus_y: focusY,
+    bg_position_x: mapFocusToLegacyPosX(focusX),
+    bg_position: mapFocusToLegacyPosY(focusY),
+    mobile_bg_custom: mobileCustom,
+    mobile_bg_size: pickVal('#selectMobileBgSize', currentAppearanceSettings.mobile_bg_size),
+    mobile_bg_focus_x: pickVal('#sliderMobileBgFocusX', currentAppearanceSettings.mobile_bg_focus_x ?? focusX),
+    mobile_bg_focus_y: pickVal('#sliderMobileBgFocusY', currentAppearanceSettings.mobile_bg_focus_y ?? focusY),
+    mobile_bg_zoom: pickVal('#sliderMobileBgZoom', currentAppearanceSettings.mobile_bg_zoom),
+    mobile_bg_offset_x: pickVal('#sliderMobileBgOffsetX', currentAppearanceSettings.mobile_bg_offset_x),
+    mobile_bg_offset_y: pickVal('#sliderMobileBgOffsetY', currentAppearanceSettings.mobile_bg_offset_y),
   });
   saveAppearanceSettings(next);
+}
+
+// 紧凑数字微调输入框双向联动（输入中保留光标，失焦/回车时归位显示）
+function applyGlassNumberField(fieldKey, inputEl, commit) {
+  const spec = GLASS_NUMBER_FIELD_SPECS[fieldKey];
+  if (!spec) return;
+  const rawStr = inputEl && inputEl.value !== undefined ? String(inputEl.value).trim() : '';
+  const fallback = currentAppearanceSettings[fieldKey] !== undefined
+    ? currentAppearanceSettings[fieldKey]
+    : DEFAULT_GLASS_METRICS[fieldKey];
+
+  if (rawStr === '' || rawStr === '-' || rawStr === '+' || rawStr === '.' || rawStr === '-.' || rawStr === '+.') {
+    if (!commit) return;
+    const restored = applyGlassMetricsToRoot(Object.assign({}, currentAppearanceSettings, { [fieldKey]: fallback }));
+    saveAppearanceSettings(restored);
+    return;
+  }
+
+  const parsed = Number(rawStr);
+  if (!Number.isFinite(parsed)) {
+    if (!commit) return;
+    const restored = applyGlassMetricsToRoot(Object.assign({}, currentAppearanceSettings, { [fieldKey]: fallback }));
+    saveAppearanceSettings(restored);
+    return;
+  }
+
+  const normalized = spec.decimals > 0
+    ? clampFloat(parsed, spec.min, spec.max, fallback, spec.decimals)
+    : clampInt(Math.round(parsed), spec.min, spec.max, fallback);
+
+  const patch = Object.assign({}, currentAppearanceSettings, { [fieldKey]: normalized });
+  if (fieldKey === 'bg_focus_x') {
+    patch.bg_position_x = mapFocusToLegacyPosX(normalized);
+  } else if (fieldKey === 'bg_focus_y') {
+    patch.bg_position = mapFocusToLegacyPosY(normalized);
+  }
+  const next = applyGlassMetricsToRoot(patch, commit ? null : { skipInputId: spec.inputId });
+  saveAppearanceSettings(next);
+}
+
+function onGlassNumberInput(fieldKey, inputEl) {
+  applyGlassNumberField(fieldKey, inputEl, false);
+}
+
+function onGlassNumberCommit(fieldKey, inputEl) {
+  applyGlassNumberField(fieldKey, inputEl, true);
+}
+
+function setBgFocusPreset(target, axis, val) {
+  const clamped = clampFloat(val, 0, 100, 50, 1);
+  const patch = Object.assign({}, currentAppearanceSettings);
+  if (target === 'mobile') {
+    if (axis === 'x') patch.mobile_bg_focus_x = clamped;
+    else patch.mobile_bg_focus_y = clamped;
+  } else {
+    if (axis === 'x') {
+      patch.bg_focus_x = clamped;
+      patch.bg_position_x = mapFocusToLegacyPosX(clamped);
+    } else {
+      patch.bg_focus_y = clamped;
+      patch.bg_position = mapFocusToLegacyPosY(clamped);
+    }
+  }
+  const next = applyGlassMetricsToRoot(patch);
+  saveAppearanceSettings(next);
+}
+
+function copyDesktopBgToMobile() {
+  const patch = Object.assign({}, currentAppearanceSettings, {
+    mobile_bg_size: currentAppearanceSettings.bg_size === 'contain' ? 'contain' : 'cover',
+    mobile_bg_focus_x: clampFloat(currentAppearanceSettings.bg_focus_x, 0, 100, 50, 1),
+    mobile_bg_focus_y: clampFloat(currentAppearanceSettings.bg_focus_y, 0, 100, 50, 1),
+    mobile_bg_zoom: clampInt(currentAppearanceSettings.bg_zoom, 10, 500, 100),
+    mobile_bg_offset_x: clampFloat(currentAppearanceSettings.bg_offset_x, -100, 100, 0, 1),
+    mobile_bg_offset_y: clampFloat(currentAppearanceSettings.bg_offset_y, -100, 100, 0, 1),
+  });
+  const next = applyGlassMetricsToRoot(patch);
+  saveAppearanceSettings(next);
+  toast('已将桌面端背景参数同步至窄屏配置', 'ok');
 }
 
 async function resetGlassMetrics() {
@@ -213,7 +585,9 @@ function onFontSizeSliderInput(val) {
 function applyBg(v) {
   if (!v) return;
   document.documentElement.style.setProperty('--bg-img', v);
+  currentAppearanceSettings.background_display = v;
   if (typeof applyThemeColorFromBg === 'function') applyThemeColorFromBg(v);
+  updateBgPreview();
 }
 
 function isSafeCssBgValue(val) {
@@ -892,6 +1266,83 @@ function bindTransientDrag(targetEl, handlers) {
     });
   }
 })();
+
+(function initBgPreviewInteractions() {
+  const previewCanvas = $('#bgPreviewCanvas');
+  if (!previewCanvas) return;
+
+  const applyFocusFromEvent = (e) => {
+    const rect = typeof previewCanvas.getBoundingClientRect === 'function' ? previewCanvas.getBoundingClientRect() : null;
+    if (!rect || !rect.width || !rect.height) return;
+    const pos = getPaletteClientXY(e);
+    const fx = clampFloat(Math.max(0, Math.min(1, (pos.x - rect.left) / rect.width)) * 100, 0, 100, 50, 1);
+    const fy = clampFloat(Math.max(0, Math.min(1, (pos.y - rect.top) / rect.height)) * 100, 0, 100, 50, 1);
+    const patch = Object.assign({}, currentAppearanceSettings);
+    if (isPreviewEditingMobile()) {
+      patch.mobile_bg_focus_x = fx;
+      patch.mobile_bg_focus_y = fy;
+    } else {
+      patch.bg_focus_x = fx;
+      patch.bg_focus_y = fy;
+      patch.bg_position_x = mapFocusToLegacyPosX(fx);
+      patch.bg_position = mapFocusToLegacyPosY(fy);
+    }
+    const next = applyGlassMetricsToRoot(patch);
+    saveAppearanceSettings(next);
+  };
+
+  bindTransientDrag(previewCanvas, {
+    onStart: (e) => {
+      if (previewCanvas.classList) previewCanvas.classList.add('is-dragging');
+      applyFocusFromEvent(e);
+    },
+    onMove: applyFocusFromEvent,
+    onEnd: () => {
+      if (previewCanvas.classList) previewCanvas.classList.remove('is-dragging');
+    },
+  });
+
+  if (typeof previewCanvas.addEventListener === 'function') {
+    previewCanvas.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 1 : 0.1;
+      let dx = 0;
+      let dy = 0;
+      if (e.key === 'ArrowLeft') dx = -step;
+      else if (e.key === 'ArrowRight') dx = step;
+      else if (e.key === 'ArrowUp') dy = -step;
+      else if (e.key === 'ArrowDown') dy = step;
+      else return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      const patch = Object.assign({}, currentAppearanceSettings);
+      if (isPreviewEditingMobile()) {
+        const curX = clampFloat(patch.mobile_bg_focus_x, 0, 100, clampFloat(patch.bg_focus_x, 0, 100, 50, 1), 1);
+        const curY = clampFloat(patch.mobile_bg_focus_y, 0, 100, clampFloat(patch.bg_focus_y, 0, 100, 50, 1), 1);
+        patch.mobile_bg_focus_x = clampFloat(curX + dx, 0, 100, curX, 1);
+        patch.mobile_bg_focus_y = clampFloat(curY + dy, 0, 100, curY, 1);
+      } else {
+        const curX = clampFloat(patch.bg_focus_x, 0, 100, 50, 1);
+        const curY = clampFloat(patch.bg_focus_y, 0, 100, 50, 1);
+        const nx = clampFloat(curX + dx, 0, 100, curX, 1);
+        const ny = clampFloat(curY + dy, 0, 100, curY, 1);
+        patch.bg_focus_x = nx;
+        patch.bg_focus_y = ny;
+        patch.bg_position_x = mapFocusToLegacyPosX(nx);
+        patch.bg_position = mapFocusToLegacyPosY(ny);
+      }
+      const next = applyGlassMetricsToRoot(patch);
+      saveAppearanceSettings(next);
+    });
+  }
+})();
+
+if (typeof window !== 'undefined') {
+  window.onGlassNumberInput = onGlassNumberInput;
+  window.onGlassNumberCommit = onGlassNumberCommit;
+  window.setBgFocusPreset = setBgFocusPreset;
+  window.setBgPreviewAspect = setBgPreviewAspect;
+  window.copyDesktopBgToMobile = copyDesktopBgToMobile;
+  window.updateBgPreview = updateBgPreview;
+}
 
 function renderGradientStops(stealFocus = true) {
   const container = $('#gradientStops');

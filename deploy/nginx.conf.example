@@ -1,34 +1,154 @@
-# 替换证书路径与域名/IP。日志默认关闭以避免记录含凭据包的查询参数。
+# Gemini Platform Proxy 生产级 Nginx 反向代理参考模板
+# 要求：Nginx 1.25.1+（原生支持 `http2 on;`）
+# 使用前请替换：
+#   1. `example.com` -> 你的实际域名
+#   2. `/etc/ssl/your-service/*.pem` -> 你的 TLS 证书与私钥路径
+#   3. `127.0.0.1:2156` -> 你的后端监听端口（蓝绿部署场景可将 upstream 拆为独立 include 文件）
+# 说明：默认关闭 access_log 以避免日志记录含凭据包的查询参数（如 `?key=`）。
+
+upstream gpp_backend {
+    server 127.0.0.1:2156;
+    keepalive 64;
+    keepalive_requests 10000;
+    keepalive_timeout 60s;
+}
+
+server {
+    listen 80;
+    server_name example.com;
+    access_log off;
+
+    # ACME HTTP-01 证书申请/续签验证目录（按需调整 root 路径）
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 308 https://$host$request_uri;
+    }
+}
+
 server {
     listen 443 ssl;
     http2 on;
-    server_name _;
+    server_name example.com;
 
     ssl_certificate /etc/ssl/your-service/fullchain.pem;
     ssl_certificate_key /etc/ssl/your-service/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
 
     large_client_header_buffers 4 128k;
     client_max_body_size 128m;
     access_log off;
-    error_log /dev/null;
+    # 如需彻底静音错误日志可改为 `error_log /dev/null;`
+    error_log /var/log/nginx/error.log error;
 
-    # 禁止外网访问内部实例切换接口
-    location ~ ^/[^/]+/api/internal/peer/ {
-        return 404;
+    # 1. 精确静态入口：仅根路径跳转状态页，屏蔽未知扫描路径 302 引流
+    #    （若未启用公开状态页，可将 `location = /` 改为 `return 404;`）
+    location = / {
+        return 302 /status;
     }
 
-    location / {
-        proxy_pass http://127.0.0.1:2156;
+    location = /favicon.ico {
+        access_log off;
+        log_not_found off;
+        add_header Cache-Control "public, max-age=86400";
+        return 204;
+    }
+
+    location = /robots.txt {
+        access_log off;
+        default_type text/plain;
+        add_header Cache-Control "public, max-age=86400";
+        return 200 "User-agent: *\nDisallow: /\n";
+    }
+
+    # 2. 最高正则优先级：封锁所有内部蓝绿对等协调接口（无论是否带 16 位后台前缀）
+    location ~* /api/internal/peer/ {
+        return 403;
+    }
+
+    # 3. 公开页面、状态数据、凭据生成页、Discord 认证与健康检查：开启上游缓冲与 Gzip
+    #    （后端已自带 Content-Encoding: gzip 时 Nginx 自动跳过二次压缩并透传 ETag/304）
+    location ~ ^/(?:status(?:\.js|\.css|-theme\.js|/data|/personal|/background(?:\.jpg)?)?|credentials(?:\.js|\.css|-theme\.js)?|auth/discord/(?:login|callback|logout|me|rotate-pass)|healthz)$ {
+        proxy_pass http://gpp_backend;
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+
+        proxy_buffering on;
+        proxy_buffer_size 16k;
+        proxy_buffers 8 32k;
+        proxy_busy_buffers_size 64k;
+        proxy_cache off;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        send_timeout 60s;
+
+        gzip on;
+        gzip_vary on;
+        gzip_proxied any;
+        gzip_comp_level 5;
+        gzip_min_length 1024;
+        gzip_types text/plain text/css application/json application/javascript text/javascript image/svg+xml;
+    }
+
+    # 4. Gemini 流式推理独立路由（必须位于通用 API 正则之前）：
+    #    严格关闭缓冲与 Gzip，防止 `/no/` 透传无 `?alt=sse` 的 JSON 数组流被 zlib 缓冲卡顿
+    location ~ "^/(?:express/|v1(?:beta1?|alpha)?/|[-A-Za-z0-9_]+/(?:yes|no)/|[A-Za-z0-9]{16}/).*:streamGenerateContent$" {
+        proxy_pass http://gpp_backend;
+        proxy_http_version 1.1;
         proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+
         proxy_buffering off;
         proxy_request_buffering off;
+        proxy_cache off;
+        gzip off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+        send_timeout 3600s;
+    }
+
+    # 5. 其余模型推理接口与 16 位管理后台：
+    #    - SSE 流（text/event-stream）不在 gzip_types 中，保持零压缩零缓冲；
+    #    - 非流式 JSON（如 :generateContent、/models、管理 API）与后台资源自动 Gzip。
+    location ~ "^/(?:express/|v1(?:beta1?|alpha)?/|[-A-Za-z0-9_]+/(?:yes|no)/|[A-Za-z0-9]{16}(?:/|$))" {
+        proxy_pass http://gpp_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        send_timeout 3600s;
+
+        gzip on;
+        gzip_vary on;
+        gzip_proxied any;
+        gzip_comp_level 5;
+        gzip_min_length 1024;
+        gzip_types text/plain text/css application/json application/javascript text/javascript image/svg+xml;
+    }
+
+    # 6. 兜底拦截所有未知扫描路径
+    location / {
+        return 404;
     }
 }

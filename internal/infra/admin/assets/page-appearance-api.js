@@ -54,6 +54,15 @@ async function flushAppearanceSettings() {
   if (currentAppearanceSettings.bg_size) patch.bg_size = currentAppearanceSettings.bg_size;
   if (currentAppearanceSettings.bg_position_x) patch.bg_position_x = currentAppearanceSettings.bg_position_x;
   if (currentAppearanceSettings.bg_position) patch.bg_position = currentAppearanceSettings.bg_position;
+  if (currentAppearanceSettings.bg_focus_x !== undefined) patch.bg_focus_x = currentAppearanceSettings.bg_focus_x;
+  if (currentAppearanceSettings.bg_focus_y !== undefined) patch.bg_focus_y = currentAppearanceSettings.bg_focus_y;
+  if (typeof currentAppearanceSettings.mobile_bg_custom === 'boolean') patch.mobile_bg_custom = currentAppearanceSettings.mobile_bg_custom;
+  if (currentAppearanceSettings.mobile_bg_size) patch.mobile_bg_size = currentAppearanceSettings.mobile_bg_size;
+  if (currentAppearanceSettings.mobile_bg_focus_x !== undefined) patch.mobile_bg_focus_x = currentAppearanceSettings.mobile_bg_focus_x;
+  if (currentAppearanceSettings.mobile_bg_focus_y !== undefined) patch.mobile_bg_focus_y = currentAppearanceSettings.mobile_bg_focus_y;
+  if (currentAppearanceSettings.mobile_bg_zoom !== undefined) patch.mobile_bg_zoom = currentAppearanceSettings.mobile_bg_zoom;
+  if (currentAppearanceSettings.mobile_bg_offset_x !== undefined) patch.mobile_bg_offset_x = currentAppearanceSettings.mobile_bg_offset_x;
+  if (currentAppearanceSettings.mobile_bg_offset_y !== undefined) patch.mobile_bg_offset_y = currentAppearanceSettings.mobile_bg_offset_y;
   if (currentAppearanceSettings.font_size) patch.font_size = currentAppearanceSettings.font_size;
   if (currentAppearanceSettings.font_color_type) patch.font_color_type = currentAppearanceSettings.font_color_type;
   if (currentAppearanceSettings.font_color) patch.font_color = currentAppearanceSettings.font_color;

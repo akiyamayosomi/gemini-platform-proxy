@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const assetsDir = path.join(__dirname, '../internal/infra/admin/assets');
 const pageModelsSource = fs.readFileSync(path.join(assetsDir, 'page-models.js'), 'utf8');
+const pageEngineSource = fs.readFileSync(path.join(assetsDir, 'page-engine.js'), 'utf8');
 const apiSource = fs.readFileSync(path.join(assetsDir, 'api.js'), 'utf8');
 const adminSource = fs.readFileSync(path.join(assetsDir, 'admin.js'), 'utf8');
 const utilsSource = fs.readFileSync(path.join(assetsDir, 'utils.js'), 'utf8');
@@ -181,16 +182,32 @@ function createHarness(opts = {}) {
     return elements.get(id);
   }
 
-  const tabButtons = ['specs', 'policy', 'prices'].map((mtab) => {
+  const tabButtons = ['specs', 'prices'].map((mtab) => {
     const btn = makeEl('tab_' + mtab);
     btn.dataset = { mtab };
     return btn;
   });
+  const engineTabButtons = ['race', 'policy', 'limits', 'headers'].map((etab) => {
+    const btn = makeEl('etab_' + etab);
+    btn.dataset = { etab };
+    return btn;
+  });
+  const policySubButtons = ['normal', 'takeover'].map((policysub) => {
+    const btn = makeEl('policysub_' + policysub);
+    btn.dataset = { policysub };
+    return btn;
+  });
 
   const windowObj = {
+    location: { origin: 'https://panel.example.test' },
     hasUnsavedModels: false,
+    hasUnsavedEngine: false,
+    hasUnsavedPolicy: false,
+    hasUnsavedFingerprint: false,
     addEventListener() {},
   };
+
+  let settingsGetCount = 0;
 
   const ctx = vm.createContext({
     $: (sel) => getEl(sel),
@@ -204,11 +221,32 @@ function createHarness(opts = {}) {
     document: {
       querySelectorAll(sel) {
         if (sel === '#page-models .models-tab') return tabButtons;
+        if (sel === '[data-etab]') return engineTabButtons;
+        if (sel === '[data-policysub]') return policySubButtons;
         return [];
       },
       addEventListener() {},
     },
     API: {
+      express: {
+        async getSettings() {
+          return {
+            winner_timeout_seconds: 0,
+            stream_heartbeat_seconds: 5,
+            settings: {
+              locations: ['global'],
+              retry_interval_seconds: 3,
+              switch_after_429: 3,
+              attempt_wait_timeout_seconds: 600,
+              stream_idle_timeout_seconds: 600,
+              response_idle_timeout_seconds: 1200,
+              exit_cooldown_seconds: 60,
+              upstream_header_mode: 'forward',
+            },
+          };
+        },
+        async putSettings() { return { ok: true }; },
+      },
       models: {
         async get() {
           const effective = { ...JSON.parse(JSON.stringify(builtinSpecs)) };
@@ -243,7 +281,12 @@ function createHarness(opts = {}) {
       },
       settings: {
         async get() {
-          return { settings: JSON.parse(JSON.stringify(serverSettings)) };
+          settingsGetCount++;
+          const out = { settings: JSON.parse(JSON.stringify(serverSettings)) };
+          if (opts.takeoverRecommended !== undefined) {
+            out.takeover_mode_recommended = JSON.parse(JSON.stringify(opts.takeoverRecommended));
+          }
+          return out;
         },
         async put(updates) {
           putSettingsCalls.push(JSON.parse(JSON.stringify(updates)));
@@ -254,11 +297,24 @@ function createHarness(opts = {}) {
     },
   });
 
+  vm.runInContext(pageEngineSource, ctx);
   vm.runInContext(pageModelsSource, ctx);
-  return { ctx, getEl, windowObj, putModelsCalls, putSettingsCalls, toasts, tabButtons, dirtyRegistrations };
+  return {
+    ctx,
+    getEl,
+    windowObj,
+    putModelsCalls,
+    putSettingsCalls,
+    toasts,
+    tabButtons,
+    engineTabButtons,
+    policySubButtons,
+    dirtyRegistrations,
+    getSettingsGetCount: () => settingsGetCount,
+  };
 }
 
-test('loads models workbench with 3 sub-tabs (raw tab removed), single-column toggles, and 1:1 unique alias input', async () => {
+test('loads models workbench with 2 sub-tabs (policy migrated to engine, raw tab removed), single-column toggles, and 1:1 unique alias input', async () => {
   const h = createHarness();
   await h.ctx.loadModels();
 
@@ -429,12 +485,18 @@ test('clones model and deletes custom model (including its alias) while protecti
   assert.ok(!('lab' in h.putModelsCalls[0].alias_map));
 });
 
-test('global model policy tab renders output/image defaults, dual-mode safety_settings, and 5 forced_tool settings', async () => {
+test('engine default policy tab lazy-loads on switchEngineTab(policy), renders output/image defaults, takeover_mode, safety_settings, forced_tool, and integrates with AdminDirty engine handler', async () => {
   const policyValues = {
     mp_force_max_output_tokens: { checked: true },
     mp_force_return_thoughts: { checked: true },
     mp_strip_trailing_thoughts: { checked: true },
+    mp_inject_stream_tool_args: { checked: true },
     mp_default_thinking_level: { value: '高' },
+    mp_non_stream_mode: { value: 'upstream_stream' },
+    mp_unsupported_thinking_policy: { value: 'default' },
+    mp_mixed_tools_policy: { value: 'strip_external' },
+    mp_anti_truncate_other_tools_policy: { value: 'error' },
+    mp_error_response_mode: { value: 'chat_reply' },
     mp_default_image_size: { value: '8K' },
     mp_default_response_modalities: { value: '仅图片' },
     mp_safety_settings_mode: { value: 'merge' },
@@ -451,16 +513,44 @@ test('global model policy tab renders output/image defaults, dual-mode safety_se
   };
 
   const h = createHarness();
-  await h.ctx.loadModels();
+  await h.ctx.loadEngineCenter();
+  assert.equal(h.getEl('engineTabPolicy').classList.contains('hidden'), true);
+  assert.equal(h.getEl('modelsPolicyForm').innerHTML, '', 'policy panel must lazily load only when entering policy tab');
+
+  h.ctx.switchEngineTab('policy');
+  await new Promise(setImmediate);
+  assert.equal(h.getEl('engineTabPolicy').classList.contains('hidden'), false);
+  assert.equal(h.getEl('engineTabRace').classList.contains('hidden'), true);
   for (const [id, patch] of Object.entries(policyValues)) {
     Object.assign(h.getEl(id), patch);
   }
 
   const policyHtml = h.getEl('modelsPolicyForm').innerHTML;
+  assert.match(policyHtml, /data-policysub="normal"/);
+  assert.match(policyHtml, /data-policysub="takeover"/);
+  assert.match(policyHtml, /接管模式（\/takeover-mode）/);
+  assert.match(policyHtml, /从常规策略复制/);
+  assert.match(policyHtml, /一键填入推荐预设/);
+  assert.doesNotMatch(policyHtml, /傻瓜/, 'policy UI must never contain forbidden word');
   assert.match(policyHtml, /id="mp_force_max_output_tokens"/);
   assert.match(policyHtml, /id="mp_force_return_thoughts"/);
   assert.match(policyHtml, /id="mp_strip_trailing_thoughts"/);
+  assert.match(policyHtml, /id="mp_inject_stream_tool_args"/);
+  assert.match(policyHtml, /id="tm_inject_stream_tool_args"/);
+  assert.match(policyHtml, /纯外部工具时自动注入流式工具参数/);
+  assert.match(policyHtml, /<option value="error"[^>]*>直接返回报错（HTTP 400）<\/option>/);
   assert.match(policyHtml, /id="mp_default_thinking_level"/);
+  assert.match(policyHtml, /id="mp_non_stream_mode"/);
+  assert.match(policyHtml, /id="mp_unsupported_thinking_policy"/);
+  assert.match(policyHtml, /id="mp_mixed_tools_policy"/);
+  assert.match(policyHtml, /id="mp_anti_truncate_other_tools_policy"/);
+  assert.match(policyHtml, /id="mp_error_response_mode"/);
+  assert.match(policyHtml, /id="tm_error_response_mode"/);
+  assert.match(policyHtml, /错误响应形式（error_response_mode）/);
+  assert.match(policyHtml, /<option value="standard"[^>]*>标准 HTTP 错误（默认）<\/option>/);
+  assert.match(policyHtml, /<option value="auth_chat_reply"[^>]*>仅认证引导用聊天回复<\/option>/);
+  assert.match(policyHtml, /<option value="chat_reply"[^>]*>全部使用聊天回复（HTTP 200）<\/option>/);
+  assert.match(policyHtml, /仅对对话生成接口生效，\/express\/no 始终保持标准 HTTP 状态码，后台统计始终记录真实失败状态/);
   assert.match(policyHtml, /id="mp_default_image_size"/);
   assert.match(policyHtml, /<option value="8K"/);
   assert.match(policyHtml, /id="mp_default_response_modalities"/);
@@ -480,11 +570,52 @@ test('global model policy tab renders output/image defaults, dual-mode safety_se
   const ok = await h.ctx.saveModelPolicy();
   assert.equal(ok, true);
   assert.equal(h.putSettingsCalls.length, 1);
+  const expectedDefaultTakeover = {
+    force_max_output_tokens: true,
+    force_return_thoughts: true,
+    force_return_thoughts_gemini: false,
+    strip_trailing_thoughts: true,
+    default_thinking_level: '高',
+    force_override_thinking: false,
+    non_stream_mode: 'upstream_stream',
+    unsupported_thinking_policy: 'default',
+    ignore_client_sampling_params: true,
+    strip_explicit_cache: true,
+    mixed_tools_policy: 'disable_stream_args',
+    anti_truncate_other_tools_policy: 'coexist',
+    inject_stream_tool_args: false,
+    force_anti_truncate: false,
+    search_grounding_mode: 'keep',
+    strip_external_tools: false,
+    strip_structured_output: false,
+    safety_settings_mode: 'replace',
+    safety_settings: {
+      HARM_CATEGORY_HATE_SPEECH: 'OFF',
+      HARM_CATEGORY_DANGEROUS_CONTENT: 'OFF',
+      HARM_CATEGORY_SEXUALLY_EXPLICIT: 'OFF',
+      HARM_CATEGORY_HARASSMENT: 'OFF',
+    },
+    default_image_size: '4K',
+    default_response_modalities: '图文',
+    force_thought_signature_fallback: true,
+    force_convert_trailing_prefill: true,
+    force_convert_trailing_system: false,
+    queue_timeout_seconds: 0,
+    priority_headers_mode: 'keep',
+    error_response_mode: 'standard',
+  };
   assert.deepEqual(h.putSettingsCalls[0], {
     force_max_output_tokens: true,
     force_return_thoughts: true,
     strip_trailing_thoughts: true,
+    inject_stream_tool_args: true,
+    force_convert_trailing_system: false,
     default_thinking_level: '高',
+    non_stream_mode: 'upstream_stream',
+    unsupported_thinking_policy: 'default',
+    mixed_tools_policy: 'strip_external',
+    anti_truncate_other_tools_policy: 'error',
+    error_response_mode: 'chat_reply',
     default_image_size: '8K',
     default_response_modalities: '仅图片',
     safety_settings_mode: 'merge',
@@ -500,22 +631,31 @@ test('global model policy tab renders output/image defaults, dual-mode safety_se
     forced_tool_prompt_enabled: true,
     forced_tool_description: '自定义工具描述',
     forced_tool_prompt: '请调用 {{tool_name}}',
+    takeover_mode: expectedDefaultTakeover,
   });
 
-  // Empty settings fall back to global defaults: 中 / 4K / 图文
+  // Empty settings fall back to global defaults: 中 / off / error / disable_stream_args / coexist / 4K / 图文
   const hDefault = createHarness({ settings: {} });
-  await hDefault.ctx.loadModels();
+  await hDefault.ctx.loadEnginePolicy();
   const defPolicyHtml = hDefault.getEl('modelsPolicyForm').innerHTML;
   assert.match(defPolicyHtml, /<option value="中" selected>中<\/option>/);
   assert.match(defPolicyHtml, /<option value="4K" selected>4K<\/option>/);
   assert.match(defPolicyHtml, /<option value="图文" selected>图文<\/option>/);
   assert.match(defPolicyHtml, /<option value="replace" selected>/);
+  assert.match(defPolicyHtml, /<option value="standard" selected>标准 HTTP 错误（默认）<\/option>/);
   assert.equal(await hDefault.ctx.saveModelPolicy(), true);
   assert.deepEqual(hDefault.putSettingsCalls[0], {
     force_max_output_tokens: false,
     force_return_thoughts: false,
     strip_trailing_thoughts: false,
+    inject_stream_tool_args: false,
+    force_convert_trailing_system: false,
     default_thinking_level: '中',
+    non_stream_mode: 'off',
+    unsupported_thinking_policy: 'error',
+    mixed_tools_policy: 'disable_stream_args',
+    anti_truncate_other_tools_policy: 'coexist',
+    error_response_mode: 'standard',
     default_image_size: '4K',
     default_response_modalities: '图文',
     safety_settings_mode: 'replace',
@@ -530,7 +670,145 @@ test('global model policy tab renders output/image defaults, dual-mode safety_se
     forced_tool_prompt_enabled: true,
     forced_tool_description: '把你要对用户说的全部内容原样、完整、逐字地放进 content 字段。不要总结、不要省略、不要改写、不要加任何前后缀或额外说明。content 字段的内容会直接展示给用户，调用之外不要输出任何内容。',
     forced_tool_prompt: '请只通过工具 {{tool_name}} 回复：把你需要对用户说的全部内容完整放进它的 content 参数，不要在工具调用之外输出任何文字。',
+    takeover_mode: expectedDefaultTakeover,
   });
+});
+
+test('takeover_mode sub-tab switches cleanly, copies shared fields from normal policy, applies server recommended preset, and validates queue_timeout_seconds', async () => {
+  const serverRecommended = {
+    force_max_output_tokens: true,
+    force_return_thoughts: true,
+    force_return_thoughts_gemini: true,
+    strip_trailing_thoughts: true,
+    default_thinking_level: '超高',
+    force_override_thinking: true,
+    non_stream_mode: 'fake_stream',
+    unsupported_thinking_policy: 'remove',
+    ignore_client_sampling_params: true,
+    strip_explicit_cache: true,
+    mixed_tools_policy: 'strip_builtin',
+    anti_truncate_other_tools_policy: 'error',
+    inject_stream_tool_args: false,
+    force_anti_truncate: true,
+    search_grounding_mode: 'force_on',
+    strip_external_tools: false,
+    strip_structured_output: true,
+    safety_settings_mode: 'replace',
+    safety_settings: {
+      HARM_CATEGORY_HATE_SPEECH: 'OFF',
+      HARM_CATEGORY_DANGEROUS_CONTENT: 'OFF',
+      HARM_CATEGORY_SEXUALLY_EXPLICIT: 'OFF',
+      HARM_CATEGORY_HARASSMENT: 'OFF',
+      HARM_CATEGORY_JAILBREAK: 'OFF',
+    },
+    default_image_size: '2K',
+    default_response_modalities: '仅图片',
+    force_thought_signature_fallback: true,
+    force_convert_trailing_prefill: true,
+    force_convert_trailing_system: false,
+    queue_timeout_seconds: 180,
+    priority_headers_mode: 'force_off',
+    error_response_mode: 'standard',
+  };
+
+  const h = createHarness({
+    settings: {
+      force_max_output_tokens: false,
+      force_return_thoughts: false,
+      strip_trailing_thoughts: false,
+      inject_stream_tool_args: true,
+      force_convert_trailing_system: true,
+      default_thinking_level: '低',
+      non_stream_mode: 'stream',
+      unsupported_thinking_policy: 'remove',
+      mixed_tools_policy: 'error',
+      anti_truncate_other_tools_policy: 'error',
+      error_response_mode: 'auth_chat_reply',
+      default_image_size: '1K',
+      default_response_modalities: '仅图片',
+      safety_settings_mode: 'merge',
+      safety_settings: {
+        HARM_CATEGORY_HATE_SPEECH: 'BLOCK_NONE',
+        HARM_CATEGORY_DANGEROUS_CONTENT: 'OFF',
+      },
+      takeover_mode: {
+        force_anti_truncate: true,
+        queue_timeout_seconds: 90,
+        priority_headers_mode: 'force_on',
+        error_response_mode: 'chat_reply',
+      },
+    },
+    takeoverRecommended: serverRecommended,
+  });
+
+  await h.ctx.loadEnginePolicy();
+  assert.equal(h.getEl('tm_force_anti_truncate').checked, true);
+  assert.equal(h.getEl('tm_queue_timeout_seconds').value, '90');
+  assert.equal(h.getEl('tm_priority_headers_mode').value, 'force_on');
+  assert.equal(h.getEl('tm_error_response_mode').value, 'chat_reply');
+
+  // Sub-tab switch toggles hidden & aria-selected without marking dirty
+  h.ctx.switchPolicySubTab('takeover');
+  assert.equal(h.getEl('policySubNormal').classList.contains('hidden'), true);
+  assert.equal(h.getEl('policySubTakeover').classList.contains('hidden'), false);
+  assert.equal(h.windowObj.hasUnsavedPolicy, false);
+  assert.equal(h.windowObj.hasUnsavedEngine, false);
+  assert.equal(h.windowObj.hasUnsavedModels, false);
+
+  // Copy shared fields from normal policy preserves takeover-only flags and marks engine/policy dirty (NOT models)
+  h.ctx.copyNormalPolicyToTakeover();
+  assert.equal(h.windowObj.hasUnsavedPolicy, true);
+  assert.equal(h.windowObj.hasUnsavedEngine, true);
+  assert.equal(h.dirtyRegistrations.engine.isDirty(), true);
+  assert.equal(h.windowObj.hasUnsavedModels, false);
+  assert.equal(h.dirtyRegistrations.models.isDirty(), false);
+  assert.equal(h.getEl('tm_default_thinking_level').value, '低');
+  assert.equal(h.getEl('tm_non_stream_mode').value, 'stream');
+  assert.equal(h.getEl('tm_unsupported_thinking_policy').value, 'remove');
+  assert.equal(h.getEl('tm_mixed_tools_policy').value, 'error');
+  assert.equal(h.getEl('tm_anti_truncate_other_tools_policy').value, 'error');
+  assert.equal(h.getEl('tm_error_response_mode').value, 'auth_chat_reply');
+  assert.equal(h.getEl('tm_inject_stream_tool_args').checked, true);
+  assert.equal(h.getEl('tm_force_convert_trailing_system').checked, true);
+  assert.equal(h.getEl('tm_safety_settings_mode').value, 'merge');
+  assert.equal(h.getEl('tm_safety_HARM_CATEGORY_HATE_SPEECH').value, 'BLOCK_NONE');
+  assert.equal(h.getEl('tm_default_image_size').value, '1K');
+  assert.equal(h.getEl('tm_default_response_modalities').value, '仅图片');
+  // Takeover-only fields remain intact
+  assert.equal(h.getEl('tm_force_anti_truncate').checked, true);
+  assert.equal(h.getEl('tm_queue_timeout_seconds').value, '90');
+  assert.equal(h.getEl('tm_priority_headers_mode').value, 'force_on');
+
+  // Apply server recommended preset fills all takeover fields (including inject_stream_tool_args=false)
+  h.ctx.applyTakeoverRecommendedPreset();
+  assert.equal(h.getEl('tm_inject_stream_tool_args').checked, false);
+  assert.equal(h.getEl('tm_force_convert_trailing_system').checked, false);
+  assert.equal(h.getEl('tm_anti_truncate_other_tools_policy').value, 'error');
+  assert.equal(h.getEl('tm_error_response_mode').value, 'standard');
+  assert.equal(h.getEl('tm_force_return_thoughts_gemini').checked, true);
+  assert.equal(h.getEl('tm_default_thinking_level').value, '超高');
+  assert.equal(h.getEl('tm_force_override_thinking').checked, true);
+  assert.equal(h.getEl('tm_non_stream_mode').value, 'fake_stream');
+  assert.equal(h.getEl('tm_search_grounding_mode').value, 'force_on');
+  assert.equal(h.getEl('tm_strip_structured_output').checked, true);
+  assert.equal(h.getEl('tm_queue_timeout_seconds').value, '180');
+  assert.equal(h.getEl('tm_priority_headers_mode').value, 'force_off');
+  assert.equal(h.getEl('tm_safety_HARM_CATEGORY_JAILBREAK').value, 'OFF');
+
+  // Negative or fractional queue_timeout_seconds is rejected before API put
+  h.getEl('tm_queue_timeout_seconds').value = '-5';
+  assert.equal(await h.ctx.saveModelPolicy(), false);
+  assert.equal(h.putSettingsCalls.length, 0);
+  h.getEl('tm_queue_timeout_seconds').value = '12.5';
+  assert.equal(await h.ctx.saveModelPolicy(), false);
+  assert.equal(h.putSettingsCalls.length, 0);
+
+  h.getEl('tm_queue_timeout_seconds').value = '180';
+  assert.equal(await h.dirtyRegistrations.engine.save(), true);
+  assert.equal(h.windowObj.hasUnsavedPolicy, false);
+  assert.equal(h.windowObj.hasUnsavedEngine, false);
+  assert.equal(h.putSettingsCalls.length, 1);
+  assert.deepEqual(h.putSettingsCalls[0].takeover_mode, serverRecommended);
 });
 
 test('escapes untrusted model IDs and aliases against XSS', async () => {
@@ -638,7 +916,7 @@ test('keeps allow_auto_ratio and supported_ratios["auto"] symmetrically synchron
   assert.equal(saved.default_ratio, '1:1');
 });
 
-test('static contract check: all 34 ModelSpec keys (incl. global_endpoint_only), 3 tabs, and unified sidebar-bottom save bar', () => {
+test('static contract check: all 34 ModelSpec keys (incl. global_endpoint_only), 2 models tabs + 4 engine tabs with migrated policy, and unified sidebar-bottom save bar', () => {
   const allSpecKeys = [
     'family', 'input_token_limit', 'max_output_tokens',
     'allow_temperature', 'max_temperature', 'default_temperature',
@@ -658,16 +936,20 @@ test('static contract check: all 34 ModelSpec keys (incl. global_endpoint_only),
   assert.match(adminSource, /AdminDirty\.isDirty\(curPage\)/);
   assert.match(utilsSource, /page === 'models' && window\.hasUnsavedModels/);
   assert.match(htmlSource, /id="modelsTabSpecs"/);
-  assert.match(htmlSource, /id="modelsTabPolicy"/);
   assert.match(htmlSource, /id="modelsTabPrices"/);
+  assert.match(htmlSource, /id="engineTabPolicy"/);
+  assert.match(htmlSource, /data-etab="policy"/);
+  assert.doesNotMatch(htmlSource, /id="modelsTabPolicy"/, 'default policy tab must be migrated from #page-models to #page-engine');
+  assert.doesNotMatch(htmlSource, /data-mtab="policy"/, '#page-models must no longer render policy sub-tab');
   assert.match(htmlSource, /id="sidebarSaveBar"/);
   assert.doesNotMatch(htmlSource, /data-save-bar="models"/, 'top-right page save bar must be consolidated into #sidebarSaveBar');
   assert.doesNotMatch(htmlSource, /id="modelsTabRaw"/, 'raw text tab must be deleted');
   assert.doesNotMatch(htmlSource, /id="modelsDirtyBadge"/, 'duplicate local dirty badge must be deleted');
   assert.doesNotMatch(pageModelsSource, /[\u{1F300}-\u{1FAFF}]/u, 'page-models.js must not contain emoji');
+  assert.doesNotMatch(pageEngineSource, /[\u{1F300}-\u{1FAFF}]/u, 'page-engine.js must not contain emoji');
 });
 
-test('prices sub-tab integrates into models workbench and saves via unified AdminDirty handler', async () => {
+test('prices sub-tab integrates into models workbench (2 tabs) and saves via unified AdminDirty handler', async () => {
   const h = createHarness({
     settings: {
       model_prices: [{ model: 'gemini-4-argon', input_per_million: 1.5, output_per_million: 12, cached_input_per_million: 0.3 }],
@@ -685,7 +967,10 @@ test('prices sub-tab integrates into models workbench and saves via unified Admi
   h.ctx.switchModelsTab('prices');
   assert.equal(h.getEl('modelsTabPrices').classList.contains('hidden'), false);
   assert.equal(h.getEl('modelsTabSpecs').classList.contains('hidden'), true);
-  assert.equal(h.getEl('modelsTabPolicy').classList.contains('hidden'), true);
+  // Passing retired 'policy' to switchModelsTab falls back cleanly to 'specs'
+  h.ctx.switchModelsTab('policy');
+  assert.equal(h.getEl('modelsTabSpecs').classList.contains('hidden'), false);
+  assert.equal(h.getEl('modelsTabPrices').classList.contains('hidden'), true);
   assert.ok(h.dirtyRegistrations.models, 'models page must register unified AdminDirty handler');
 });
 test('variant suffix switches load, trigger dirty state, and persist via saveModels', async () => {

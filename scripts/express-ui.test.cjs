@@ -511,3 +511,73 @@ test('personal accounts batch text import deduplicates project_id,key pairs and 
     ],
   );
 });
+
+test('engine exit node selection & exploration strategy loads defaults, validates rank3 >= rank2 and bounds, preserves 0/false, and hot-saves', async () => {
+  const h = createWorkbenchHarness();
+  await h.run('loadEngineCenter()');
+  await settle();
+
+  assert.equal(h.element('exExitExplorationInterval').value, 5);
+  assert.equal(h.element('exExitSuccessWindowHours').value, 168);
+  assert.equal(h.element('exExitRank2Threshold').value, 3);
+  assert.equal(h.element('exExitRank3Threshold').value, 10);
+  assert.equal(h.element('exExitAllowBorrowCooling').checked, true);
+
+  // Valid custom values including 0 (disable exploration) and false (forbid borrowing cooling)
+  h.element('exExitExplorationInterval').value = '0';
+  h.element('exExitSuccessWindowHours').value = '24';
+  h.element('exExitRank2Threshold').value = '5';
+  h.element('exExitRank3Threshold').value = '15';
+  h.element('exExitAllowBorrowCooling').checked = false;
+  assert.equal(await h.run('saveEngineRaceSettings({preventDefault(){}})'), true);
+  const saved = JSON.parse(h.calls.filter(c => c.url.endsWith('/express/settings') && c.options.method === 'PUT').at(-1).options.body);
+  assert.equal(saved.exit_exploration_interval, 0);
+  assert.equal(saved.exit_success_window_hours, 24);
+  assert.equal(saved.exit_rank2_threshold, 5);
+  assert.equal(saved.exit_rank3_threshold, 15);
+  assert.equal(saved.exit_allow_borrow_cooling, false);
+  assert.match(h.toasts.at(-1).msg, /热生效/);
+
+  // Validation: rank3 < rank2 must fail with clear error toast
+  const putCountBefore = h.calls.filter(c => c.url.endsWith('/express/settings') && c.options.method === 'PUT').length;
+  h.element('exExitRank2Threshold').value = '12';
+  h.element('exExitRank3Threshold').value = '8';
+  assert.equal(await h.run('saveEngineRaceSettings({preventDefault(){}})'), false);
+  assert.equal(h.toasts.at(-1).type, 'err');
+  assert.match(h.toasts.at(-1).msg, /高级节点晋升门槛不能小于中级节点晋升门槛/);
+
+  // Validation: out-of-range exploration interval & window hours rejected
+  h.element('exExitRank3Threshold').value = '20';
+  h.element('exExitExplorationInterval').value = '1001';
+  assert.equal(await h.run('saveEngineRaceSettings({preventDefault(){}})'), false);
+  h.element('exExitExplorationInterval').value = '5';
+  h.element('exExitSuccessWindowHours').value = '0';
+  assert.equal(await h.run('saveEngineRaceSettings({preventDefault(){}})'), false);
+  h.element('exExitSuccessWindowHours').value = '721';
+  assert.equal(await h.run('saveEngineRaceSettings({preventDefault(){}})'), false);
+  assert.equal(h.calls.filter(c => c.url.endsWith('/express/settings') && c.options.method === 'PUT').length, putCountBefore);
+
+  // Explicit 0 and false from server are preserved on reload
+  const hZero = createWorkbenchHarness();
+  hZero.expressSettings.settings.exit_exploration_interval = 0;
+  hZero.expressSettings.settings.exit_success_window_hours = 48;
+  hZero.expressSettings.settings.exit_rank2_threshold = 4;
+  hZero.expressSettings.settings.exit_rank3_threshold = 12;
+  hZero.expressSettings.settings.exit_allow_borrow_cooling = false;
+  await hZero.run('loadEngineCenter()');
+  await settle();
+  assert.equal(hZero.element('exExitExplorationInterval').value, 0);
+  assert.equal(hZero.element('exExitSuccessWindowHours').value, 48);
+  assert.equal(hZero.element('exExitRank2Threshold').value, 4);
+  assert.equal(hZero.element('exExitRank3Threshold').value, 12);
+  assert.equal(hZero.element('exExitAllowBorrowCooling').checked, false);
+
+  const adminHtml = fs.readFileSync(path.join(assetsDir, 'admin.html'), 'utf8');
+  assert.ok(adminHtml.includes('出口节点选取与探索策略'));
+  assert.ok(adminHtml.includes('保存后平滑热生效，不中断在途请求'));
+  assert.ok(adminHtml.includes('id="exExitExplorationInterval"'));
+  assert.ok(adminHtml.includes('id="exExitSuccessWindowHours"'));
+  assert.ok(adminHtml.includes('id="exExitRank2Threshold"'));
+  assert.ok(adminHtml.includes('id="exExitRank3Threshold"'));
+  assert.ok(adminHtml.includes('id="exExitAllowBorrowCooling"'));
+});

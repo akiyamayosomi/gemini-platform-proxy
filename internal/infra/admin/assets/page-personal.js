@@ -7,7 +7,7 @@ let personalGeneration = 0;
 let currentPersonalOutboundMode = 'direct';
 let personalOutboundExplicitlySet = false;
 
-const PERSONAL_ROTATION_MODES = ['random_start', 'random', 'sequential'];
+const PERSONAL_ROTATION_MODES = ['random_start', 'random', 'sequential', 'continue'];
 
 function normalizePersonalRotationMode(raw) {
   const val = String(raw || '').trim();

@@ -46,8 +46,21 @@ function httpLogSaveCols(cols) {
 }
 
 function fmtHTTPTime(ts) {
-  const d = new Date(ts * 1000);
-  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+  if (typeof formatAppDateTime === 'function') {
+    return formatAppDateTime(ts, { unit: 'sec' });
+  }
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return '-';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(d);
+  const m = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const hr = m.hour === '24' ? '00' : m.hour;
+  return `${m.year}-${m.month}-${m.day} ${hr}:${m.minute}:${m.second}`;
 }
 
 // httpLogFilterQS 收集全部筛选条件（列表与导出共用）。
@@ -77,8 +90,11 @@ function httpLogFilterQS() {
   return qs;
 }
 
-// datetimeLocalToUnix 把 datetime-local 输入值转 Unix 秒（空/非法返回 0）。
+// datetimeLocalToUnix 按服务端配置时区把 datetime-local 输入值转 Unix 秒（空/非法返回 0）。
 function datetimeLocalToUnix(v) {
+  if (typeof appDatetimeLocalToUnix === 'function') {
+    return appDatetimeLocalToUnix(v);
+  }
   if (!v) return 0;
   const ms = new Date(v).getTime();
   return isNaN(ms) ? 0 : Math.floor(ms / 1000);

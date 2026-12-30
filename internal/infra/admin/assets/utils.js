@@ -1,3 +1,286 @@
+const DEFAULT_APP_TIMEZONE = 'Asia/Shanghai';
+let _appTimezone = DEFAULT_APP_TIMEZONE;
+let _appTimezoneLabel = 'UTC+8';
+const _appTzPartsDtfCache = new Map();
+const _appTzOffsetDtfCache = new Map();
+
+function isValidAppTimezone(tzName) {
+  const clean = String(tzName ?? '').trim();
+  if (!clean || clean.toLowerCase() === 'local') return false;
+  try {
+    const dtf = new Intl.DateTimeFormat('en-US', { timeZone: clean });
+    return !!(dtf && dtf.resolvedOptions && dtf.resolvedOptions().timeZone);
+  } catch (_) {
+    return false;
+  }
+}
+
+function _getAppTzPartsDtf(tzName) {
+  let dtf = _appTzPartsDtfCache.get(tzName);
+  if (!dtf) {
+    dtf = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tzName,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    _appTzPartsDtfCache.set(tzName, dtf);
+  }
+  return dtf;
+}
+
+function _formatOffsetMinutesLabel(offsetMin) {
+  if (!Number.isFinite(offsetMin) || offsetMin === 0) return 'UTC';
+  const sign = offsetMin > 0 ? '+' : '-';
+  const abs = Math.abs(Math.round(offsetMin));
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  if (m === 0) return `UTC${sign}${h}`;
+  return `UTC${sign}${h}:${String(m).padStart(2, '0')}`;
+}
+
+function computeTimezoneOffsetLabel(tzName, dateOrMs) {
+  const tz = isValidAppTimezone(tzName) ? String(tzName).trim() : DEFAULT_APP_TIMEZONE;
+  const d = dateOrMs instanceof Date
+    ? dateOrMs
+    : (dateOrMs !== undefined && dateOrMs !== null ? new Date(normalizeAppTimestampMs(dateOrMs)) : new Date());
+  const target = Number.isNaN(d.getTime()) ? new Date() : d;
+  try {
+    let dtf = _appTzOffsetDtfCache.get(tz);
+    if (!dtf) {
+      dtf = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        timeZoneName: 'shortOffset',
+      });
+      _appTzOffsetDtfCache.set(tz, dtf);
+    }
+    const parts = dtf.formatToParts(target);
+    const tzPart = parts.find(p => p.type === 'timeZoneName');
+    const raw = tzPart ? String(tzPart.value || '').trim() : '';
+    if (raw) {
+      if (raw === 'GMT' || raw === 'UTC' || raw === 'GMT+0' || raw === 'GMT-0' || raw === 'UTC+0' || raw === 'UTC-0') {
+        return 'UTC';
+      }
+      const m = raw.match(/^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+      if (m) {
+        const sign = m[1];
+        const hours = parseInt(m[2], 10);
+        const mins = m[3] ? parseInt(m[3], 10) : 0;
+        if (hours === 0 && mins === 0) return 'UTC';
+        return mins > 0
+          ? `UTC${sign}${hours}:${String(mins).padStart(2, '0')}`
+          : `UTC${sign}${hours}`;
+      }
+    }
+  } catch (_) {}
+  try {
+    const p = getAppDateParts(target.getTime(), { timeZone: tz, unit: 'ms' });
+    if (p) {
+      const wallUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
+      const diffMin = Math.round((wallUtc - Math.floor(target.getTime() / 1000) * 1000) / 60000);
+      return _formatOffsetMinutesLabel(diffMin);
+    }
+  } catch (_) {}
+  return tz === DEFAULT_APP_TIMEZONE ? 'UTC+8' : 'UTC';
+}
+
+function syncAppTimezoneHints() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const tz = getAppTimezone();
+  const label = getAppTimezoneLabel();
+  document.querySelectorAll('[data-app-tz-label]').forEach(el => {
+    el.textContent = label;
+  });
+  document.querySelectorAll('[data-app-tz-name]').forEach(el => {
+    el.textContent = tz;
+  });
+  document.querySelectorAll('[data-app-tz-summary]').forEach(el => {
+    el.textContent = `${tz} · ${label}`;
+  });
+}
+
+function setAppTimezone(tzName, tzLabel) {
+  const raw = String(tzName ?? '').trim();
+  const nextTz = raw === '' ? DEFAULT_APP_TIMEZONE : raw;
+  if (!isValidAppTimezone(nextTz)) return false;
+  _appTimezone = nextTz;
+  const cleanLabel = String(tzLabel ?? '').trim();
+  _appTimezoneLabel = cleanLabel || computeTimezoneOffsetLabel(nextTz);
+  syncAppTimezoneHints();
+  return true;
+}
+
+function getAppTimezone() {
+  return _appTimezone || DEFAULT_APP_TIMEZONE;
+}
+
+function getAppTimezoneLabel(dateOrMs) {
+  if (dateOrMs !== undefined && dateOrMs !== null) {
+    return computeTimezoneOffsetLabel(getAppTimezone(), dateOrMs);
+  }
+  return _appTimezoneLabel || computeTimezoneOffsetLabel(getAppTimezone());
+}
+
+function normalizeAppTimestampMs(tsSecOrMs, unit) {
+  if (tsSecOrMs instanceof Date) {
+    const t = tsSecOrMs.getTime();
+    return Number.isFinite(t) ? t : NaN;
+  }
+  if (tsSecOrMs === null || tsSecOrMs === undefined || tsSecOrMs === '') return NaN;
+  let n = Number(tsSecOrMs);
+  if (!Number.isFinite(n)) {
+    if (typeof tsSecOrMs === 'string') {
+      const parsed = Date.parse(tsSecOrMs);
+      return Number.isFinite(parsed) ? parsed : NaN;
+    }
+    return NaN;
+  }
+  if (n <= 0) return NaN;
+  if (unit === 'ms') return n;
+  if (unit === 'sec') return n * 1000;
+  return Math.abs(n) >= 1e12 ? n : n * 1000;
+}
+
+function getAppDateParts(tsSecOrMs, opts) {
+  const o = typeof opts === 'string' ? { timeZone: opts } : (opts || {});
+  const ms = normalizeAppTimestampMs(tsSecOrMs, o.unit);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const tz = (o.timeZone && isValidAppTimezone(o.timeZone)) ? String(o.timeZone).trim() : getAppTimezone();
+  try {
+    const parts = _getAppTzPartsDtf(tz).formatToParts(d);
+    const out = { year: '', month: '', day: '', hour: '', minute: '', second: '' };
+    for (const p of parts) {
+      if (p.type in out) out[p.type] = p.value;
+    }
+    if (out.hour === '24') out.hour = '00';
+    return out;
+  } catch (_) {
+    const pad = v => String(v).padStart(2, '0');
+    return {
+      year: String(d.getUTCFullYear()).padStart(4, '0'),
+      month: pad(d.getUTCMonth() + 1),
+      day: pad(d.getUTCDate()),
+      hour: pad(d.getUTCHours()),
+      minute: pad(d.getUTCMinutes()),
+      second: pad(d.getUTCSeconds()),
+    };
+  }
+}
+
+function formatAppDateTime(tsSecOrMs, opts) {
+  const o = opts || {};
+  const fallback = o.fallback !== undefined ? o.fallback : '-';
+  const p = getAppDateParts(tsSecOrMs, o);
+  if (!p) return fallback;
+  const sep = o.separator !== undefined ? o.separator : ' ';
+  const timeStr = o.withSeconds === false ? `${p.hour}:${p.minute}` : `${p.hour}:${p.minute}:${p.second}`;
+  return `${p.year}-${p.month}-${p.day}${sep}${timeStr}`;
+}
+
+function formatAppDate(tsSecOrMs, opts) {
+  const o = opts || {};
+  const fallback = o.fallback !== undefined ? o.fallback : '-';
+  const p = getAppDateParts(tsSecOrMs, o);
+  if (!p) return fallback;
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function formatAppTime(tsSecOrMs, opts) {
+  const o = opts || {};
+  const fallback = o.fallback !== undefined ? o.fallback : '-';
+  const p = getAppDateParts(tsSecOrMs, o);
+  if (!p) return fallback;
+  return o.withSeconds === false ? `${p.hour}:${p.minute}` : `${p.hour}:${p.minute}:${p.second}`;
+}
+
+function unixToAppDatetimeLocal(sec, opts) {
+  const o = opts || {};
+  const p = getAppDateParts(sec, { timeZone: o.timeZone, unit: o.unit });
+  if (!p) return '';
+  return o.withSeconds
+    ? `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`
+    : `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+}
+
+function appDatetimeLocalToUnix(val, opts) {
+  const raw = String(val ?? '').trim();
+  if (!raw) return 0;
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return 0;
+  const year = parseInt(m[1], 10);
+  const month = parseInt(m[2], 10);
+  const day = parseInt(m[3], 10);
+  const hour = parseInt(m[4], 10);
+  const minute = parseInt(m[5], 10);
+  const second = m[6] !== undefined ? parseInt(m[6], 10) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return 0;
+  }
+  const targetWallUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(targetWallUtcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return 0;
+  }
+
+  const tz = (opts && opts.timeZone && isValidAppTimezone(opts.timeZone))
+    ? String(opts.timeZone).trim()
+    : getAppTimezone();
+
+  const wallUtcMsAt = (epochMs) => {
+    const p = getAppDateParts(epochMs, { timeZone: tz, unit: 'ms' });
+    if (!p) return NaN;
+    return Date.UTC(
+      parseInt(p.year, 10),
+      parseInt(p.month, 10) - 1,
+      parseInt(p.day, 10),
+      parseInt(p.hour, 10),
+      parseInt(p.minute, 10),
+      parseInt(p.second, 10),
+    );
+  };
+
+  let guess = targetWallUtcMs;
+  const visited = [];
+  for (let i = 0; i < 4; i++) {
+    const wall = wallUtcMsAt(guess);
+    if (!Number.isFinite(wall)) return 0;
+    const off = wall - guess;
+    const next = targetWallUtcMs - off;
+    visited.push({ epoch: guess, wall });
+    if (next === guess) break;
+    guess = next;
+  }
+
+  const finalWall = wallUtcMsAt(guess);
+  if (finalWall === targetWallUtcMs) {
+    // 夏令时回拨存在两个合法 UTC 时刻时，优先返回较早的一次以保持确定性。
+    for (const stepMs of [3600000, 1800000]) {
+      const earlier = guess - stepMs;
+      if (wallUtcMsAt(earlier) === targetWallUtcMs) {
+        guess = earlier;
+        break;
+      }
+    }
+    return Math.floor(guess / 1000);
+  }
+
+  // 夏令时春跳间隙（本地墙钟不存在）：优先落在跳跃后的时刻。
+  visited.push({ epoch: guess, wall: finalWall });
+  const afterGap = visited.find(v => v.wall > targetWallUtcMs);
+  const chosen = afterGap ? afterGap.epoch : guess;
+  return Number.isFinite(chosen) ? Math.floor(chosen / 1000) : 0;
+}
+
 function $(s) { return document.querySelector(s); }
 function $$(s) { return Array.from(document.querySelectorAll(s)); }
 

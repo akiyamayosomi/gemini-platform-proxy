@@ -187,6 +187,7 @@ test('nodes pagination slices in memory with zero network calls, tabs update ari
   let lastSignal = null;
   let pendingProgress = null;
   const confirms = [];
+  const traceQueryCalls = [];
 
   const nodes75 = Array.from({ length: 75 }, (_, i) => ({
     name: `node-${i + 1}`,
@@ -207,6 +208,7 @@ test('nodes pagination slices in memory with zero network calls, tabs update ari
     esc: s => String(s ?? ''),
     _tmap: { vless: 'VLESS' },
     toast() {},
+    openTraceQuery(opts) { traceQueryCalls.push(JSON.parse(JSON.stringify(opts))); },
     showConfirm(opts, onOk) { confirms.push(opts); return onOk && onOk(); },
     setTimeout(fn, ms) { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
@@ -254,6 +256,22 @@ test('nodes pagination slices in memory with zero network calls, tabs update ari
   assert.equal(settingsGetCalls, 0, 'loadNodes must not issue redundant API.settings.get');
   assert.equal(dom.get('nodesBody').children.length, 50);
   assert.equal(dom.get('nodesPageNumDisplay').textContent, '1 / 2');
+
+  // 出口节点行操作区应含「查请求」快捷入口并跳 openTraceQuery({ q, mode: 'node' })
+  const firstRowActionTd = dom.get('nodesBody').children[0].children.at(-1);
+  const traceNodeBtn = firstRowActionTd.children.find(b => b.dataset && b.dataset.action === 'trace-node');
+  assert.ok(traceNodeBtn, 'exit node row must include trace-node shortcut button');
+  assert.equal(traceNodeBtn.textContent, '查请求');
+  assert.equal(traceNodeBtn.dataset.nodeName, 'node-1');
+  dom.get('nodesBody').dispatch('click', {
+    target: {
+      closest(sel) {
+        if (sel === '[data-action]' || sel === 'button[data-action]') return traceNodeBtn;
+        return null;
+      },
+    },
+  });
+  assert.deepEqual(traceQueryCalls, [{ q: 'node-1', mode: 'node' }]);
 
   // 跨页全选条使用 flex 布局，且跨页全选后同步更新 #selCount
   context.toggleSelectAllNodesCheckbox({ checked: true });
@@ -524,6 +542,7 @@ test('page-httplog exports json or csv according to #httpLogExportFormat and use
     $: sel => dom.document.querySelector(sel),
     esc: s => String(s ?? ''),
     toast() {},
+    openTraceQuery(opts) { traceQueryCalls.push(JSON.parse(JSON.stringify(opts))); },
     showConfirm(opts, onOk) { confirms.push(opts); return onOk && onOk(); },
     API: {
       httpLog: {
@@ -534,7 +553,16 @@ test('page-httplog exports json or csv according to #httpLogExportFormat and use
     },
   });
 
+  vm.runInContext(readAsset('utils.js'), context);
+  context.toast = () => {};
+  context.showConfirm = (opts, onOk) => { confirms.push(opts); return onOk && onOk(); };
   vm.runInContext(readAsset('page-httplog.js'), context);
+
+  // 验证 HTTP 日志时间与 datetime-local 筛选严格按服务端配置时区换算
+  context.setAppTimezone('Asia/Kolkata');
+  const expectedUtc = Math.floor(Date.UTC(2026, 6, 15, 12, 30, 0) / 1000);
+  assert.equal(context.fmtHTTPTime(expectedUtc), '2026-07-15 18:00:00');
+  assert.equal(context.datetimeLocalToUnix('2026-07-15T18:00'), expectedUtc);
 
   dom.get('httpLogExportFormat').value = 'csv';
   context.httpLogExport();
@@ -622,6 +650,7 @@ test('page-appearance avoids PAGE_CACHE crash, prevents XSS in presets, leaks ze
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     $: sel => dom.document.querySelector(sel),
     toast() {},
+    openTraceQuery(opts) { traceQueryCalls.push(JSON.parse(JSON.stringify(opts))); },
     showConfirm(opts, onOk) { confirms.push(opts); return onOk && onOk(); },
     setTimeout(fn) { return 1; },
     clearTimeout() {},
@@ -795,14 +824,28 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
   dom.get('sliderBgSaturate').max = '180';
   dom.get('sliderBgBlur').min = '0';
   dom.get('sliderBgBlur').max = '24';
-  dom.get('sliderCardRadius').min = '8';
-  dom.get('sliderCardRadius').max = '28';
-  dom.get('sliderBgZoom').min = '50';
-  dom.get('sliderBgZoom').max = '250';
-  dom.get('sliderBgOffsetX').min = '-50';
-  dom.get('sliderBgOffsetX').max = '50';
-  dom.get('sliderBgOffsetY').min = '-50';
-  dom.get('sliderBgOffsetY').max = '50';
+  dom.get('sliderCardRadius').min = '0';
+  dom.get('sliderCardRadius').max = '32';
+  dom.get('sliderBgZoom').min = '10';
+  dom.get('sliderBgZoom').max = '500';
+  dom.get('sliderBgOffsetX').min = '-100';
+  dom.get('sliderBgOffsetX').max = '100';
+  dom.get('sliderBgOffsetY').min = '-100';
+  dom.get('sliderBgOffsetY').max = '100';
+  dom.get('sliderBgFocusX').min = '0';
+  dom.get('sliderBgFocusX').max = '100';
+  dom.get('sliderBgFocusY').min = '0';
+  dom.get('sliderBgFocusY').max = '100';
+  dom.get('sliderMobileBgFocusX').min = '0';
+  dom.get('sliderMobileBgFocusX').max = '100';
+  dom.get('sliderMobileBgFocusY').min = '0';
+  dom.get('sliderMobileBgFocusY').max = '100';
+  dom.get('sliderMobileBgZoom').min = '10';
+  dom.get('sliderMobileBgZoom').max = '500';
+  dom.get('sliderMobileBgOffsetX').min = '-100';
+  dom.get('sliderMobileBgOffsetX').max = '100';
+  dom.get('sliderMobileBgOffsetY').min = '-100';
+  dom.get('sliderMobileBgOffsetY').max = '100';
   dom.get('sliderFontSize').min = '12';
   dom.get('sliderFontSize').max = '18';
 
@@ -874,9 +917,13 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
   assert.equal(rootStyle.getPropertyValue('--bg-scale'), '1.2875');
   assert.equal(rootStyle.getPropertyValue('--radius'), '22px');
   assert.equal(rootStyle.getPropertyValue('--bg-size'), 'contain');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos-x'), 'left');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos-y'), 'top');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos'), 'left top');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos-x'), '0%');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos-y'), '0%');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos'), '0% 0%');
+  assert.equal(dom.get('sliderBgFocusX').value, '0');
+  assert.equal(dom.get('sliderBgFocusY').value, '0');
+  assert.equal(dom.get('valBgFocusX').textContent, '0%');
+  assert.equal(dom.get('valBgFocusY').textContent, '0%');
   assert.equal(dom.get('selBgPositionX').value, 'left');
   assert.equal(dom.get('selBgPosition').value, 'top');
   assert.equal(rootStyle.getPropertyValue('--base-font-size'), '15px');
@@ -907,8 +954,8 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
   dom.get('sliderBgOffsetX').value = '12';
   dom.get('sliderBgOffsetY').value = '-25';
   dom.get('selectBgSize').value = 'contain';
-  dom.get('selBgPositionX').value = 'right';
-  dom.get('selBgPosition').value = 'bottom';
+  dom.get('sliderBgFocusX').value = '100';
+  dom.get('sliderBgFocusY').value = '100';
   context.onGlassSliderInput();
   assert.equal(rootStyle.getPropertyValue('--veil-alpha'), '0.10');
   assert.equal(rootStyle.getPropertyValue('--card-alpha'), '0.35');
@@ -922,9 +969,9 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
   assert.equal(rootStyle.getPropertyValue('--bg-scale'), '1.5450');
   assert.equal(rootStyle.getPropertyValue('--radius'), '16px');
   assert.equal(rootStyle.getPropertyValue('--bg-size'), 'contain');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos-x'), 'right');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos-y'), 'bottom');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos'), 'right bottom');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos-x'), '100%');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos-y'), '100%');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos'), '100% 100%');
   assert.equal(dom.get('valVeilOpacity').textContent, '10%');
   assert.equal(dom.get('valCardOpacity').textContent, '35%');
   assert.equal(dom.get('valGlassBlur').textContent, '8px');
@@ -947,9 +994,18 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
     bg_size: 'contain',
     bg_position_x: 'right',
     bg_position: 'bottom',
+    bg_focus_x: 100,
+    bg_focus_y: 100,
+    mobile_bg_custom: false,
+    mobile_bg_size: 'cover',
+    mobile_bg_focus_x: 0,
+    mobile_bg_focus_y: 0,
+    mobile_bg_zoom: 100,
+    mobile_bg_offset_x: 0,
+    mobile_bg_offset_y: 0,
   });
 
-  // 3. resetGlassMetrics restores all 13 defaults (including zoom 100%, offsets 0%, and both axes to 'center') and persists immediately
+  // 3. resetGlassMetrics restores all defaults (including focus 50%/50% and mobile defaults) and persists immediately
   await context.resetGlassMetrics();
   assert.equal(rootStyle.getPropertyValue('--veil-alpha'), '0.67');
   assert.equal(rootStyle.getPropertyValue('--card-alpha'), '0.67');
@@ -963,9 +1019,11 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
   assert.equal(rootStyle.getPropertyValue('--bg-scale'), '1.0000');
   assert.equal(rootStyle.getPropertyValue('--radius'), '16px');
   assert.equal(rootStyle.getPropertyValue('--bg-size'), 'cover');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos-x'), 'center');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos-y'), 'center');
-  assert.equal(rootStyle.getPropertyValue('--bg-pos'), 'center center');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos-x'), '50%');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos-y'), '50%');
+  assert.equal(rootStyle.getPropertyValue('--bg-pos'), '50% 50%');
+  assert.equal(dom.get('sliderBgFocusX').value, '50');
+  assert.equal(dom.get('sliderBgFocusY').value, '50');
   assert.equal(dom.get('selBgPositionX').value, 'center');
   assert.equal(dom.get('selBgPosition').value, 'center');
   assert.deepEqual(putPayloads.at(-1), {
@@ -982,6 +1040,15 @@ test('appearance glass & background sliders (veil/card/blur/brightness/saturate/
     bg_size: 'cover',
     bg_position_x: 'center',
     bg_position: 'center',
+    bg_focus_x: 50,
+    bg_focus_y: 50,
+    mobile_bg_custom: false,
+    mobile_bg_size: 'cover',
+    mobile_bg_focus_x: 50,
+    mobile_bg_focus_y: 50,
+    mobile_bg_zoom: 100,
+    mobile_bg_offset_x: 0,
+    mobile_bg_offset_y: 0,
   });
 
   // 4. Clicking "自定义主题色" (setFontColorType('specified')) immediately opens palette centered in viewport
@@ -1143,26 +1210,46 @@ test('dual-layer appearance defaults: DEFAULT_GLASS_METRICS uses 67/67/0/16 whil
     bg_size: 'cover',
     bg_position_x: 'center',
     bg_position: 'center',
+    bg_focus_x: 50,
+    bg_focus_y: 50,
+    mobile_bg_custom: false,
+    mobile_bg_size: 'cover',
+    mobile_bg_focus_x: 50,
+    mobile_bg_focus_y: 50,
+    mobile_bg_zoom: 100,
+    mobile_bg_offset_x: 0,
+    mobile_bg_offset_y: 0,
   });
 
-  // Simulate initial config preset for built-in wallpaper (200% zoom, 10% offset X, 2% offset Y, contain)
+  // Simulate initial production preset for built-in wallpaper
   context.initAppearanceFromAuth({
     veil_opacity: 67,
     card_opacity: 67,
     glass_blur: 0,
     card_radius: 16,
     bg_zoom: 200,
-    bg_offset_x: 10,
-    bg_offset_y: 2,
+    bg_offset_x: 9,
+    bg_offset_y: 8,
     bg_size: 'contain',
+    bg_focus_x: 50,
+    bg_focus_y: 50,
+    mobile_bg_custom: true,
+    mobile_bg_size: 'cover',
+    mobile_bg_focus_x: 44,
+    mobile_bg_focus_y: 44,
+    mobile_bg_zoom: 167,
+    mobile_bg_offset_x: 1,
+    mobile_bg_offset_y: 0,
   });
   const rootStyle = dom.document.documentElement.style;
   assert.equal(rootStyle.getPropertyValue('--bg-zoom'), '2');
-  assert.equal(rootStyle.getPropertyValue('--bg-offset-x'), '10%');
-  assert.equal(rootStyle.getPropertyValue('--bg-offset-y'), '2%');
+  assert.equal(rootStyle.getPropertyValue('--bg-offset-x'), '9%');
+  assert.equal(rootStyle.getPropertyValue('--bg-offset-y'), '8%');
   assert.equal(rootStyle.getPropertyValue('--bg-size'), 'contain');
+  assert.equal(dom.get('inputMobileBgFocusX').value, '44');
+  assert.equal(dom.get('inputMobileBgZoom').value, '167');
 
-  // Clicking resetGlassMetrics() restores 67/67/0/16 AND resets 4 background transforms to 100/0/0/cover
+  // Clicking resetGlassMetrics() restores 67/67/0/16 AND resets desktop/mobile transforms to neutral defaults
   await context.resetGlassMetrics();
   assert.equal(rootStyle.getPropertyValue('--veil-alpha'), '0.67');
   assert.equal(rootStyle.getPropertyValue('--card-alpha'), '0.67');
@@ -1180,6 +1267,15 @@ test('dual-layer appearance defaults: DEFAULT_GLASS_METRICS uses 67/67/0/16 whil
   assert.equal(putPayloads.at(-1).bg_offset_x, 0);
   assert.equal(putPayloads.at(-1).bg_offset_y, 0);
   assert.equal(putPayloads.at(-1).bg_size, 'cover');
+  assert.equal(putPayloads.at(-1).bg_focus_x, 50);
+  assert.equal(putPayloads.at(-1).bg_focus_y, 50);
+  assert.equal(putPayloads.at(-1).mobile_bg_custom, false);
+  assert.equal(putPayloads.at(-1).mobile_bg_size, 'cover');
+  assert.equal(putPayloads.at(-1).mobile_bg_focus_x, 50);
+  assert.equal(putPayloads.at(-1).mobile_bg_focus_y, 50);
+  assert.equal(putPayloads.at(-1).mobile_bg_zoom, 100);
+  assert.equal(putPayloads.at(-1).mobile_bg_offset_x, 0);
+  assert.equal(putPayloads.at(-1).mobile_bg_offset_y, 0);
 
   // Verify applySharedAppearanceVars fallback when slider fields are omitted
   const sharedStyle = {};
@@ -1188,4 +1284,195 @@ test('dual-layer appearance defaults: DEFAULT_GLASS_METRICS uses 67/67/0/16 whil
   assert.equal(sharedStyle['--card-alpha'], '0.67');
   assert.equal(sharedStyle['--glass-blur'], '0px');
   assert.equal(sharedStyle['--radius'], '16px');
+});
+
+test('background focus previewer, crosshair drag, quick presets, and mobile #gppMobileBgOverride dynamic media style', async () => {
+  const dom = makeMiniDOM();
+  dom.document.head = makeFakeElement('head');
+  const styleNodes = new Map();
+  const origGetById = dom.document.getElementById;
+  dom.document.getElementById = (id) => {
+    if (id === 'gppMobileBgOverride') return styleNodes.get(id) || null;
+    return origGetById(id);
+  };
+  const origCreate = dom.document.createElement;
+  dom.document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === 'style') {
+      const origAppend = dom.document.head.appendChild.bind(dom.document.head);
+      dom.document.head.appendChild = (child) => {
+        if (child && child.id) styleNodes.set(child.id, child);
+        return origAppend(child);
+      };
+    }
+    return el;
+  };
+
+  const previewCanvas = dom.get('bgPreviewCanvas');
+  previewCanvas.getBoundingClientRect = () => ({ left: 100, top: 50, width: 200, height: 100 });
+  const putPayloads = [];
+  let pendingTimerFn = null;
+
+  const context = vm.createContext({
+    document: dom.document,
+    console,
+    DEFAULT_BG: "url('background.jpg')",
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    $: sel => dom.document.querySelector(sel),
+    toast() {},
+    showConfirm(opts, onOk) { return onOk && onOk(); },
+    setTimeout(fn) { pendingTimerFn = fn; return 1; },
+    clearTimeout() { pendingTimerFn = null; },
+    matchesServerTheme: () => true,
+    API: {
+      settings: {
+        get: async () => ({ settings: {} }),
+        put: async (v) => { putPayloads.push(JSON.parse(JSON.stringify(v))); return { ok: true }; },
+      },
+      appearance: { listBgs: async () => ({ ok: true, files: [] }) },
+    },
+  });
+  context.window = context;
+
+  vm.runInContext(readAsset('page-appearance-api.js'), context);
+  vm.runInContext(readAsset('appearance-theme.js'), context);
+  vm.runInContext(readAsset('page-appearance-ui.js'), context);
+
+  // 1. 零常驻 mousemove 监听
+  assert.equal(dom.document.listenerCount('mousemove'), 0);
+
+  // 2. 桌面宽屏画幅点击/拖动十字准星更新 bg_focus_x / bg_focus_y
+  context.setBgPreviewAspect('desktop');
+  assert.equal(previewCanvas.dataset.aspect, 'desktop');
+  previewCanvas.dispatch('mousedown', { clientX: 160, clientY: 75 }); // x=30%, y=25%
+  assert.equal(dom.document.listenerCount('mousemove'), 1);
+  assert.equal(dom.get('sliderBgFocusX').value, '30');
+  assert.equal(dom.get('sliderBgFocusY').value, '25');
+  assert.equal(dom.get('bgPreviewCrosshair').style.left, '30%');
+  assert.equal(dom.get('bgPreviewCrosshair').style.top, '25%');
+  assert.equal(dom.get('bgPreviewCoordReadout').textContent, '焦点 30% × 25%');
+  dom.document.dispatch('mouseup');
+  assert.equal(dom.document.listenerCount('mousemove'), 0);
+
+  // 3. 快捷点位按钮 & 一键复制桌面参数到窄屏
+  context.setBgFocusPreset('desktop', 'x', 0);
+  assert.equal(dom.get('sliderBgFocusX').value, '0');
+  assert.equal(dom.document.documentElement.style.getPropertyValue('--bg-pos-x'), '0%');
+  context.copyDesktopBgToMobile();
+  assert.equal(dom.get('sliderMobileBgFocusX').value, '0');
+  assert.equal(dom.get('sliderMobileBgFocusY').value, '25');
+
+  // 4. 开启窄屏独立参数并在手机竖屏（9:19.5）画幅拖动十字准星：
+  //    仅更新 mobile_bg_focus_x/y，并动态写入 #gppMobileBgOverride 媒体查询规则
+  dom.get('chkMobileBgCustom').checked = true;
+  dom.get('selectMobileBgSize').value = 'cover';
+  dom.get('sliderMobileBgZoom').value = '135';
+  dom.get('sliderMobileBgOffsetX').value = '-6';
+  dom.get('sliderMobileBgOffsetY').value = '8';
+  context.onGlassSliderInput();
+
+  context.setBgPreviewAspect('mobile');
+  assert.equal(previewCanvas.dataset.aspect, 'mobile');
+  assert.equal(dom.get('bgPreviewTargetBadge').textContent, '当前编辑：窄屏/移动端独立焦点');
+  previewCanvas.dispatch('mousedown', { clientX: 240, clientY: 110 }); // x=70%, y=60%
+  dom.document.dispatch('mouseup');
+  assert.equal(dom.get('sliderMobileBgFocusX').value, '70');
+  assert.equal(dom.get('sliderMobileBgFocusY').value, '60');
+  assert.equal(dom.get('sliderBgFocusX').value, '0', '窄屏独立编辑不得覆盖桌面水平焦点');
+
+  const overrideStyle = styleNodes.get('gppMobileBgOverride');
+  assert.ok(overrideStyle, '应动态创建 #gppMobileBgOverride 样式标签');
+  assert.ok(overrideStyle.textContent.includes('@media (max-width: 650px), (max-aspect-ratio: 1/1)'));
+  assert.ok(overrideStyle.textContent.includes('--bg-pos-x:70%;--bg-pos-y:60%;--bg-pos:70% 60%'));
+  assert.ok(overrideStyle.textContent.includes('--bg-zoom:1.35;--bg-scale:1.3500;--bg-offset-x:-6%;--bg-offset-y:8%'));
+
+  // 5. 关闭窄屏独立开关后清空 #gppMobileBgOverride，预览退回沿用桌面焦点
+  dom.get('chkMobileBgCustom').checked = false;
+  context.onGlassSliderInput();
+  assert.equal(overrideStyle.textContent, '');
+  assert.equal(dom.get('bgPreviewTargetBadge').textContent, '当前预览：沿用桌面端焦点');
+  assert.ok(pendingTimerFn);
+  await pendingTimerFn();
+  assert.equal(putPayloads.at(-1).mobile_bg_custom, false);
+  assert.equal(putPayloads.at(-1).mobile_bg_focus_x, 70);
+  assert.equal(putPayloads.at(-1).mobile_bg_focus_y, 60);
+
+  // 6. applySharedAppearanceVars 兼容仅提供旧字段 bg_position_x / bg_position，并支持扩展范围与 0.1% 精细精度
+  const shared = {};
+  context.applySharedAppearanceVars({ setProperty: (k, v) => { shared[k] = v; } }, {
+    bg_position_x: 'right',
+    bg_position: 'top',
+  });
+  assert.equal(shared['--bg-pos-x'], '100%');
+  assert.equal(shared['--bg-pos-y'], '0%');
+  assert.equal(shared['--bg-pos'], '100% 0%');
+
+  const fineShared = {};
+  context.applySharedAppearanceVars({ setProperty: (k, v) => { fineShared[k] = v; } }, {
+    card_radius: 0,
+    bg_zoom: 500,
+    bg_offset_x: -99.5,
+    bg_offset_y: 88.34,
+    bg_focus_x: 44.3,
+    bg_focus_y: 50.0,
+    mobile_bg_custom: true,
+    mobile_bg_size: 'cover',
+    mobile_bg_focus_x: 44.3,
+    mobile_bg_focus_y: 12.7,
+    mobile_bg_zoom: 10,
+    mobile_bg_offset_x: -75.5,
+    mobile_bg_offset_y: 91.2,
+  });
+  assert.equal(fineShared['--radius'], '0px');
+  assert.equal(fineShared['--bg-zoom'], '5');
+  assert.equal(fineShared['--bg-offset-x'], '-99.5%');
+  assert.equal(fineShared['--bg-offset-y'], '88.3%');
+  assert.equal(fineShared['--bg-pos-x'], '44.3%');
+  assert.equal(fineShared['--bg-pos-y'], '50%');
+  assert.equal(fineShared['--bg-pos'], '44.3% 50%');
+  assert.ok(overrideStyle.textContent.includes('--bg-pos-x:44.3%;--bg-pos-y:12.7%;--bg-pos:44.3% 12.7%'));
+  assert.ok(overrideStyle.textContent.includes('--bg-zoom:0.10;--bg-scale:0.1000;--bg-offset-x:-75.5%;--bg-offset-y:91.2%'));
+
+  // 7. 紧凑数字微调输入框双向联动、越界归位、以及取景预览框拖拽/方向键 0.1% 精度
+  context.setBgPreviewAspect('desktop');
+  const numFocusX = dom.get('inputBgFocusX');
+  numFocusX.value = '44.3';
+  context.onGlassNumberInput('bg_focus_x', numFocusX);
+  assert.equal(dom.get('sliderBgFocusX').value, '44.3');
+  assert.equal(dom.get('valBgFocusX').textContent, '44.3%');
+  assert.equal(dom.document.documentElement.style.getPropertyValue('--bg-pos-x'), '44.3%');
+  assert.equal(dom.get('bgPreviewCrosshair').style.left, '44.3%');
+
+  const numOffsetX = dom.get('inputBgOffsetX');
+  numOffsetX.value = '-';
+  context.onGlassNumberInput('bg_offset_x', numOffsetX);
+  assert.equal(numOffsetX.value, '-', '输入负号中间态时不应打断输入框');
+  numOffsetX.value = '150';
+  context.onGlassNumberCommit('bg_offset_x', numOffsetX);
+  assert.equal(numOffsetX.value, '100', '失焦提交超界值应归位至 100');
+  assert.equal(dom.get('sliderBgOffsetX').value, '100');
+
+  const numRadius = dom.get('inputCardRadius');
+  numRadius.value = '0';
+  context.onGlassNumberCommit('card_radius', numRadius);
+  assert.equal(dom.document.documentElement.style.getPropertyValue('--radius'), '0px');
+  assert.equal(dom.get('sliderCardRadius').value, '0');
+
+  // 预览画布拖拽保留 1 位小数（left=100, width=200 => 188.6 -> 44.3%; top=50, height=100 => 94.3 -> 44.3%）
+  previewCanvas.dispatch('mousedown', { clientX: 188.6, clientY: 94.3 });
+  dom.document.dispatch('mouseup');
+  assert.equal(dom.get('sliderBgFocusX').value, '44.3');
+  assert.equal(dom.get('sliderBgFocusY').value, '44.3');
+  assert.equal(dom.get('inputBgFocusX').value, '44.3');
+  assert.equal(dom.get('bgPreviewCoordReadout').textContent, '焦点 44.3% × 44.3%');
+
+  // 预览画布方向键 0.1% 精细微调 & Shift+方向键 1% 微调
+  previewCanvas.dispatch('keydown', { key: 'ArrowRight', shiftKey: false });
+  assert.equal(dom.get('sliderBgFocusX').value, '44.4');
+  previewCanvas.dispatch('keydown', { key: 'ArrowDown', shiftKey: true });
+  assert.equal(dom.get('sliderBgFocusY').value, '45.3');
+  await pendingTimerFn();
+  assert.equal(putPayloads.at(-1).bg_focus_x, 44.4);
+  assert.equal(putPayloads.at(-1).bg_focus_y, 45.3);
+  assert.equal(putPayloads.at(-1).card_radius, 0);
 });

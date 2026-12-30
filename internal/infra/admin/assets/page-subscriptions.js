@@ -124,7 +124,34 @@ function subscriptionMessage(text, error = false) {
 }
 
 function subscriptionDate(value) {
-  return value ? new Date(value * 1000).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '-';
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (typeof formatAppDateTime === 'function') {
+    return formatAppDateTime(n, { unit: 'sec' });
+  }
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return '-';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: typeof getAppTimezone === 'function' ? getAppTimezone() : 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(d);
+  const m = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const hr = m.hour === '24' ? '00' : m.hour;
+  return `${m.year}-${m.month}-${m.day} ${hr}:${m.minute}:${m.second}`;
+}
+
+function updateSubscriptionTimezoneHint() {
+  const hint = subElement('subTimezoneHint');
+  if (!hint) return;
+  const tz = typeof getAppTimezone === 'function' ? getAppTimezone() : 'Asia/Shanghai';
+  const label = typeof getAppTimezoneLabel === 'function' ? getAppTimezoneLabel() : 'UTC+8';
+  const summaryEl = typeof hint.querySelector === 'function' ? hint.querySelector('[data-app-tz-summary]') : null;
+  if (summaryEl) {
+    summaryEl.textContent = `${tz} · ${label}`;
+  } else {
+    hint.textContent = `定时任务按当前配置的系统时区执行（${tz} · ${label}）。`;
+  }
 }
 
 async function loadSubscriptions(forceSettings = false) {
@@ -134,6 +161,10 @@ async function loadSubscriptions(forceSettings = false) {
   subscriptionLoading = true;
   try {
     const data = await API.subscriptions.list();
+    if (data && data.settings && data.settings.timezone && typeof setAppTimezone === 'function') {
+      setAppTimezone(data.settings.timezone, data.settings.timezone_label);
+    }
+    updateSubscriptionTimezoneHint();
     subscriptionRows = data.sources || [];
     const next = data.next_fetch || {};
     target.innerHTML = subscriptionRows.length ? subscriptionRows.map(row => `<tr>

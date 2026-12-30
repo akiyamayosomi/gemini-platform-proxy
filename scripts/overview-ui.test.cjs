@@ -305,14 +305,22 @@ function harness(handlers = {}) {
   };
 }
 
-test('history columns move, add, hide and persist locally without new API calls', () => {
+test('history columns move, add, hide and persist locally under v2 key without new API calls', () => {
   const storage = new Map();
   const h = harness({ storage });
-  h.run(`ovHistoryRows=[{req_id:'r',node_name:'old（Express）',node_uri:'vless://uuid@hk.node.example.com:8443?security=tls#HK',ts:1,success:true,channel:'express',usage_source:'upstream',cost_usd:0.1,cost_cny:0.7,cached_tokens:12,thought_tokens:3}];renderHistoryTable()`);
+  h.run(`ovHistoryRows=[{id:101,req_id:'r',node_name:'old（Express）',node_uri:'vless://uuid@hk.node.example.com:8443?security=tls#HK',ts:1735100020,started_at:1735100010,total_ms:10000,client_ip:'203.0.113.9',project_nickname:'星海',discord_display_name:'小梅',useid:'proj-star',success:true,channel:'express',usage_source:'upstream',cost_usd:0.1,cost_cny:0.7,cached_tokens:12,thought_tokens:3}];renderHistoryTable()`);
   const tableHtml = h.element('histTable').innerHTML;
   assert.ok(tableHtml.includes('[Express] old'));
-  assert.ok(tableHtml.includes('hk.node.example.com:8443'), 'should extract host:port instead of raw long vless URI');
+  assert.ok(tableHtml.includes('title="old（Express） (hk.node.example.com:8443)"'), 'node address must stay only in hover title');
+  assert.ok(!tableHtml.includes('>hk.node.example.com:8443<'), 'history node cell must not render subline host text');
   assert.ok(!tableHtml.includes('vless://uuid@'), 'must not dump raw secret URI directly into cell text');
+  assert.ok(tableHtml.includes('history-req-table'));
+  assert.ok(tableHtml.includes('>发起时间</th>'));
+  assert.ok(tableHtml.includes('>来源 IP</th>'));
+  assert.ok(!tableHtml.includes('>请求 ID</th>'), 'request ID column must be removed from history table');
+  assert.ok(tableHtml.includes('203.0.113.9'));
+  assert.ok(!tableHtml.includes('拉黑'), 'history table IP column must NEVER render block button');
+  assert.ok(tableHtml.includes('星海') && tableHtml.includes('DC: 小梅') && tableHtml.includes('proj-star'));
   assert.ok(tableHtml.includes('title="$0.100000"'));
   assert.ok(tableHtml.includes('>$0.10<'));
 
@@ -320,13 +328,14 @@ test('history columns move, add, hide and persist locally without new API calls'
   assert.ok(!h.element('histTable').innerHTML.includes('>花费 · USD / CNY</th>'));
   const ids = JSON.parse(h.run('JSON.stringify(visibleHistoryColumns().map(c=>c.id))'));
   assert.equal(ids[0], 'usage');
-  assert.equal(storage.has('gpp-history-columns-v1'), true);
+  assert.equal(storage.has('gpp-history-columns-v2'), true);
 
   const restored = harness({ storage });
   assert.equal(JSON.parse(restored.run('JSON.stringify(visibleHistoryColumns().map(c=>c.id))'))[0], 'usage');
   restored.run('resetHistoryColumns()');
-  assert.equal(JSON.parse(storage.get('gpp-history-columns-v1')).order[0], 'time');
+  assert.equal(JSON.parse(storage.get('gpp-history-columns-v2')).order[0], 'time');
   assert.ok(restored.run("visibleHistoryColumns().some(c=>c.id==='cost')"));
+  assert.ok(restored.run("visibleHistoryColumns().some(c=>c.id==='client_ip')"));
   assert.equal(h.calls.length, 0);
 });
 
@@ -690,4 +699,87 @@ test('overview renders dual-track banner without retired pool flag, and renders 
   assert.ok(h.confirms.every(c => c && typeof c === 'object' && c.danger === true));
   assert.ok(!/[🔒❄⚠🖧🏁📈]/.test(source), 'page-overview.js should not contain flashy emojis');
   assert.ok(!source.includes('API.stats.racing'), 'deprecated API.stats.racing must never be called');
+});
+
+test('overview active and history tables expose started_at, client_ip (copy-only, no block button), layered user identity, trace jumps, and adaptive CSS', async () => {
+  const h = harness();
+  const traced = [];
+  h.ctx.openRecordTrace = q => traced.push(q);
+
+  h.run(`ovHistoryRows=[
+    { id: 12345, req_id: 'abcdef0123456789abcdef01', ts: 1735100030, total_ms: 10000, client_ip: '198.51.100.7', project_nickname: '<星河>', discord_display_name: '阿梅', useid: 'proj-a', node_name: 'JP-01', node_uri: 'vless://secret@jp01.test:443', success: true, model: 'gemini-2.5-pro' },
+    { id: 0, req_id: '<xss>"req', ts: 1735100040, started_at: 1735100035, client_ip: '', discord_username: 'bob_dc', useid: 'proj-b', success: false, status_code: 500, model: 'gemini-2.5-pro' }
+  ]; renderHistoryTable();`);
+  const histHtml = h.element('histTable').innerHTML;
+  assert.ok(histHtml.includes('>#12345</button>'), 'history table must show clickable #record_id button');
+  assert.ok(histHtml.includes('openRecordTrace('), 'history record button must invoke openRecordTrace');
+  assert.ok(histHtml.includes('data-trace-q="12345"'));
+  assert.ok(!histHtml.includes('<xss>'), 'history req_id fallback must be HTML-escaped');
+  assert.ok(histHtml.includes('&lt;xss&gt;'));
+  assert.ok(!histHtml.includes('<星河>'), 'project nickname must be HTML-escaped');
+  assert.ok(histHtml.includes('&lt;星河&gt;'));
+  assert.ok(histHtml.includes('DC: 阿梅'));
+  assert.ok(histHtml.includes('DC: bob_dc'));
+  assert.ok(histHtml.includes('198.51.100.7'));
+  assert.ok(histHtml.includes('data-copy-ip="198.51.100.7"'));
+  assert.ok(!histHtml.includes('openQuickBlockIPModal') && !histHtml.includes('拉黑'), 'history table must not place block button beside IP');
+  assert.ok(histHtml.includes('发起时间：') && histHtml.includes('完成时间：'));
+  assert.ok(!histHtml.includes('>jp01.test:443<'), 'history node column must omit subline address');
+
+  await h.run(`loadActiveRequests({
+    active: [{
+      record_id: 98765,
+      req_id: 'live0123456789abcdef0123',
+      started_at: 1735100123,
+      client_ip: '2001:db8::42',
+      project_nickname: '实时昵称',
+      discord_display_name: '林小梅',
+      useid: 'proj-live',
+      node_name: 'SG-01（Express）',
+      model: 'gemini-2.5-pro',
+      elapsed_ms: 1500,
+      success: null
+    }]
+  })`);
+  const shellHtml = h.element('ovMonitor').innerHTML;
+  assert.ok(shellHtml.includes('>发起时间</th>'));
+  assert.ok(shellHtml.includes('>来源 IP</th>'));
+  assert.ok(!shellHtml.includes('>请求 ID</th>'), 'active table must remove req_id column');
+  assert.ok(!shellHtml.includes('>首数据</th>'), 'active table must remove progress/首数据 column');
+
+  const tr = h.element('ovActiveTbody').children[0];
+  assert.equal('req_id' in tr._cells, false);
+  assert.equal('progress' in tr._cells, false);
+  assert.match(tr._cells.started_at.textContent, /^\d{2}:\d{2}:\d{2}$/);
+  assert.ok(tr._cells.started_at.getAttribute('title').includes('发起时间：'));
+  assert.ok(tr._cells.record_id.innerHTML.includes('>#98765</button>'), 'active table must show clickable #record_id button');
+  assert.ok(tr._cells.record_id.innerHTML.includes('openRecordTrace('));
+  assert.ok(tr._cells.user.innerHTML.includes('实时昵称'));
+  assert.ok(tr._cells.user.innerHTML.includes('DC: 林小梅'));
+  assert.ok(tr._cells.user.innerHTML.includes('proj-live'));
+  assert.ok(tr._cells.client_ip.innerHTML.includes('2001:db8::42'));
+  assert.ok(tr._cells.client_ip.innerHTML.includes('data-copy-ip="2001:db8::42"'));
+  assert.ok(!tr._cells.client_ip.innerHTML.includes('拉黑'), 'active table IP column must NEVER render block button');
+  assert.equal(tr._cells.node.textContent, '[Express] SG-01');
+  assert.equal(traced.length, 0);
+
+  // Static CSS audit for admin-modern.css: table-layout: auto, zero nth-child fixed widths, zero !important
+  const modernCss = fs.readFileSync(path.join(assetsDir, 'admin-modern.css'), 'utf8');
+  assert.ok(modernCss.includes('.active-req-table,\n.history-req-table {\n  table-layout: auto;'));
+  assert.ok(!modernCss.includes('.active-req-table th:nth-child('), 'legacy hardcoded nth-child column widths must be removed');
+  for (const cls of ['.ov-col-action', '.ov-col-time', '.ov-col-record', '.ov-col-origin', '.ov-col-model', '.ov-col-user', '.ov-col-ip', '.ov-col-node', '.ov-col-compact', '.ov-col-num', '.ov-col-status']) {
+    assert.ok(modernCss.includes(cls), `admin-modern.css must define semantic column class ${cls}`);
+  }
+  assert.equal((modernCss.match(/!important/gi) || []).length, 0, 'admin-modern.css must contain zero !important');
+
+  // Verify user cell exposes identity trace triggers (project_id & nickname) and local_intercept renders 请求非法
+  assert.ok(histHtml.includes('openIdentityTraceQuery('), 'history user cell must provide one-click identity trace trigger');
+  assert.ok(histHtml.includes('data-trace-id-mode="nickname"'));
+  assert.ok(histHtml.includes('data-trace-id-mode="project_id"'));
+  assert.ok(tr._cells.user.innerHTML.includes('openIdentityTraceQuery('), 'active user cell must provide one-click identity trace trigger');
+
+  h.run(`ovHistoryRows=[{ id: 300, ts: 1735100050, useid: 'proj-bad', success: false, local_intercept: true, status_code: 400, error_reason: 'HTTP 400 | 参数非法', model: 'gemini-2.5-pro' }]; renderHistoryTable();`);
+  const interceptHtml = h.element('histTable').innerHTML;
+  assert.ok(interceptHtml.includes('请求非法 (400)'));
+  assert.ok(!interceptHtml.includes('本地拦截'));
 });

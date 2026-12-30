@@ -93,77 +93,205 @@ function historyJSONCell(value) {
   return `<details><summary>查看</summary><pre class="json-preview-pre">${esc(text)}</pre></details>`;
 }
 
+function formatOverviewDateTime(sec) {
+  if (typeof formatAppDateTime === 'function') return formatAppDateTime(sec);
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  const ms = n >= 1e12 ? n : n * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '-';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(d);
+  const map = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const hr = map.hour === '24' ? '00' : map.hour;
+  return `${map.year}-${map.month}-${map.day} ${hr}:${map.minute}:${map.second}`;
+}
+
+function formatOverviewClock(sec) {
+  if (typeof formatAppTime === 'function') return formatAppTime(sec);
+  const full = formatOverviewDateTime(sec);
+  return full === '-' ? '-' : full.slice(11);
+}
+
+function resolveHistoryStartedAt(r) {
+  const explicit = Number(r && r.started_at);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const ts = Number(r && r.ts);
+  if (!Number.isFinite(ts) || ts <= 0) return 0;
+  const elapsedSec = Math.round((Number(r && r.total_ms) || 0) / 1000);
+  const derived = Math.max(0, ts - Math.max(0, elapsedSec));
+  return derived <= ts ? derived : ts;
+}
+
+function clientIPCell(ip) {
+  const cleanIp = String(ip || '').trim();
+  if (!cleanIp) return '<span class="desc">-</span>';
+  return `<button type="button" class="ov-ip-copy font-mono nowrap" data-copy-ip="${esc(cleanIp)}" title="点击复制来源 IP：${esc(cleanIp)}" onclick="if (typeof copyText === 'function') copyText(this.dataset.copyIp, this)">${esc(cleanIp)}</button>`;
+}
+
+function overviewUserCell(r) {
+  const useId = String((r && r.useid) || '').trim();
+  const apiKeyName = String((r && r.api_key_name) || '').trim();
+  const rawId = useId || apiKeyName;
+  const projNick = String((r && r.project_nickname) || '').trim();
+  const dcDisplay = String((r && (r.discord_display_name || r.discord_username)) || '').trim();
+
+  const titleParts = [];
+  if (projNick) titleParts.push('项目昵称：' + projNick);
+  if (dcDisplay) titleParts.push('Discord：' + dcDisplay);
+  if (rawId) titleParts.push('标识：' + rawId);
+  const fullTitle = titleParts.join(' | ') || '-';
+
+  const makeTraceBtn = (labelHtml, queryVal, mode, cls, tip) => (
+    `<button type="button" class="ov-user-trace-btn ${cls || ''}" data-trace-id-q="${esc(queryVal)}" data-trace-id-mode="${esc(mode)}" title="${esc(tip)}" onclick="if (typeof openIdentityTraceQuery === 'function') openIdentityTraceQuery(this.dataset.traceIdQ, this.dataset.traceIdMode)">${labelHtml}</button>`
+  );
+
+  if (!projNick && !dcDisplay) {
+    if (useId) {
+      return `<div class="ov-user-cell" title="${esc(fullTitle)}"><div class="ov-user-primary font-mono">${makeTraceBtn(esc(useId), useId, 'project_id', 'font-mono', '在记录追踪中检索项目 ' + useId)}</div></div>`;
+    }
+    return `<div class="ov-user-cell" title="${esc(fullTitle)}"><div class="ov-user-primary font-mono">${esc(rawId || '-')}</div></div>`;
+  }
+
+  let primaryHtml = '';
+  const metaParts = [];
+  if (projNick) {
+    primaryHtml = `<div class="ov-user-primary">${makeTraceBtn(esc(projNick), projNick, 'nickname', '', '在记录追踪中检索昵称 ' + projNick)}</div>`;
+    if (dcDisplay) {
+      metaParts.push(makeTraceBtn(`<span class="ov-user-dc-tag">DC: ${esc(dcDisplay)}</span>`, dcDisplay, 'nickname', '', '在记录追踪中检索用户 ' + dcDisplay));
+    }
+    if (rawId && rawId !== projNick) {
+      metaParts.push(useId
+        ? makeTraceBtn(`<span class="ov-user-raw font-mono">${esc(rawId)}</span>`, useId, 'project_id', '', '在记录追踪中检索项目 ' + useId)
+        : `<span class="ov-user-raw font-mono">${esc(rawId)}</span>`);
+    }
+  } else {
+    primaryHtml = `<div class="ov-user-primary">${makeTraceBtn(`<span class="ov-user-dc-tag">DC: ${esc(dcDisplay)}</span>`, dcDisplay, 'nickname', '', '在记录追踪中检索用户 ' + dcDisplay)}</div>`;
+    if (rawId && rawId !== dcDisplay) {
+      metaParts.push(useId
+        ? makeTraceBtn(`<span class="ov-user-raw font-mono">${esc(rawId)}</span>`, useId, 'project_id', '', '在记录追踪中检索项目 ' + useId)
+        : `<span class="ov-user-raw font-mono">${esc(rawId)}</span>`);
+    }
+  }
+
+  return `<div class="ov-user-cell" title="${esc(fullTitle)}">${primaryHtml}${metaParts.length ? `<div class="ov-user-meta">${metaParts.join('')}</div>` : ''}</div>`;
+}
+
+const HISTORY_COLUMNS_STORAGE_KEY = 'gpp-history-columns-v2';
+
 const HISTORY_COLUMNS = [
-  { id: 'time', label: '时间', show: true, cell: r => `<span class="nowrap">${esc(new Date(r.ts * 1000).toLocaleString('zh-CN', { hour12: false }))}</span>` },
-  { id: 'origin', label: '流量归属', show: true, cell: r => trafficOriginBadge(r) },
-  { id: 'request', label: '请求 ID', show: true, cell: r => `<span class="font-mono" title="${esc(r.req_id)}">${esc((r.req_id || '').slice(0, 12))}</span>` },
-  { id: 'model', label: '模型', show: true, cell: r => modelCell(r.requested_model, r.model) },
-  { id: 'user', label: '用户', show: true, cell: r => `<div class="cell-ellipsis" title="${esc(r.useid || r.api_key_name || '-')}">${esc(r.useid || r.api_key_name || '-')}</div>` + projectDiscoveryCell(r) },
+  {
+    id: 'time',
+    label: '发起时间',
+    cls: 'ov-col-time',
+    show: true,
+    cell: r => {
+      const started = resolveHistoryStartedAt(r);
+      const startedStr = formatOverviewDateTime(started);
+      const finishedStr = formatOverviewDateTime(r.ts);
+      const tip = `发起时间：${startedStr}\n完成时间：${finishedStr}`;
+      return `<span class="nowrap font-mono" title="${esc(tip)}">${esc(startedStr)}</span>`;
+    },
+  },
+  {
+    id: 'record_id',
+    label: '记录编号',
+    cls: 'ov-col-record',
+    show: true,
+    cell: r => {
+      const rid = Number(r.id);
+      if (Number.isSafeInteger(rid) && rid > 0) {
+        const reqHint = r.req_id ? `（${r.req_id}）` : '';
+        return `<button type="button" class="btn-inline-link font-mono nowrap" data-trace-q="${rid}" title="追踪记录 #${rid}${esc(reqHint)}" onclick="if (typeof openRecordTrace === 'function') openRecordTrace(this.dataset.traceQ)">#${rid}</button>`;
+      }
+      const reqId = String(r.req_id || '').trim();
+      if (reqId) {
+        return `<button type="button" class="btn-inline-link font-mono nowrap" data-trace-q="${esc(reqId)}" title="追踪请求 ${esc(reqId)}" onclick="if (typeof openRecordTrace === 'function') openRecordTrace(this.dataset.traceQ)">${esc(reqId.slice(0, 8))}</button>`;
+      }
+      return '<span class="desc">-</span>';
+    },
+  },
+  { id: 'origin', label: '流量归属', cls: 'ov-col-origin', show: true, cell: r => trafficOriginBadge(r) },
+  { id: 'model', label: '模型', cls: 'ov-col-model', show: true, cell: r => modelCell(r.requested_model, r.model) },
+  { id: 'user', label: '用户', cls: 'ov-col-user', show: true, cell: r => overviewUserCell(r) + projectDiscoveryCell(r) },
+  { id: 'client_ip', label: '来源 IP', cls: 'ov-col-ip', show: true, cell: r => clientIPCell(r.client_ip) },
   {
     id: 'node',
     label: '响应节点',
+    cls: 'ov-col-node',
     show: true,
     cell: r => {
       const nLabel = respNodeLabel(r.node_name);
       const addr = shortNodeAddr(r.node_uri);
-      return `<div class="cell-ellipsis" title="${esc(r.node_name || addr || '')}">${esc(nLabel)}</div>${addr ? `<div class="desc cell-ellipsis" title="${esc(addr)}">${esc(addr)}</div>` : ''}`;
+      const tip = r.node_name
+        ? (addr ? `${r.node_name} (${addr})` : r.node_name)
+        : (addr || '');
+      return `<div class="ov-node-name" title="${esc(tip)}">${esc(nLabel)}</div>`;
     },
   },
   {
     id: 'express_project',
     label: 'Express 项目组',
+    cls: 'ov-col-detail',
     cell: r => {
       let a;
       try { a = JSON.parse(r.tool_transport_audit || 'null'); } catch (_) {}
       return a && a.last_express_project
-        ? `<div class="cell-ellipsis" title="${esc((a.credential_projects || []).join(' / '))}">${esc(a.last_express_project)} · 第 ${esc(a.last_express_group)} 组</div>`
+        ? `<div class="ov-wrap-text" title="${esc((a.credential_projects || []).join(' / '))}">${esc(a.last_express_project)} · 第 ${esc(a.last_express_group)} 组</div>`
         : '-';
     },
   },
-  { id: 'channel', label: '渠道', cell: r => (r.channel === 'express' ? 'Express' : '-') },
-  { id: 'response', label: '请求回应', show: true, cell: r => responseModeCell(r.streaming, r.response_mode) },
-  { id: 'anti', label: '抗截断', show: true, cell: r => antiTruncateCell(r.anti_truncate) + toolTransportAuditCell(r) },
-  { id: 'continuation', label: '长解码续传', cell: r => (r.continuation_triggered ? `是 (${fmtNum(r.continuation_segments || 1)} 段)` : '-') },
-  { id: 'io', label: '输入/输出', show: true, cell: r => `${recordTokenCell(r, 'prompt_tokens')} / ${recordTokenCell(r, 'candidates_tokens')}` },
-  { id: 'input', label: '输入 Token', cell: r => recordTokenCell(r, 'prompt_tokens') },
-  { id: 'output', label: '输出 Token', cell: r => recordTokenCell(r, 'candidates_tokens') },
-  { id: 'cache', label: '缓存 Token', show: true, cell: r => usageCountCell(r, 'cached_tokens') },
-  { id: 'thoughts', label: '思考 Token', show: true, cell: r => usageCountCell(r, 'thought_tokens') },
-  { id: 'tool_input', label: '工具输入 Token', cell: r => usageCountCell(r, 'tool_input_tokens') },
-  { id: 'tokens', label: '总 Token', cell: r => recordTokenCell(r, 'total_tokens') },
-  { id: 'source', label: '用量来源', cell: r => ({ upstream: '上游实报', unavailable: '未返回用量' }[r.usage_source] || '未标记') },
-  { id: 'ttfb_total', label: '总首字', show: true, title: '请求发起至收到首数据（含重试等待）', cell: r => ttfbCell(r.upstream_ttfb_ms) },
-  { id: 'ttfb', label: '首字', show: true, title: '响应尝试发起至收到首数据', cell: r => ttfbCell(r.attempt_ttfb_ms) },
-  { id: 'elapsed', label: '总耗时', show: true, cell: r => (r.total_ms ? (r.total_ms / 1000).toFixed(2) + 's' : '-') },
-  { id: 'cost', label: '花费 · USD / CNY', show: true, cell: r => `${moneyCell(r.cost_usd, '$')}<div class="desc">${moneyCell(r.cost_cny, '¥')}</div>` },
-  { id: 'rate', label: 'USD/CNY 汇率', cell: r => (r.exchange_rate == null ? '-' : esc(Number(r.exchange_rate).toFixed(6))) },
-  { id: 'usd', label: '花费 USD', cell: r => moneyCell(r.cost_usd, '$') },
-  { id: 'cny', label: '花费 CNY', cell: r => moneyCell(r.cost_cny, '¥') },
-  { id: 'usage', label: '用量明细', cell: r => historyJSONCell(r.usage_metadata) },
-  { id: 'price', label: '计价明细', cell: r => historyJSONCell(r.cost_details) },
+  { id: 'channel', label: '渠道', cls: 'ov-col-compact', cell: r => (r.channel === 'express' ? 'Express' : '-') },
+  { id: 'response', label: '请求回应', cls: 'ov-col-compact', show: true, cell: r => responseModeCell(r.streaming, r.response_mode) },
+  { id: 'anti', label: '抗截断', cls: 'ov-col-compact', show: true, cell: r => antiTruncateCell(r.anti_truncate) + toolTransportAuditCell(r) },
+  { id: 'continuation', label: '长解码续传', cls: 'ov-col-compact', cell: r => (r.continuation_triggered ? `是 (${fmtNum(r.continuation_segments || 1)} 段)` : '-') },
+  { id: 'io', label: '输入/输出', cls: 'ov-col-num', show: true, cell: r => `${recordTokenCell(r, 'prompt_tokens')} / ${recordTokenCell(r, 'candidates_tokens')}` },
+  { id: 'input', label: '输入 Token', cls: 'ov-col-num', cell: r => recordTokenCell(r, 'prompt_tokens') },
+  { id: 'output', label: '输出 Token', cls: 'ov-col-num', cell: r => recordTokenCell(r, 'candidates_tokens') },
+  { id: 'cache', label: '缓存 Token', cls: 'ov-col-num', show: true, cell: r => usageCountCell(r, 'cached_tokens') },
+  { id: 'thoughts', label: '思考 Token', cls: 'ov-col-num', show: true, cell: r => usageCountCell(r, 'thought_tokens') },
+  { id: 'tool_input', label: '工具输入 Token', cls: 'ov-col-num', cell: r => usageCountCell(r, 'tool_input_tokens') },
+  { id: 'tokens', label: '总 Token', cls: 'ov-col-num', cell: r => recordTokenCell(r, 'total_tokens') },
+  { id: 'source', label: '用量来源', cls: 'ov-col-compact', cell: r => ({ upstream: '上游实报', unavailable: '未返回用量' }[r.usage_source] || '未标记') },
+  { id: 'ttfb_total', label: '总首字', cls: 'ov-col-num', show: true, title: '请求发起至收到首数据（含重试等待）', cell: r => ttfbCell(r.upstream_ttfb_ms) },
+  { id: 'ttfb', label: '首字', cls: 'ov-col-num', show: true, title: '响应尝试发起至收到首数据', cell: r => ttfbCell(r.attempt_ttfb_ms) },
+  { id: 'elapsed', label: '总耗时', cls: 'ov-col-num', show: true, cell: r => (r.total_ms ? (r.total_ms / 1000).toFixed(2) + 's' : '-') },
+  { id: 'cost', label: '花费 · USD / CNY', cls: 'ov-col-num', show: true, cell: r => `${moneyCell(r.cost_usd, '$')}<div class="desc">${moneyCell(r.cost_cny, '¥')}</div>` },
+  { id: 'rate', label: 'USD/CNY 汇率', cls: 'ov-col-num', cell: r => (r.exchange_rate == null ? '-' : esc(Number(r.exchange_rate).toFixed(6))) },
+  { id: 'usd', label: '花费 USD', cls: 'ov-col-num', cell: r => moneyCell(r.cost_usd, '$') },
+  { id: 'cny', label: '花费 CNY', cls: 'ov-col-num', cell: r => moneyCell(r.cost_cny, '¥') },
+  { id: 'usage', label: '用量明细', cls: 'ov-col-detail', cell: r => historyJSONCell(r.usage_metadata) },
+  { id: 'price', label: '计价明细', cls: 'ov-col-detail', cell: r => historyJSONCell(r.cost_details) },
   {
     id: 'finish',
     label: '结束原因',
+    cls: 'ov-col-detail',
     cell: r => {
       const txt = r.error_reason === 'downstream SSE write or flush failed' ? '传输中断' : (r.finish_reason || '-');
-      return `<div class="cell-ellipsis" title="${esc(txt)}">${esc(txt)}</div>`;
+      return `<div class="ov-wrap-text" title="${esc(txt)}">${esc(txt)}</div>`;
     },
   },
   {
     id: 'error',
     label: '错误信息',
+    cls: 'ov-col-detail',
     cell: r => {
       const txt = r.error_reason || '-';
-      return `<div class="cell-ellipsis" title="${esc(txt)}">${esc(txt)}</div>`;
+      return `<div class="ov-wrap-text" title="${esc(txt)}">${esc(txt)}</div>`;
     },
   },
   {
     id: 'status',
     label: '状态',
+    cls: 'ov-col-status',
     show: true,
     cell: r => {
       const st = statusCell(r);
-      return `<span class="${r.success ? 'req-status-ok' : 'req-status-err'}" title="${esc(st.title)}">${esc(st.text)}</span>${integrityCell(r.integrity)}`;
+      const cls = r.success ? 'req-status-ok' : (r.local_intercept ? 'req-status-pending' : 'req-status-err');
+      return `<span class="${cls}" title="${esc(st.title)}">${esc(st.text)}</span>${integrityCell(r.integrity)}`;
     },
   },
 ];
@@ -173,20 +301,23 @@ let historyColumnPrefs = null;
 function getHistoryColumnPrefs() {
   if (historyColumnPrefs) return historyColumnPrefs;
   let saved;
-  try { saved = JSON.parse(localStorage.getItem('gpp-history-columns-v1')); } catch (_) {}
+  try { saved = JSON.parse(localStorage.getItem(HISTORY_COLUMNS_STORAGE_KEY)); } catch (_) {}
   const ids = HISTORY_COLUMNS.map(c => c.id);
   const order = Array.isArray(saved && saved.order) ? [...new Set(saved.order.filter(id => ids.includes(id)))] : [];
   ids.forEach(id => { if (!order.includes(id)) order.push(id); });
   const hidden = Array.isArray(saved && saved.hidden)
     ? saved.hidden.filter(id => ids.includes(id))
     : HISTORY_COLUMNS.filter(c => !c.show).map(c => c.id);
-  if (order.every(id => hidden.includes(id))) hidden.splice(hidden.indexOf('request'), 1);
+  if (order.every(id => hidden.includes(id))) {
+    const fallbackIdx = hidden.indexOf('time');
+    hidden.splice(fallbackIdx >= 0 ? fallbackIdx : 0, 1);
+  }
   historyColumnPrefs = { order, hidden };
   return historyColumnPrefs;
 }
 
 function saveHistoryColumnPrefs() {
-  try { localStorage.setItem('gpp-history-columns-v1', JSON.stringify(getHistoryColumnPrefs())); } catch (_) {}
+  try { localStorage.setItem(HISTORY_COLUMNS_STORAGE_KEY, JSON.stringify(getHistoryColumnPrefs())); } catch (_) {}
   renderHistoryColumnControls();
   renderHistoryTable();
 }
@@ -244,7 +375,7 @@ function moveHistoryColumn(id, target) {
 }
 
 function resetHistoryColumns() {
-  try { localStorage.removeItem('gpp-history-columns-v1'); } catch (_) {}
+  try { localStorage.removeItem(HISTORY_COLUMNS_STORAGE_KEY); } catch (_) {}
   historyColumnPrefs = null;
   saveHistoryColumnPrefs();
 }
@@ -257,9 +388,9 @@ function renderHistoryTable() {
     return;
   }
   const cols = visibleHistoryColumns();
-  const head = cols.map(c => `<th draggable="true" class="draggable-th nowrap" title="${esc(c.title || '拖动调整列顺序')}" ondragstart="event.dataTransfer.setData('text/plain','${c.id}')" ondragover="event.preventDefault()" ondrop="event.preventDefault();moveHistoryColumn(event.dataTransfer.getData('text/plain'),'${c.id}')">${esc(c.label)}</th>`).join('');
-  const rows = ovHistoryRows.map(r => '<tr>' + cols.map(c => `<td>${c.cell(r)}</td>`).join('') + '</tr>').join('');
-  ovSetHTML(box, `<div class="table-wrap"><table class="stats-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`);
+  const head = cols.map(c => `<th draggable="true" class="draggable-th nowrap ${c.cls || ''}" title="${esc(c.title || '拖动调整列顺序')}" ondragstart="event.dataTransfer.setData('text/plain','${c.id}')" ondragover="event.preventDefault()" ondrop="event.preventDefault();moveHistoryColumn(event.dataTransfer.getData('text/plain'),'${c.id}')">${esc(c.label)}</th>`).join('');
+  const rows = ovHistoryRows.map(r => '<tr>' + cols.map(c => `<td class="${c.cls || ''}">${c.cell(r)}</td>`).join('') + '</tr>').join('');
+  ovSetHTML(box, `<div class="table-wrap"><table class="stats-table history-req-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`);
 }
 
 function card(label, value, cls, sub) {
@@ -423,10 +554,13 @@ function renderDualTrackBanner(resources, lobbyViewers, publicInfo) {
 function renderRunCards(run, publicRun) {
   const box = $('#ovToday');
   if (!box || !run) return;
+  const interceptedCnt = Number(run.intercepted || 0);
+  const errSub = '其中手动取消 ' + fmtNum(run.canceled || 0) + ' 条'
+    + (interceptedCnt > 0 ? ' · 另请求非法 ' + fmtNum(interceptedCnt) + ' 条' : '');
   syncStatCardsGrid(box, [
     { label: '请求数', value: esc(String(run.requests || 0)), cls: 'gold' },
     { label: '成功', value: esc(String(run.success || 0)), cls: 'green' },
-    { label: '失败', value: esc(String(run.errors || 0)), cls: 'red', sub: '其中手动取消 ' + fmtNum(run.canceled || 0) + ' 条' },
+    { label: '失败', value: esc(String(run.errors || 0)), cls: 'red', sub: errSub },
     {
       label: '统计花费 · USD',
       value: moneyCell(run.cost_usd, '$'),
@@ -453,8 +587,11 @@ function renderRunCards(run, publicRun) {
       ? Number(publicRun.requests || 0)
       : totalReq;
     const stealthReq = Math.max(0, totalReq - pubReq);
-    const sincePart = run.since
-      ? ' · 统计起点：' + new Date(run.since).toLocaleString('zh-CN', { hour12: false }) + ' · 重启后保留，重置不删除历史记录'
+    const sinceFormatted = run.since
+      ? (typeof formatAppDateTime === 'function' ? formatAppDateTime(run.since, { unit: 'ms' }) : formatOverviewDateTime(run.since))
+      : '';
+    const sincePart = sinceFormatted && sinceFormatted !== '-'
+      ? ' · 统计起点：' + sinceFormatted + ' · 重启后保留，重置不删除历史记录'
       : '';
     since.textContent = `累计 ${fmtNum(totalReq)} 次请求 · 公共服务 ${fmtNum(pubReq)} 次 · 个人服务 ${fmtNum(stealthReq)} 次${sincePart}`;
   }
@@ -693,24 +830,25 @@ function initMonitorShell() {
           <table class="stats-table active-req-table" aria-label="当前在途请求列表">
             <thead>
               <tr>
-                <th scope="col">操作</th>
-                <th scope="col">请求 ID</th>
-                <th scope="col">流量归属</th>
-                <th scope="col">模型</th>
-                <th scope="col">用户</th>
-                <th scope="col">响应节点</th>
-                <th scope="col">请求回应</th>
-                <th scope="col">抗截断</th>
-                <th scope="col">首数据</th>
-                <th scope="col">输入/输出</th>
-                <th scope="col" title="请求发起至收到首数据，含重试等待">总首字</th>
-                <th scope="col" title="响应尝试发起至收到首数据">首字</th>
-                <th scope="col">已用</th>
-                <th scope="col">状态</th>
+                <th scope="col" class="ov-col-action">操作</th>
+                <th scope="col" class="ov-col-time">发起时间</th>
+                <th scope="col" class="ov-col-record">记录编号</th>
+                <th scope="col" class="ov-col-origin">流量归属</th>
+                <th scope="col" class="ov-col-model">模型</th>
+                <th scope="col" class="ov-col-user">用户</th>
+                <th scope="col" class="ov-col-ip">来源 IP</th>
+                <th scope="col" class="ov-col-node">响应节点</th>
+                <th scope="col" class="ov-col-compact">请求回应</th>
+                <th scope="col" class="ov-col-compact">抗截断</th>
+                <th scope="col" class="ov-col-num">输入/输出</th>
+                <th scope="col" class="ov-col-num" title="请求发起至收到首数据，含重试等待">总首字</th>
+                <th scope="col" class="ov-col-num" title="响应尝试发起至收到首数据">首字</th>
+                <th scope="col" class="ov-col-num">已用</th>
+                <th scope="col" class="ov-col-status">状态</th>
               </tr>
             </thead>
             <tbody id="ovActiveTbody">
-              <tr data-empty-row="1"><td colspan="14" class="active-empty-cell">暂无进行中的请求</td></tr>
+              <tr data-empty-row="1"><td colspan="15" class="active-empty-cell">暂无进行中的请求</td></tr>
             </tbody>
           </table>
         </div>
@@ -741,9 +879,9 @@ function modelCell(requested, actual) {
   const req = requested || '';
   const act = actual || '-';
   if (!req || req === act) {
-    return `<div class="cell-ellipsis" title="${esc(act)}">${esc(act)}</div>`;
+    return `<div class="ov-model-main" title="${esc(act)}">${esc(act)}</div>`;
   }
-  return `<div class="cell-ellipsis" title="${esc(req + ' -> ' + act)}">${esc(req)}</div><div class="req-model-actual cell-ellipsis" title="${esc(act)}">→ ${esc(act)}</div>`;
+  return `<div class="ov-model-main" title="${esc(req + ' -> ' + act)}">${esc(req)}</div><div class="req-model-actual ov-model-actual" title="${esc(act)}">→ ${esc(act)}</div>`;
 }
 
 function responseModeCell(streaming, mode) {
@@ -826,7 +964,9 @@ function truncationLabel(finishReason) {
 
 function statusCell(r) {
   const label = r.success ? truncationLabel(r.finish_reason) : '';
-  const text = r.success ? '成功' + (label ? '(' + label + ')' : '') : '失败 (' + r.status_code + ')';
+  const text = r.local_intercept
+    ? '请求非法' + (r.status_code ? ' (' + r.status_code + ')' : '')
+    : (r.success ? '成功' + (label ? '(' + label + ')' : '') : '失败 (' + r.status_code + ')');
   const title = [r.error_reason || '', r.finish_reason || ''].filter(Boolean).join(' | ');
   return { text, title };
 }
@@ -839,35 +979,62 @@ function upstreamProgressCell(p) {
 }
 
 const ACTIVE_COL_KEYS = [
-  'action', 'req_id', 'origin', 'model', 'user', 'node',
-  'response', 'anti', 'progress', 'io', 'ttfb_total', 'ttfb', 'elapsed', 'status',
+  'action', 'started_at', 'record_id', 'origin', 'model', 'user', 'client_ip', 'node',
+  'response', 'anti', 'io', 'ttfb_total', 'ttfb', 'elapsed', 'status',
 ];
+
+const ACTIVE_COL_CLASSES = {
+  action: 'ov-col-action',
+  started_at: 'ov-col-time',
+  record_id: 'ov-col-record',
+  origin: 'ov-col-origin',
+  model: 'ov-col-model',
+  user: 'ov-col-user',
+  client_ip: 'ov-col-ip',
+  node: 'ov-col-node',
+  response: 'ov-col-compact',
+  anti: 'ov-col-compact',
+  io: 'ov-col-num',
+  ttfb_total: 'ov-col-num',
+  ttfb: 'ov-col-num',
+  elapsed: 'ov-col-num',
+  status: 'ov-col-status',
+};
 
 function buildActiveCellDescriptors(a) {
   const statusCls = a.success === null ? 'req-status-pending' : (a.success ? 'req-status-ok' : 'req-status-err');
   const statusTxt = a.success === null ? '处理中' : (a.success ? '成功' : '失败');
   const nodeTxt = respNodeLabel(a.node_name);
-  const userTxt = a.useid || a.api_key_name || '-';
   const reqId = String(a.req_id || '');
+  const recordId = Number(a.record_id);
+  const hasRecordId = Number.isSafeInteger(recordId) && recordId > 0;
+  const recordIdHtml = hasRecordId
+    ? `<button type="button" class="btn-inline-link font-mono nowrap" data-trace-q="${recordId}" title="追踪在途记录 #${recordId}${reqId ? '（' + esc(reqId) + '）' : ''}" onclick="if (typeof openRecordTrace === 'function') openRecordTrace(this.dataset.traceQ)">#${recordId}</button>`
+    : (reqId
+      ? `<button type="button" class="btn-inline-link font-mono nowrap" data-trace-q="${esc(reqId)}" title="追踪在途请求 ${esc(reqId)}" onclick="if (typeof openRecordTrace === 'function') openRecordTrace(this.dataset.traceQ)">${esc(reqId.slice(0, 8))}</button>`
+      : '<span class="desc">-</span>');
+  const startedClock = formatOverviewClock(a.started_at);
+  const startedFull = formatOverviewDateTime(a.started_at);
   const statusHtml = `${statusTxt}`
-    + (a.express_attempts ? `<div class="desc cell-ellipsis" title="${esc(`Express 组 ${a.express_group || '1'} · ${a.express_project || ''} · 尝试 ${a.express_attempts} · 429 ${a.express_429 || 0}（当前节点 ${a.express_node_429 || 0}）`)}">组 ${esc(a.express_group || '1')} · 尝试 ${a.express_attempts} · 429 ${a.express_429 || 0}</div>` : '')
+    + (a.express_attempts ? `<div class="desc ov-wrap-text" title="${esc(`Express 组 ${a.express_group || '1'} · ${a.express_project || ''} · 尝试 ${a.express_attempts} · 429 ${a.express_429 || 0}（当前节点 ${a.express_node_429 || 0}）`)}">组 ${esc(a.express_group || '1')} · 尝试 ${a.express_attempts} · 429 ${a.express_429 || 0}</div>` : '')
     + (a.continuation_triggered ? `<div class="desc">续传 · 第 ${fmtNum(a.continuation_segments || 1)} 段</div>` : '')
-    + (a.status ? `<div class="desc cell-ellipsis" title="${esc(a.status)}">${esc(a.status)}</div>` : '');
+    + (a.status ? `<div class="desc ov-wrap-text" title="${esc(a.status)}">${esc(a.status)}</div>` : '');
 
   return {
-    req_id: { text: reqId.slice(0, 12), title: reqId, cls: 'font-mono' },
-    origin: { html: trafficOriginBadge(a) },
-    model: { html: modelCell(a.raw_model, a.model) },
-    user: { text: userTxt, title: userTxt },
-    node: { text: nodeTxt, title: a.node_name || nodeTxt },
-    response: { html: responseModeCell(a.streaming, a.response_mode) },
-    anti: { html: antiTruncateCell(a.anti_truncate) },
-    progress: { html: upstreamProgressCell(a.upstream_progress) },
-    io: { text: `${fmtNum(a.prompt_tokens)} / ${fmtNum(a.candidates_tokens)}` },
-    ttfb_total: { text: a.upstream_ttfb_ms > 0 ? (a.upstream_ttfb_ms / 1000).toFixed(2) + 's' : '-' },
-    ttfb: { text: a.attempt_ttfb_ms > 0 ? (a.attempt_ttfb_ms / 1000).toFixed(2) + 's' : '-' },
-    elapsed: { text: ((Number(a.elapsed_ms) || 0) / 1000).toFixed(1) + 's' },
-    status: { html: statusHtml, cls: statusCls },
+    started_at: { text: startedClock, title: startedFull !== '-' ? `发起时间：${startedFull}` : '', cls: `${ACTIVE_COL_CLASSES.started_at} font-mono` },
+    record_id: { html: recordIdHtml, cls: ACTIVE_COL_CLASSES.record_id },
+    origin: { html: trafficOriginBadge(a), cls: ACTIVE_COL_CLASSES.origin },
+    model: { html: modelCell(a.raw_model, a.model), cls: ACTIVE_COL_CLASSES.model },
+    user: { html: overviewUserCell(a), cls: ACTIVE_COL_CLASSES.user },
+    client_ip: { html: clientIPCell(a.client_ip), cls: ACTIVE_COL_CLASSES.client_ip },
+    node: { text: nodeTxt, title: a.node_name || nodeTxt, cls: ACTIVE_COL_CLASSES.node },
+    response: { html: responseModeCell(a.streaming, a.response_mode), cls: ACTIVE_COL_CLASSES.response },
+    anti: { html: antiTruncateCell(a.anti_truncate), cls: ACTIVE_COL_CLASSES.anti },
+    io: { text: `${fmtNum(a.prompt_tokens)} / ${fmtNum(a.candidates_tokens)}`, cls: ACTIVE_COL_CLASSES.io },
+    ttfb_total: { text: a.upstream_ttfb_ms > 0 ? (a.upstream_ttfb_ms / 1000).toFixed(2) + 's' : '-', cls: ACTIVE_COL_CLASSES.ttfb_total },
+    ttfb: { text: a.attempt_ttfb_ms > 0 ? (a.attempt_ttfb_ms / 1000).toFixed(2) + 's' : '-', cls: ACTIVE_COL_CLASSES.ttfb },
+    elapsed: { text: ((Number(a.elapsed_ms) || 0) / 1000).toFixed(1) + 's', cls: ACTIVE_COL_CLASSES.elapsed },
+    status: { html: statusHtml, cls: `${ACTIVE_COL_CLASSES.status} ${statusCls}` },
   };
 }
 
@@ -907,6 +1074,7 @@ function createActiveRequestRow(a) {
   for (const col of ACTIVE_COL_KEYS) {
     const td = document.createElement('td');
     td.dataset.col = col;
+    if (ACTIVE_COL_CLASSES[col]) td.className = ACTIVE_COL_CLASSES[col];
     if (col === 'action') {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -954,7 +1122,7 @@ async function loadActiveRequests(data) {
       const emptyTr = document.createElement('tr');
       emptyTr.dataset.emptyRow = '1';
       const td = document.createElement('td');
-      td.colSpan = 14;
+      td.colSpan = ACTIVE_COL_KEYS.length;
       td.className = 'active-empty-cell';
       td.textContent = '暂无进行中的请求';
       emptyTr.appendChild(td);
@@ -1227,11 +1395,23 @@ function renderAnalyticsTrendModule() {
       const errs = Number(p.errors || 0);
       const rl = Number(p.rate_limits || 0);
       const d = p.date ? p.date.slice(5) : (() => {
-        const dt = new Date((p.ts || 0) * 1000);
+        const parts = typeof getAppDateParts === 'function'
+          ? getAppDateParts(p.ts || 0, { unit: 'sec' })
+          : (() => {
+            const dt = new Date((p.ts || 0) * 1000);
+            if (Number.isNaN(dt.getTime())) return null;
+            const ps = new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Shanghai',
+              month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',
+            }).formatToParts(dt);
+            const m = Object.fromEntries(ps.map(x => [x.type, x.value]));
+            return { month: m.month, day: m.day, hour: m.hour === '24' ? '00' : m.hour };
+          })();
+        if (!parts) return '-';
         if (isHourly) {
-          return `${String(dt.getHours()).padStart(2, '0')}:00`;
+          return `${parts.hour}:00`;
         }
-        return `${dt.getMonth() + 1}/${dt.getDate()}`;
+        return `${Number(parts.month)}/${Number(parts.day)}`;
       })();
       const hReq = req > 0 ? Math.round((req / maxReq) * 82) + 4 : 2;
       const h429 = rl > 0 ? Math.round((rl / Math.max(maxReq, max429)) * 82) + 4 : 0;

@@ -562,9 +562,29 @@ h2 {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--stroke);
+}
+
+.lb-range-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.lb-range-switch .btn {
+  padding: 5px 10px;
+  font-size: calc(var(--base-font-size) * 12 / 14);
+  white-space: nowrap;
+}
+
+.lb-range-switch .btn.active {
+  border-color: var(--gold);
+  color: var(--gold);
+  background: var(--gold-soft);
 }
 
 .lb-board-title {
@@ -630,7 +650,7 @@ h2 {
 .lb-row.bar-green { --lb-bar-start: rgba(114, 186, 144, .24); --lb-bar-end: rgba(114, 186, 144, .12); --lb-bar-edge: rgba(136, 202, 162, .56); }
 .lb-row.bar-blue { --lb-bar-start: rgba(116, 174, 224, .25); --lb-bar-end: rgba(116, 174, 224, .12); --lb-bar-edge: rgba(140, 192, 236, .58); }
 
-.lb-row:first-child {
+.lb-row[data-rank="1"] {
   border-color: rgba(var(--gold-rgb), .32);
 }
 
@@ -647,9 +667,9 @@ h2 {
   color: var(--text-dim-custom);
 }
 
-.lb-row:nth-child(1) .lb-rank { background: linear-gradient(135deg, #ffd86f, #e09b2d); color: #2c1d08; }
-.lb-row:nth-child(2) .lb-rank { background: linear-gradient(135deg, #d9e2ec, #9fb3c8); color: #102a43; }
-.lb-row:nth-child(3) .lb-rank { background: linear-gradient(135deg, #e6b89c, #b87d5b); color: #2c1507; }
+.lb-row[data-rank="1"] .lb-rank { background: linear-gradient(135deg, #ffd86f, #e09b2d); color: #2c1d08; }
+.lb-row[data-rank="2"] .lb-rank { background: linear-gradient(135deg, #d9e2ec, #9fb3c8); color: #102a43; }
+.lb-row[data-rank="3"] .lb-rank { background: linear-gradient(135deg, #e6b89c, #b87d5b); color: #2c1507; }
 
 .lb-main {
   flex: 1;
@@ -909,6 +929,47 @@ h2 {
   color: var(--text-dim-custom, #c8beb2);
   background: rgba(200, 190, 178, .13);
   border-color: rgba(200, 190, 178, .3);
+}
+
+.pvp-state.pvp-intercept {
+  color: #d4b8ff;
+  background: rgba(176, 132, 245, .15);
+  border-color: rgba(176, 132, 245, .4);
+}
+
+.intercept-cell {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.intercept-cell .pvp-state.pvp-intercept {
+  min-width: 0;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.intercept-summary {
+  color: var(--text-dim-custom);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.intercept-count {
+  color: #d4b8ff;
+  font-weight: 600;
+}
+
+.table tbody tr.is-intercepted td:first-child {
+  box-shadow: inset 3px 0 0 rgba(176, 132, 245, .65);
+}
+
+.table tbody tr.is-me.is-intercepted td:first-child {
+  box-shadow: inset 3px 0 0 var(--gold);
 }
 
 .finish-success { color: var(--green, #66d99a); }
@@ -1674,6 +1735,11 @@ dialog.detail-dialog::backdrop {
 .hourly-val.tone-low { color: #d18a83; }
 .hourly-val.tone-empty { color: var(--text-dim-custom); }
 
+.hourly-meta {
+  color: var(--text-dim-custom);
+  font-weight: 400;
+}
+
 .load-hourly-chart {
   display: grid;
   grid-template-columns: var(--hourly-yaxis-w) minmax(0, 1fr);
@@ -2340,8 +2406,345 @@ dialog.detail-dialog::backdrop {
   }
 }
 
+/* ── Discord 社区身份验证门禁与状态徽章（/status 与 /credentials 共用） ── */
+.discord-gate-card {
+  max-width: 560px;
+  margin: 28px auto 36px;
+  padding: 28px 28px 24px;
+  text-align: center;
+  border-color: rgba(var(--gold-rgb), .32);
+  background:
+    radial-gradient(460px 220px at 50% 0%, rgba(88, 101, 242, .16), transparent 72%),
+    radial-gradient(420px 200px at 90% 100%, rgba(var(--gold-rgb), .1), transparent 72%),
+    var(--card-surface);
+}
+
+.discord-gate-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.discord-gate-emblem {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  color: #eef0ff;
+  background: linear-gradient(145deg, rgba(88, 101, 242, .88), rgba(66, 77, 204, .92));
+  border: 1px solid rgba(165, 174, 255, .36);
+  box-shadow: 0 10px 28px rgba(88, 101, 242, .32), inset 0 1px 0 rgba(255, 255, 255, .24);
+}
+
+.discord-gate-emblem svg {
+  width: 28px;
+  height: 28px;
+  fill: currentColor;
+}
+
+.discord-gate-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--blue);
+  background: rgba(143, 208, 232, .12);
+  border: 1px solid rgba(143, 208, 232, .3);
+}
+
+.discord-gate-pill.tone-warning {
+  color: var(--gold);
+  background: var(--gold-soft);
+  border-color: rgba(var(--gold-rgb), .34);
+}
+
+.discord-gate-pill.tone-error {
+  color: var(--red);
+  background: rgba(236, 138, 124, .14);
+  border-color: rgba(236, 138, 124, .38);
+}
+
+.discord-gate-card h2 {
+  justify-content: center;
+  margin-top: 2px;
+  font-size: calc(var(--base-font-size) * 20 / 14);
+  text-wrap: balance;
+}
+
+.discord-gate-reason {
+  margin: 14px 0 0;
+  padding: 12px 15px;
+  border-radius: 12px;
+  font-size: calc(var(--base-font-size) * 13.5 / 14);
+  line-height: 1.6;
+  color: var(--text-custom);
+  background: rgba(0, 0, 0, .24);
+  border: 1px solid var(--stroke);
+  text-align: left;
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+}
+
+.discord-gate-reason.tone-warning {
+  border-color: rgba(var(--gold-rgb), .36);
+  background: rgba(var(--gold-rgb), .08);
+}
+
+.discord-gate-reason.tone-error {
+  border-color: rgba(236, 138, 124, .42);
+  background: rgba(236, 138, 124, .11);
+}
+
+.discord-gate-notice {
+  margin: 14px 0 0;
+  padding: 12px 15px;
+  border-radius: 12px;
+  font-size: calc(var(--base-font-size) * 13.5 / 14);
+  line-height: 1.6;
+  color: var(--text-custom);
+  background: rgba(0, 0, 0, .24);
+  border: 1px solid var(--stroke);
+  text-align: left;
+  text-wrap: pretty;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.discord-gate-account {
+  margin: 14px 0 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, .26);
+  border: 1px solid var(--stroke);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  flex-wrap: wrap;
+}
+
+.discord-account-ident {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.discord-account-names {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.discord-account-names strong {
+  color: var(--text-custom);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.discord-account-names span {
+  color: var(--text-dim-custom);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.discord-avatar {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, var(--gold), var(--gold-deep));
+  color: #2c1d08;
+  font-weight: 800;
+  font-size: 15px;
+  border: 1px solid rgba(var(--gold-rgb), .42);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, .28);
+}
+
+.discord-avatar-sm {
+  width: 24px;
+  height: 24px;
+  font-size: 11.5px;
+}
+
+.discord-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.discord-gate-actions {
+  margin-top: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.discord-login-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 42px;
+  padding: 10px 22px;
+  border-radius: calc(var(--radius, 16px) * 0.68);
+  font-weight: 700;
+  font-size: calc(var(--base-font-size) * 14 / 14);
+  color: #ffffff;
+  background: linear-gradient(180deg, #6573ff, #4c59e0);
+  border: 1px solid rgba(178, 187, 255, .36);
+  box-shadow: 0 8px 22px rgba(88, 101, 242, .34);
+  text-decoration: none;
+  transition: transform .18s var(--ease), filter .18s, box-shadow .18s;
+}
+
+.discord-login-btn:hover {
+  color: #ffffff;
+  filter: brightness(1.07);
+  transform: translateY(-1.5px);
+  box-shadow: 0 11px 28px rgba(88, 101, 242, .46);
+}
+
+.discord-login-btn:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
+}
+
+.discord-login-btn svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+  flex-shrink: 0;
+}
+
+.discord-login-btn.is-disabled,
+.discord-login-btn[aria-disabled="true"] {
+  opacity: .48;
+  cursor: not-allowed;
+  filter: grayscale(.35);
+  box-shadow: none;
+  transform: none;
+}
+
+.discord-gate-feedback {
+  margin-top: 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--red);
+  min-height: 0;
+}
+
+.discord-gate-feedback:empty {
+  display: none;
+}
+
+/* ── /status 头部轻量已验证徽章 ── */
+.status-discord-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 10px;
+  border-radius: 99px;
+  background: rgba(0, 0, 0, .28);
+  border: 1px solid rgba(132, 214, 160, .3);
+  margin-left: auto;
+  max-width: 100%;
+}
+
+.status-discord-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+}
+
+.status-discord-label {
+  font-size: calc(var(--base-font-size) * 12 / 14);
+  color: var(--text-custom);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.status-discord-logout {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  border-radius: 99px;
+}
+
+@media (max-width: 650px) {
+  .discord-gate-card {
+    margin: 16px auto 24px;
+    padding: 20px 16px 18px;
+  }
+
+  .discord-gate-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .discord-login-btn {
+    width: 100%;
+  }
+
+  .status-discord-badge {
+    margin-left: 0;
+    max-width: 100%;
+  }
+
+  .status-discord-label {
+    max-width: 165px;
+  }
+}
+
+/* 未登录隐藏顶部栏时，门禁验证卡片在视口正中垂直水平居中 */
+main.discord-gate-centered {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+
+main.discord-gate-centered > #discordGateCard {
+  width: min(560px, 100%);
+  margin: auto;
+}
+
+@media (forced-colors: active) {
+  .discord-gate-card,
+  .discord-login-btn,
+  .status-discord-badge {
+    border: 1px solid CanvasText;
+  }
+}
+
 body [hidden],
 body .hidden,
+.public-header[hidden],
 #lobbyNotice[hidden],
 #loadHourly[hidden],
 #personalCard[hidden],
@@ -2356,6 +2759,19 @@ body .hidden,
 #navCredentialsLink[hidden],
 #loadHourlyReadout[hidden],
 #noticeModal[hidden],
-#noticeModal.hidden {
+#noticeModal.hidden,
+#discordGateCard[hidden],
+#discordGateAccount[hidden],
+#discordGateNotice[hidden],
+#discordGateLogoutBtn[hidden],
+#discordStatusBar[hidden],
+#statusDiscordBadge[hidden],
+#statusContent[hidden],
+#liveBadge[hidden],
+#refresh[hidden],
+#pause[hidden],
+#fillDiscordNicknameBtn[hidden],
+.discord-avatar img[hidden],
+.discord-avatar-fallback[hidden] {
   display: none;
 }

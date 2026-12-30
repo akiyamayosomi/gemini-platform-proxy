@@ -26,9 +26,9 @@
   --bg-offset-y: 0%;
   --bg-scale: 1;
   --bg-size: cover;
-  --bg-pos-x: center;
-  --bg-pos-y: center;
-  --bg-pos: center center;
+  --bg-pos-x: 50%;
+  --bg-pos-y: 50%;
+  --bg-pos: 50% 50%;
   --card-rgb: 30, 24, 20;
   --veil-rgb: 20, 15, 11;
   --veil-dark-rgb: 10, 8, 6;

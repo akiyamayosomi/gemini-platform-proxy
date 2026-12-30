@@ -9,11 +9,191 @@ let currentAppearanceSettings={};
  const keys=new Map();
  let stickyHeaders=null;
  let tableLayout={},layoutKey='';
- let currentLbTab=0,runScope='today';
+ let currentLbTab=0,currentLbPage=0,runScope='today';
  let historyPage=1,historyLimit=20,historyTotal=0;
+ let bootId='',summaryRev=0,activeRev=0,lastUpdatedAt=0,lastFullData=null;
+ let activeRowsByKey=new Map(),activeOrder=[],activeColumns=[];
+ const etagByUrl=new Map();
  let winnerRows=[],winnerClock=0,winnerReceived=0;const seenWinners=new Map();
- let lastRenderData=null,lastHourlyBuckets=[],activeHourlyIdx=-1,activeHourlyTs=null,hourlyScrubbing=false,personalRange='today',personalQueries=[],personalHistoryPage=1,personalHistoryLimit=10,personalHistoryTotal=0,personalController=null,lastPersonalFetch=0,personalRefreshNextAt=0,personalRefreshTimer=null,currentDetailCopyText='';const personalDisplayNames=new Set(),personalRefreshCooldownMs=5000,detailTableState={active:{columns:[],rows:[],live:true},history:{columns:[],rows:[],live:false},personalHistory:{columns:[],rows:[],live:false}};
+ let lastRenderData=null,lastHourlyBuckets=[],lastHourlyTzName='Asia/Shanghai',lastHourlyTzLabel='UTC+8',activeHourlyIdx=-1,activeHourlyTs=null,hourlyScrubbing=false,successRateIncludeCanceled=true,hasResolvedIncludeCanceled=false,personalRange='today',personalQueries=[],personalHistoryPage=1,personalHistoryLimit=10,personalHistoryTotal=0,personalController=null,lastPersonalFetch=0,personalRefreshNextAt=0,personalRefreshTimer=null,currentDetailCopyText='';const personalDisplayNames=new Set(),personalRefreshCooldownMs=5000,detailTableState={active:{columns:[],rows:[],live:true},history:{columns:[],rows:[],live:false},personalHistory:{columns:[],rows:[],live:false}};
  let personalStatsEnabled=true;
+ const cleanGateStr=v=>typeof v==='string'?v.trim():'';
+ const DEFAULT_STATUS_TZ='Asia/Shanghai';
+ let statusTimezone=DEFAULT_STATUS_TZ,statusTimezoneLabel='UTC+8';
+ const statusTzPartsCache=new Map(),statusTzOffsetCache=new Map();
+ function isValidStatusTz(name){
+  const s=cleanGateStr(name);
+  if(!s||s.toLowerCase()==='local')return false;
+  try{
+   const dtf=new Intl.DateTimeFormat('en-US',{timeZone:s});
+   return Boolean(dtf&&dtf.resolvedOptions&&dtf.resolvedOptions().timeZone);
+  }catch(_){return false;}
+ }
+ function getStatusTzPartsDtf(tz){
+  let dtf=statusTzPartsCache.get(tz);
+  if(!dtf){
+   dtf=new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+   statusTzPartsCache.set(tz,dtf);
+  }
+  return dtf;
+ }
+ function formatStatusOffsetMinutes(min){
+  if(!Number.isFinite(min)||min===0)return 'UTC';
+  const sign=min>0?'+':'-',abs=Math.abs(Math.round(min)),h=Math.floor(abs/60),m=abs%60;
+  return m>0?`UTC${sign}${h}:${String(m).padStart(2,'0')}`:`UTC${sign}${h}`;
+ }
+ function computeStatusTzLabel(tz,dateOrMs){
+  const safeTz=isValidStatusTz(tz)?cleanGateStr(tz):DEFAULT_STATUS_TZ;
+  const target=dateOrMs instanceof Date?dateOrMs:(dateOrMs!=null?new Date(dateOrMs):new Date());
+  const d=Number.isNaN(target.getTime())?new Date():target;
+  try{
+   let dtf=statusTzOffsetCache.get(safeTz);
+   if(!dtf){
+    dtf=new Intl.DateTimeFormat('en-US',{timeZone:safeTz,timeZoneName:'shortOffset'});
+    statusTzOffsetCache.set(safeTz,dtf);
+   }
+   const p=dtf.formatToParts(d).find(x=>x.type==='timeZoneName');
+   const raw=cleanGateStr(p?.value);
+   if(raw){
+    if(/^(?:GMT|UTC)(?:[+-]0)?$/i.test(raw))return 'UTC';
+    const m=raw.match(/^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+    if(m){
+     const h=parseInt(m[2],10),min=m[3]?parseInt(m[3],10):0;
+     if(h===0&&min===0)return 'UTC';
+     return min>0?`UTC${m[1]}${h}:${String(min).padStart(2,'0')}`:`UTC${m[1]}${h}`;
+    }
+   }
+  }catch(_){}
+  try{
+   const parts=statusDateParts(d.getTime(),safeTz);
+   if(parts){
+    const wallUtc=Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day),Number(parts.hour),Number(parts.minute),Number(parts.second));
+    return formatStatusOffsetMinutes(Math.round((wallUtc-Math.floor(d.getTime()/1000)*1000)/60000));
+   }
+  }catch(_){}
+  return safeTz===DEFAULT_STATUS_TZ?'UTC+8':'UTC';
+ }
+ function statusDateParts(ms,tzOverride){
+  const n=Number(ms);
+  if(!Number.isFinite(n))return null;
+  const d=new Date(n);
+  if(Number.isNaN(d.getTime()))return null;
+  const tz=isValidStatusTz(tzOverride)?cleanGateStr(tzOverride):statusTimezone;
+  try{
+   const out={year:'',month:'',day:'',hour:'',minute:'',second:''};
+   for(const p of getStatusTzPartsDtf(tz).formatToParts(d)){if(p.type in out)out[p.type]=p.value;}
+   if(out.hour==='24')out.hour='00';
+   return out;
+  }catch(_){
+   const pad=v=>String(v).padStart(2,'0');
+   return {year:String(d.getUTCFullYear()).padStart(4,'0'),month:pad(d.getUTCMonth()+1),day:pad(d.getUTCDate()),hour:pad(d.getUTCHours()),minute:pad(d.getUTCMinutes()),second:pad(d.getUTCSeconds())};
+  }
+ }
+ function formatStatusDate(ms,tzOverride){
+  const p=statusDateParts(ms,tzOverride);
+  return p?`${p.year}-${p.month}-${p.day}`:'-';
+ }
+ function formatStatusTime(ms,tzOverride){
+  const p=statusDateParts(ms,tzOverride);
+  return p?`${p.hour}:${p.minute}:${p.second}`:'-';
+ }
+ function formatStatusDateTime(ms,tzOverride){
+  const p=statusDateParts(ms,tzOverride);
+  return p?`${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`:'-';
+ }
+ function syncStatusTimezoneDomLabels(){
+  for(const id of ['leaderboardTzLabel','runTodayTzLabel','runYesterdayTzLabel']){
+   const el=$(id);
+   if(el)el.textContent=statusTimezoneLabel;
+  }
+ }
+ function syncStatusTimezone(tzName,tzLabel){
+  let changed=false;
+  const rawName=cleanGateStr(tzName),rawLabel=cleanGateStr(tzLabel);
+  if(rawName){
+   if(isValidStatusTz(rawName)){
+    if(statusTimezone!==rawName){statusTimezone=rawName;changed=true;}
+    const nextLabel=rawLabel||computeStatusTzLabel(rawName);
+    if(nextLabel&&statusTimezoneLabel!==nextLabel){statusTimezoneLabel=nextLabel;changed=true;}
+   }else if(/^(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?$/i.test(rawName)){
+    const norm=rawName.replace(/^GMT/i,'UTC');
+    if(statusTimezoneLabel!==norm){statusTimezoneLabel=norm;changed=true;}
+   }
+  }else if(rawLabel&&statusTimezoneLabel!==rawLabel){
+   statusTimezoneLabel=rawLabel;changed=true;
+  }
+  syncStatusTimezoneDomLabels();
+  return changed;
+ }
+ function safeStatusLoginURL(raw){
+  const s=cleanGateStr(raw);
+  if(s.startsWith('/')&&!s.startsWith('//')&&!/[\r\n]/.test(s))return s;
+  return '/auth/discord/login?return_to=%2Fstatus';
+ }
+ function safeStatusAvatarURL(raw){
+  const s=cleanGateStr(raw);
+  if(/^https:\/\/[^\s"'<>]+$/i.test(s))return s;
+  return '';
+ }
+ function pickStatusDiscordName(user){
+  if(!user||typeof user!=='object')return '';
+  return cleanGateStr(user.display_name)||cleanGateStr(user.guild_nick)||cleanGateStr(user.global_name)||cleanGateStr(user.username)||cleanGateStr(user.id);
+ }
+ function readPublicStatusGate(){
+  const fallback={enabled:false,required:false,authenticated:false,verified:false,show_header_when_unauthenticated:true,reason:'',reason_code:'',custom_notice:'',credential_notice:'',timezone:'',timezone_label:'',login_url:'/auth/discord/login?return_to=%2Fstatus',user:null};
+  try{
+   const el=$('publicStatusGate');
+   const raw=typeof el?.textContent==='string'?el.textContent.trim():'';
+   if(!raw||raw==='{{PUBLIC_STATUS_GATE}}')return fallback;
+   const parsed=JSON.parse(raw);
+   if(!parsed||typeof parsed!=='object')return fallback;
+   return {
+    enabled:parsed.enabled===true,
+    required:parsed.required===true,
+    authenticated:parsed.authenticated===true,
+    verified:parsed.verified===true,
+    show_header_when_unauthenticated:parsed.show_header_when_unauthenticated!==false,
+    reason:cleanGateStr(parsed.reason),
+    reason_code:cleanGateStr(parsed.reason_code),
+    custom_notice:cleanGateStr(parsed.custom_notice),
+    credential_notice:cleanGateStr(parsed.credential_notice),
+    timezone:cleanGateStr(parsed.timezone),
+    timezone_label:cleanGateStr(parsed.timezone_label),
+    login_url:safeStatusLoginURL(parsed.login_url),
+    user:(parsed.user&&typeof parsed.user==='object')?{...parsed.user}:null
+   };
+  }catch(_){return fallback;}
+ }
+ function resolveStatusGateReason(gate){
+  const code=cleanGateStr(gate?.reason_code).toLowerCase();
+  const rawReason=cleanGateStr(gate?.reason);
+  if(!code||code==='not_logged_in'||code==='unauthenticated'){
+   return {badge:'尚未登录',detail:'',tone:'info',showReason:false,isNotConfigured:false};
+  }
+  if(code==='identity_not_met'||code==='not_in_guild'||code==='missing_role'){
+   return {badge:'不符合身份要求',detail:'不符合身份要求',tone:'warning',showReason:true,isNotConfigured:false};
+  }
+  const catalog={
+   not_configured:{badge:'服务未完成配置',detail:'管理员已启用 Discord 社区身份验证，但尚未完成 OAuth2 应用配置，暂时无法登录验证，请联系站点管理员。',tone:'warning',isNotConfigured:true},
+   banned:{badge:'账号已被限制访问',detail:'当前 Discord 账号已被管理员限制访问本服务，如有疑问请联系站点管理员。',tone:'error',isNotConfigured:false},
+   revoked:{badge:'需要重新验证',detail:'当前代理密码已失效或被要求重验，请重新使用 Discord 登录验证。',tone:'error',isNotConfigured:false},
+   expired:{badge:'代理密码已过期',detail:'代理密码有效期已过，请点击下方按钮重新验证以续期，续期后原有代理密码将继续生效。',tone:'warning',isNotConfigured:false},
+   epoch_changed:{badge:'需要重新验证',detail:'管理员已执行全员代理密码失效，请重新使用 Discord 登录验证。',tone:'warning',isNotConfigured:false},
+   revoked_all:{badge:'全员代理密码已失效',detail:'管理员已执行全员代理密码失效，请重新使用 Discord 登录验证。',tone:'warning',isNotConfigured:false},
+   session_expired:{badge:'会话已失效',detail:'当前 Discord 验证会话已失效，请重新登录验证以继续查看实时状态大厅。',tone:'warning',isNotConfigured:false},
+   oauth_failed:{badge:'登录验证失败',detail:'Discord 登录验证未完成或已取消，请重新点击下方按钮尝试验证。',tone:'error',isNotConfigured:false},
+   oauth_denied:{badge:'已取消授权',detail:'你取消了 Discord 授权登录，如需查看实时状态大厅请重新完成验证。',tone:'warning',isNotConfigured:false},
+   invalid_state:{badge:'验证状态已过期',detail:'本次登录校验状态已过期，请重新点击下方按钮发起 Discord 验证。',tone:'warning',isNotConfigured:false},
+   state_invalid:{badge:'验证状态已过期',detail:'本次登录校验状态已过期，请重新点击下方按钮发起 Discord 验证。',tone:'warning',isNotConfigured:false}
+  };
+  const matched=catalog[code]||{badge:'验证未通过',detail:'Discord 社区身份验证未通过，请重新登录验证。',tone:'warning',isNotConfigured:false};
+  return {badge:matched.badge,detail:rawReason||matched.detail,tone:matched.tone,showReason:true,isNotConfigured:matched.isNotConfigured};
+ }
+ let statusGate=readPublicStatusGate();
+ if(statusGate.timezone||statusGate.timezone_label)syncStatusTimezone(statusGate.timezone,statusGate.timezone_label);
+ else syncStatusTimezoneDomLabels();
+ let statusGateLocked=Boolean(statusGate.required&&!statusGate.verified);
+ const statusFetchCredentials=()=>(statusGate.enabled||statusGate.required)?'same-origin':'omit';
  const setAttr=(el,name,val)=>{if(el&&typeof el.setAttribute==='function')el.setAttribute(name,val);};
  const isMeName=name=>Boolean(name&&personalDisplayNames.size&&personalDisplayNames.has(String(name)));
  const focused=()=>!pauseWhenUnfocused||(!document.hidden&&(typeof document.hasFocus!=='function'||document.hasFocus()));
@@ -216,6 +396,61 @@ let currentAppearanceSettings={};
    style.setProperty('--bg-pos',(posX||'center')+' '+(posY||'center'));
   }
  }
+ const INTERCEPT_LABEL='请求非法';
+ const publicSecretDisplayPattern=/(?:(?:vxe1|vx1|vpriv1)\.[A-Za-z0-9_-]{8,}|dp1\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|Bearer\s+[^\s"<>]+)/gi;
+ const resolveIncludeCanceled=value=>value!==false;
+ function successRateLabel(includeCanceled=true){
+  return includeCanceled?'成功率（含取消）':'成功率（不含取消）';
+ }
+ function computeSuccessRate(requests,success,canceled,includeCanceled=true){
+  const req=Math.max(0,Number(requests)||0);
+  const ok=Math.max(0,Number(success)||0);
+  const can=Math.max(0,Number(canceled)||0);
+  const denominator=includeCanceled?req:Math.max(0,req-can);
+  const clampedOk=denominator>0?Math.min(ok,denominator):0;
+  const pct=denominator>0?(100*clampedOk/denominator):null;
+  return {
+   requests:req,
+   success:ok,
+   canceled:can,
+   denominator,
+   clampedOk,
+   pct,
+   text:pct==null?'-':pct.toFixed(2)+'%',
+   includeCanceled:Boolean(includeCanceled)
+  };
+ }
+ function maskDisplaySecrets(value){
+  return String(value??'').replace(publicSecretDisplayPattern,'[已隐藏凭据]');
+ }
+ function isInterceptedRow(row){
+  if(!row||typeof row!=='object')return false;
+  if(row.local_intercept===true||row.local_intercept===1)return true;
+  if(row.result===INTERCEPT_LABEL||row.raw_status===INTERCEPT_LABEL||row.state===INTERCEPT_LABEL)return true;
+  if(row.finish_reason&&typeof row.finish_reason==='object'&&row.finish_reason.label===INTERCEPT_LABEL)return true;
+  return false;
+ }
+ function extractInterceptSummary(row){
+  if(!row||typeof row!=='object')return '';
+  const candidates=[];
+  if(typeof row.error_reason==='string'&&row.error_reason.trim())candidates.push(row.error_reason.trim());
+  if(row.finish_reason&&typeof row.finish_reason==='object'&&typeof row.finish_reason.detail==='string'&&row.finish_reason.detail.trim()){
+   candidates.push(row.finish_reason.detail.trim());
+  }
+  if(typeof row.intercept_reason==='string'&&row.intercept_reason.trim())candidates.push(row.intercept_reason.trim());
+  if(!candidates.length&&row.finish_reason&&typeof row.finish_reason==='object'&&typeof row.finish_reason.label==='string'){
+   const lbl=row.finish_reason.label.trim();
+   if(lbl&&lbl!==INTERCEPT_LABEL)candidates.push(lbl);
+  }
+  if(!candidates.length)return '';
+  const masked=maskDisplaySecrets(candidates[0]).trim();
+  return masked.replace(/^请求非法[：:\s-]*/,'').trim()||masked;
+ }
+ function renderInterceptBadge(summary=''){
+  const badge=`<span class="pvp-state pvp-intercept">${INTERCEPT_LABEL}</span>`;
+  if(!summary)return badge;
+  return `<span class="intercept-cell">${badge}<span class="intercept-summary">${esc(summary)}</span></span>`;
+ }
  const pvpStatusColor=new Map([
   ['准备请求 (･ω･)ﾉ','pvp-gray'],
   ['PVP中 (ง •̀_•́)ง','pvp-yellow'],
@@ -227,6 +462,7 @@ let currentAppearanceSettings={};
   ['出字取消 Σ(ﾟДﾟ)!!','pvp-gray'],
   ['请求取消 (´-ω-`)','pvp-gray'],
   ['失败收场 (つд⊂)','pvp-red'],
+  [INTERCEPT_LABEL,'pvp-intercept'],
  ]);
  function resolveStateTone(value){
   const text=String(value??'');
@@ -264,7 +500,41 @@ let currentAppearanceSettings={};
   if(zeroAwareDurationIds.has(columnId))return Number(value)>=0?truncateSeconds(value):'-';
   return seconds(value);
  }
- function cell(row,column){const value=row[column.id];if(value==null)return '-';if(['state','raw_status'].includes(column.id))return `<span class="pvp-state ${resolveStateTone(value)}">${esc(value)}</span>`;if(column.id==='outbound_mode')return esc(formatOutboundModeCell(value));if(column.id==='cache_hit_rate'||column.id==='thought_ratio')return esc(formatPercentText(value));switch(column.kind){case 'duration':return formatDurationByColumn(value,column.id);case 'waiting':return truncateSeconds(value);case 'time':{if(!(Number(value)>0))return '-';const at=new Date(Number(value)*1000);return `<time class="cell-time"><span>${esc(at.toLocaleDateString())}</span><span>${esc(at.toLocaleTimeString())}</span></time>`;}case 'number':return column.id==='record_id'?esc(String(value)):number(value);case 'boolean':return `<span class="bool-badge ${value?'is-yes':'is-no'}">${value?'是':'否'}</span>`;case 'channel':return channel(value);case 'cost':return esc(cost(value));case 'tps':return Number(value).toFixed(2);case 'decimal':return esc(Number(value).toFixed(6));case 'finish':return renderFinishReason(value);default:return esc(value);}}
+ function cell(row,column,columns=[]){
+  const intercepted=isInterceptedRow(row);
+  const hasCol=id=>Array.isArray(columns)&&columns.some(c=>c.id===id);
+  if(intercepted){
+   if(column.id==='result'){
+    return renderInterceptBadge(hasCol('error_reason')?'':extractInterceptSummary(row));
+   }
+   if(column.id==='raw_status'||column.id==='state'){
+    const showSummary=!hasCol('error_reason')&&!hasCol('result')&&!hasCol('finish_reason');
+    return renderInterceptBadge(showSummary?extractInterceptSummary(row):'');
+   }
+   if(column.kind==='finish'){
+    return renderInterceptBadge(extractInterceptSummary(row));
+   }
+  }
+  const value=row[column.id];
+  if(value==null)return '-';
+  if(['state','raw_status'].includes(column.id))return `<span class="pvp-state ${resolveStateTone(value)}">${esc(value)}</span>`;
+  if(column.id==='error_reason')return esc(maskDisplaySecrets(value));
+  if(column.id==='outbound_mode')return esc(formatOutboundModeCell(value));
+  if(column.id==='cache_hit_rate'||column.id==='thought_ratio')return esc(formatPercentText(value));
+  switch(column.kind){
+   case 'duration':return formatDurationByColumn(value,column.id);
+   case 'waiting':return truncateSeconds(value);
+   case 'time':{if(!(Number(value)>0))return '-';const ms=Number(value)*1000;return `<time class="cell-time"><span>${esc(formatStatusDate(ms))}</span><span>${esc(formatStatusTime(ms))}</span></time>`;}
+   case 'number':return column.id==='record_id'?esc(String(value)):number(value);
+   case 'boolean':return `<span class="bool-badge ${value?'is-yes':'is-no'}">${value?'是':'否'}</span>`;
+   case 'channel':return channel(value);
+   case 'cost':return esc(cost(value));
+   case 'tps':return Number(value).toFixed(2);
+   case 'decimal':return esc(Number(value).toFixed(6));
+   case 'finish':return renderFinishReason(value);
+   default:return esc(value);
+  }
+ }
  function columnClass(column){
   if(['username','id','record_id','active_id','request_id','express_project','express_group','credential_projects','api_key_name'].includes(column.id))return 'col-id';
   if(['model','requested_model','family'].includes(column.id))return 'col-model';
@@ -300,13 +570,30 @@ let currentAppearanceSettings={};
   }
   return cls.join(' ');
  }
- function cellText(row,column){const value=row[column.id];if(value==null)return '-';if(column.id==='outbound_mode')return formatOutboundModeCell(value);if(column.id==='cache_hit_rate'||column.id==='thought_ratio')return formatPercentText(value);if(column.kind==='boolean')return value?'是':'否';if(column.kind==='cost')return cost(value);if(column.kind==='waiting')return truncateSeconds(value);if(column.kind==='duration')return formatDurationByColumn(value,column.id);if(column.kind==='finish')return String(value.label||'')+' '+String(value.detail||'');if(column.kind==='time')return Number(value)>0?new Date(Number(value)*1000).toLocaleString():'-';return typeof value==='object'?JSON.stringify(value):String(value);}
+ function cellText(row,column){
+  if(isInterceptedRow(row)&&(column.id==='result'||column.id==='raw_status'||column.id==='state'||column.kind==='finish')){
+   const summary=extractInterceptSummary(row);
+   return summary?`${INTERCEPT_LABEL}：${summary}`:INTERCEPT_LABEL;
+  }
+  const value=row[column.id];
+  if(value==null)return '-';
+  if(column.id==='error_reason')return maskDisplaySecrets(value);
+  if(column.id==='outbound_mode')return formatOutboundModeCell(value);
+  if(column.id==='cache_hit_rate'||column.id==='thought_ratio')return formatPercentText(value);
+  if(column.kind==='boolean')return value?'是':'否';
+  if(column.kind==='cost')return cost(value);
+  if(column.kind==='waiting')return truncateSeconds(value);
+  if(column.kind==='duration')return formatDurationByColumn(value,column.id);
+  if(column.kind==='finish')return String(value.label||'')+' '+String(value.detail||'');
+  if(column.kind==='time')return Number(value)>0?formatStatusDateTime(Number(value)*1000):'-';
+  return typeof value==='object'?JSON.stringify(value):String(value);
+ }
  function fieldStyle(size){return size?` style="width:${Math.max(1,size-2*(tableLayout.cell_padding||13))}px;max-width:${Math.max(1,size-2*(tableLayout.cell_padding||13))}px"`:'';}
 
  function table(rows,columns,live,highlightMe=true,detailSource=''){
   if(detailSource)detailTableState[detailSource]={rows:Array.isArray(rows)?rows:[],columns:Array.isArray(columns)?columns:[],live:Boolean(live)};
   if(!columns.length)return '<p class="hint">管理员未启用显示字段</p>';if(!rows.length)return '<p class="hint">暂无记录</p>';
-  return `<table class="natural-table"><thead><tr>${columns.map(column=>{const size=preferredWidth(column,live),colLabel=displayColumnLabel(column);return `<th class="${columnClass(column)} field-${esc(column.id)}" title="${esc(colLabel)}"><div class="cell-label"${fieldStyle(size)}>${esc(colLabel)}</div></th>`;}).join('')}</tr></thead><tbody>${rows.map((row,i)=>{const rowCls=[detailSource?'detail-row':'',highlightMe&&isMeName(row.username)?'is-me':''].filter(Boolean).join(' ');const rowAttr=detailSource?` data-detail-table="${esc(detailSource)}" data-detail-idx="${i}" tabindex="0"`:'';return `<tr${rowCls?` class="${rowCls}"`:''}${rowAttr}>${columns.map(column=>{const size=preferredWidth(column,live),cls=cellValueClasses(column,live),titleText=cellText(row,column);return `<td class="${columnClass(column)} field-${esc(column.id)}"><div class="${cls}"${fieldStyle(size)}${live&&liveDurationFieldIds.has(column.id)?` data-active-age="${i}" data-live-field="${column.id}"`:''} title="${esc(titleText)}">${cell(row,column)}</div></td>`;}).join('')}</tr>`;}).join('')}</tbody></table>`;
+  return `<table class="natural-table"><thead><tr>${columns.map(column=>{const size=preferredWidth(column,live),colLabel=displayColumnLabel(column);return `<th class="${columnClass(column)} field-${esc(column.id)}" title="${esc(colLabel)}"><div class="cell-label"${fieldStyle(size)}>${esc(colLabel)}</div></th>`;}).join('')}</tr></thead><tbody>${rows.map((row,i)=>{const rowCls=[detailSource?'detail-row':'',highlightMe&&isMeName(row.username)?'is-me':'',isInterceptedRow(row)?'is-intercepted':''].filter(Boolean).join(' ');const rowAttr=detailSource?` data-detail-table="${esc(detailSource)}" data-detail-idx="${i}" tabindex="0"`:'';return `<tr${rowCls?` class="${rowCls}"`:''}${rowAttr}>${columns.map(column=>{const size=preferredWidth(column,live),cls=cellValueClasses(column,live),titleText=cellText(row,column);return `<td class="${columnClass(column)} field-${esc(column.id)}"><div class="${cls}"${fieldStyle(size)}${live&&liveDurationFieldIds.has(column.id)?` data-active-age="${i}" data-live-field="${column.id}"`:''} title="${esc(titleText)}">${cell(row,column,columns)}</div></td>`;}).join('')}</tr>`;}).join('')}</tbody></table>`;
  }
 
  function applyTableLayout(layout){
@@ -336,46 +623,79 @@ let currentAppearanceSettings={};
   const active=data.active||[],columns=data.active_columns||[];
   const badge=$('activeBadge')||$('activeCountBadge');
   if(badge&&data.active_count!==undefined)badge.textContent=`在途 ${number(data.active_count)} · 输出中 ${number(data.output_count??0)}`;
-  const key=JSON.stringify([layoutKey,columns,active.map(({elapsed_ms,current_wait_ms,brewing_ms,retry_wait_ms,...rest})=>rest),Array.from(personalDisplayNames)]);
+  const key=JSON.stringify([statusTimezone,layoutKey,columns,active.map(({elapsed_ms,current_wait_ms,brewing_ms,retry_wait_ms,...rest})=>rest),Array.from(personalDisplayNames)]);
   if(keys.get('active')===key){
    detailTableState.active={rows:active,columns,live:true};
    document.querySelectorAll('[data-active-age]').forEach(cellEl=>{const row=active[Number(cellEl.dataset.activeAge)];if(row){const field=cellEl.dataset.liveField||'elapsed_ms',formatted=formatDurationByColumn(row[field],field);cellEl.textContent=formatted;setAttr(cellEl,'title',formatted);}});
   }else html('active',key,table(active,columns,true,true,'active'));
  }
 
- function renderRunMetrics(id,run){
+ function renderRunMetrics(id,run,includeCanceled=successRateIncludeCanceled){
   if(!run||!$(id))return;
-  const denominator=run.requests;
-  metrics(id,[['总请求次数',number(run.requests)],['成功',number(run.success)],['失败（含取消）',number(run.errors),'其中取消 '+number(run.canceled)+' 条'],['成功率',denominator>0?(100*run.success/denominator).toFixed(2)+'%':'-'],['累计输入token',number(run.prompt_tokens)],['累计输出token',number(run.output_tokens)],['累计缓存token',number(run.cached_tokens)],['累计花费',cost({usd:run.cost_usd,cny:run.cost_cny})],['平均首包耗时',seconds(run.avg_first_ms)],['平均TTFT',seconds(run.avg_attempt_ms)],['平均总耗时',seconds(run.avg_total_ms)],['平均TPS',run.avg_tps==null?'-':Number(run.avg_tps).toFixed(2)]]);
+  const rate=computeSuccessRate(run.requests,run.success,run.canceled,includeCanceled);
+  const intercepted=Math.max(0,Number(run.intercepted)||0);
+  const reqNote=intercepted>0?'另请求非法 '+number(intercepted)+' 条':null;
+  const nonCanceledErrors=run.errors==null?null:Math.max(0,Number(run.errors)-Number(run.canceled||0));
+  const failItem=includeCanceled
+   ?['失败（含取消）',number(run.errors),'其中取消 '+number(run.canceled)+' 条']
+   :['失败（不含取消）',number(nonCanceledErrors),'另取消 '+number(run.canceled)+' 条'];
+  metrics(id,[['总请求次数',number(run.requests),reqNote],['成功',number(run.success)],failItem,[successRateLabel(includeCanceled),rate.text],['累计输入token',number(run.prompt_tokens)],['累计输出token',number(run.output_tokens)],['累计缓存token',number(run.cached_tokens)],['累计花费',cost({usd:run.cost_usd,cny:run.cost_cny})],['平均首包耗时',seconds(run.avg_first_ms)],['平均TTFT',seconds(run.avg_attempt_ms)],['平均总耗时',seconds(run.avg_total_ms)],['平均TPS',run.avg_tps==null?'-':Number(run.avg_tps).toFixed(2)]]);
  }
 
- function formatUTC8Parts(unixSec){
-  const d=new Date((Number(unixSec)+8*3600)*1000);
-  const pad=n=>String(n).padStart(2,'0');
-  return {month:pad(d.getUTCMonth()+1),day:pad(d.getUTCDate()),hour:pad(d.getUTCHours())};
+ function resolveHourlyTimezone(hourly){
+  const hTz=cleanGateStr(hourly?.timezone);
+  const hLbl=cleanGateStr(hourly?.timezone_label);
+  let tzName=statusTimezone,tzLabel=statusTimezoneLabel;
+  if(hTz){
+   if(isValidStatusTz(hTz)){
+    tzName=hTz;
+    tzLabel=hLbl||computeStatusTzLabel(hTz);
+   }else if(/^(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?$/i.test(hTz)){
+    tzLabel=hLbl||hTz.replace(/^GMT/i,'UTC');
+   }
+  }else if(hLbl){
+   tzLabel=hLbl;
+  }
+  return {tzName,tzLabel};
  }
- function formatUTC8Hour(unixSec){
-  const p=formatUTC8Parts(unixSec);
+ function formatTZParts(unixSec,tzName=lastHourlyTzName){
+  const p=statusDateParts(Number(unixSec)*1000,tzName);
+  if(!p)return {month:'01',day:'01',hour:'00'};
+  return {month:p.month,day:p.day,hour:p.hour};
+ }
+ function formatTZHour(unixSec,tzName=lastHourlyTzName){
+  const p=formatTZParts(unixSec,tzName);
   return `${p.month}/${p.day} ${p.hour}:00`;
  }
- function formatUTC8Range(unixSec){
-  const s=formatUTC8Parts(unixSec),e=formatUTC8Parts(Number(unixSec)+3600);
+ function formatTZRange(unixSec,tzName=lastHourlyTzName){
+  const s=formatTZParts(unixSec,tzName),e=formatTZParts(Number(unixSec)+3600,tzName);
   return `${s.month}/${s.day} ${s.hour}:00–${e.hour}:00`;
  }
- function hourlySuccessTone(success,requests){
-  const req=Number(requests)||0,ok=Number(success)||0;
-  if(req<=0)return 'empty';
-  if(ok*100>=req*75)return 'high';
-  if(ok*100>=req*60)return 'mid';
+ function hourlySuccessTone(success,denominator){
+  const denom=Number(denominator)||0,ok=Math.max(0,Number(success)||0);
+  if(denom<=0)return 'empty';
+  const clampedOk=Math.min(ok,denom);
+  if(clampedOk*100>=denom*75)return 'high';
+  if(clampedOk*100>=denom*60)return 'mid';
   return 'low';
  }
- function formatHourlyReadout(bucket){
+ function evaluateHourlyBucket(bucket,includeCanceled=successRateIncludeCanceled){
+  const rate=computeSuccessRate(bucket?.requests,bucket?.success,bucket?.canceled,includeCanceled);
+  const tone=hourlySuccessTone(rate.success,rate.denominator);
+  return {...rate,tone};
+ }
+ function formatHourlyReadout(bucket,includeCanceled=successRateIncludeCanceled,tzName=lastHourlyTzName){
   if(!bucket)return '';
-  const req=Math.max(0,Number(bucket.requests)||0),ok=Math.max(0,Number(bucket.success)||0);
-  const tone=hourlySuccessTone(ok,req);
-  const range=formatUTC8Range(bucket.hour||0);
-  const val=req>0?(100*ok/req).toFixed(2)+'%':'无请求';
-  return `${esc(range)} · <b class="hourly-val tone-${tone}">${esc(val)}</b>`;
+  const evald=evaluateHourlyBucket(bucket,includeCanceled);
+  const range=formatTZRange(bucket.hour||0,tzName);
+  const scopeText=includeCanceled?'含取消':'不含取消';
+  if(evald.requests<=0){
+   return `${esc(range)} · <b class="hourly-val tone-empty">无请求</b>`;
+  }
+  if(evald.denominator<=0){
+   return `${esc(range)} · <b class="hourly-val tone-empty">无有效请求</b><span class="hourly-meta">（${esc(scopeText)} · 取消 ${esc(number(evald.canceled))} 条）</span>`;
+  }
+  return `${esc(range)} · <b class="hourly-val tone-${evald.tone}">${esc(evald.text)}</b><span class="hourly-meta">（${esc(scopeText)} · 取消 ${esc(number(evald.canceled))} 条）</span>`;
  }
  function positionHourlyReadout(idx=activeHourlyIdx){
   const readout=$('loadHourlyReadout'),el=$('loadHourly');
@@ -424,7 +744,7 @@ let currentAppearanceSettings={};
   }
   const readout=$('loadHourlyReadout');
   if(readout){
-   readout.innerHTML=formatHourlyReadout(lastHourlyBuckets[next]);
+   readout.innerHTML=formatHourlyReadout(lastHourlyBuckets[next],successRateIncludeCanceled);
    positionHourlyReadout(next);
   }
  }
@@ -437,7 +757,7 @@ let currentAppearanceSettings={};
   const ratio=(clientX-rect.left)/rect.width;
   return Math.max(0,Math.min(lastHourlyBuckets.length-1,Math.floor(ratio*lastHourlyBuckets.length)));
  }
- function renderLoadHourly(hourly){
+ function renderLoadHourly(hourly,includeCanceled=successRateIncludeCanceled){
   const el=$('loadHourly');
   if(!el)return;
   const buckets=Array.isArray(hourly?.buckets)?hourly.buckets:[];
@@ -452,26 +772,28 @@ let currentAppearanceSettings={};
   }else if(activeHourlyIdx>=buckets.length){
    activeHourlyIdx=buckets.length-1;
   }
-  const key=JSON.stringify(buckets);
+  const {tzName,tzLabel}=resolveHourlyTimezone(hourly);
+  lastHourlyTzName=tzName;
+  lastHourlyTzLabel=tzLabel;
+  const key=JSON.stringify([includeCanceled,tzName,tzLabel,buckets]);
   const changed=keys.get('loadHourly')!==key;
   html('loadHourly',key,()=>{
    const last=buckets[buckets.length-1],first=buckets[0];
-   const curReq=Math.max(0,Number(last?.requests)||0),curOk=Math.max(0,Number(last?.success)||0);
-   const curTone=hourlySuccessTone(curOk,curReq);
-   const curText=curReq>0?(100*curOk/curReq).toFixed(2)+'%':'暂无';
+   const curEval=evaluateHourlyBucket(last,includeCanceled);
+   const curText=curEval.denominator>0?curEval.text:'暂无';
    const bars=buckets.map((b,idx)=>{
-    const req=Math.max(0,Number(b?.requests)||0),ok=Math.max(0,Number(b?.success)||0);
-    const tone=hourlySuccessTone(ok,req);
+    const evald=evaluateHourlyBucket(b,includeCanceled);
     const isCurrent=idx===buckets.length-1;
     const isActive=idx===activeHourlyIdx;
-    const barH=req>0?Math.max(0,Math.min(100,Math.round((100*ok/req)*10)/10)):0;
-    const fill=req>0?`<span class="load-hourly-fill tone-${tone}${barH===0?' is-zero':''}" style="--bar-h:${barH}%"></span>`:'';
+    const barH=evald.denominator>0?Math.max(0,Math.min(100,Math.round(evald.pct*10)/10)):0;
+    const fill=evald.denominator>0?`<span class="load-hourly-fill tone-${evald.tone}${barH===0?' is-zero':''}" style="--bar-h:${barH}%"></span>`:'';
     return `<span class="load-hourly-slot${isCurrent?' is-current':''}${isActive?' is-active':''}" data-hourly-idx="${idx}">${fill}</span>`;
    }).join('');
    const hasActive=activeHourlyIdx>=0&&activeHourlyIdx<buckets.length;
-   const readoutHtml=hasActive?formatHourlyReadout(buckets[activeHourlyIdx]):'';
-   const summaryLabel=`近72小时每小时成功率 · UTC+8，当前小时成功率 ${curText}`;
-   return `<div class="load-hourly-head"><strong>近72小时每小时成功率 · UTC+8</strong><span class="load-hourly-current">当前小时成功率 <b class="hourly-val tone-${curTone}">${esc(curText)}</b></span></div><div class="load-hourly-chart"><div class="load-hourly-yaxis" aria-hidden="true"><span class="yaxis-mark yaxis-75">75%</span><span class="yaxis-mark yaxis-60">60%</span></div><div class="load-hourly-plot"><div id="loadHourlyReadout" class="load-hourly-readout" aria-live="polite"${hasActive?'':' hidden'}>${readoutHtml}</div><div class="load-hourly-guides" aria-hidden="true"><i class="guide-line guide-75"></i><i class="guide-line guide-60"></i></div><div class="load-hourly-bars" role="img" aria-label="${esc(summaryLabel)}">${bars}</div></div></div><div class="load-hourly-axis"><span>${esc(formatUTC8Hour(first?.hour||0))}</span><span class="axis-mid axis-48h">48h 前</span><span class="axis-mid axis-24h">24h 前</span><span>当前 ${esc(formatUTC8Parts(last?.hour||0).hour)}:00</span></div><div class="load-hourly-foot"><div class="load-hourly-legend" aria-hidden="true"><span class="legend-item"><i class="legend-dot tone-high"></i>≥75%</span><span class="legend-item"><i class="legend-dot tone-mid"></i>60%–75%</span><span class="legend-item"><i class="legend-dot tone-low"></i>&lt;60%</span><span class="legend-item"><i class="legend-dot tone-empty"></i>无请求</span></div></div>`;
+   const readoutHtml=hasActive?formatHourlyReadout(buckets[activeHourlyIdx],includeCanceled,tzName):'';
+   const hourlyTitle=(includeCanceled?'近72小时每小时成功率（含取消） · ':'近72小时每小时成功率（不含取消） · ')+tzLabel;
+   const summaryLabel=`${hourlyTitle}，当前小时成功率 ${curText}`;
+   return `<div class="load-hourly-head"><strong>${esc(hourlyTitle)}</strong><span class="load-hourly-current">当前小时成功率 <b class="hourly-val tone-${curEval.tone}">${esc(curText)}</b></span></div><div class="load-hourly-chart"><div class="load-hourly-yaxis" aria-hidden="true"><span class="yaxis-mark yaxis-75">75%</span><span class="yaxis-mark yaxis-60">60%</span></div><div class="load-hourly-plot"><div id="loadHourlyReadout" class="load-hourly-readout" aria-live="polite"${hasActive?'':' hidden'}>${readoutHtml}</div><div class="load-hourly-guides" aria-hidden="true"><i class="guide-line guide-75"></i><i class="guide-line guide-60"></i></div><div class="load-hourly-bars" role="img" aria-label="${esc(summaryLabel)}">${bars}</div></div></div><div class="load-hourly-axis"><span>${esc(formatTZHour(first?.hour||0,tzName))}</span><span class="axis-mid axis-48h">48h 前</span><span class="axis-mid axis-24h">24h 前</span><span>当前 ${esc(formatTZParts(last?.hour||0,tzName).hour)}:00</span></div><div class="load-hourly-foot"><div class="load-hourly-legend" aria-hidden="true"><span class="legend-item"><i class="legend-dot tone-high"></i>≥75%</span><span class="legend-item"><i class="legend-dot tone-mid"></i>60%–75%</span><span class="legend-item"><i class="legend-dot tone-low"></i>&lt;60%</span><span class="legend-item"><i class="legend-dot tone-empty"></i>无请求</span></div></div>`;
   });
   if(changed&&activeHourlyIdx>=0)positionHourlyReadout(activeHourlyIdx);
  }
@@ -520,13 +842,16 @@ let currentAppearanceSettings={};
    {title:'💰 累计消耗榜',sub:'本日累计调用花费最高',rows:lb.spending||[],val:r=>cost({usd:r.cost_usd,cny:r.cost_cny}),valCls:'val-blue',barTone:'bar-blue',score:r=>Number(r.cost_usd||0),meta:r=>`单次最高花费 ${cost({usd:r.max_cost_usd,cny:r.max_cost_cny})}`}
   ];
   const hasAny=boards.some(b=>b.rows.length>0);
-  const key=JSON.stringify([currentLbTab,lb,Array.from(personalDisplayNames)]);
+  const key=JSON.stringify([currentLbTab,currentLbPage,lb,Array.from(personalDisplayNames)]);
   if(!hasAny){html('leaderboard',key,'<p class="hint">本日暂无可用统计数据。</p>');return;}
+  const offset=currentLbPage===1?5:0;
   html('leaderboard',key,()=>boards.map((b,bIdx)=>{
    const scores=(b.rows||[]).map(r=>b.score(r)).filter(v=>Number.isFinite(v)&&v>0);
    const best=scores.length?(b.inverse?Math.min(...scores):Math.max(...scores)):0;
    const pctFor=r=>{const s=b.score(r);if(!(s>0&&best>0))return 0;const ratio=b.inverse?(best/s):(s/best);return Math.max(6,Math.min(100,Math.round(ratio*1000)/10));};
-   return `<div class="lb-board${bIdx===currentLbTab?'':' hidden'}" data-lb-board="${bIdx}"><div class="lb-board-head"><div><div class="lb-board-title">${esc(b.title)}</div><div class="lb-board-sub">${esc(b.sub)}</div></div></div>${b.rows.length?`<ol class="lb-list">${b.rows.map((r,idx)=>{const me=isMeName(r.username);return `<li class="lb-row${me?' is-me':''} ${b.barTone}" style="--lb-pct:${pctFor(r)}%"><span class="lb-rank">${idx+1}</span><div class="lb-main"><div class="lb-user">${esc(r.username||'匿名用户')}</div>${b.meta?`<div class="lb-meta">${esc(b.meta(r))}</div>`:''}</div><div class="lb-val ${b.valCls}">${esc(b.val(r))}</div></li>`;}).join('')}</ol>`:'<p class="hint" style="margin:8px 0">暂无上榜记录</p>'}</div>`;
+   const pageRows=(b.rows||[]).slice(offset,offset+5);
+   const rangeControls=`<div class="lb-range-switch" role="group" aria-label="排行榜名次范围"><button type="button" class="btn ghost btn-sm${currentLbPage===0?' active':''}" data-lbpage="0" aria-pressed="${currentLbPage===0?'true':'false'}">1–5 名</button><button type="button" class="btn ghost btn-sm${currentLbPage===1?' active':''}" data-lbpage="1" aria-pressed="${currentLbPage===1?'true':'false'}">6–10 名</button></div>`;
+   return `<div class="lb-board${bIdx===currentLbTab?'':' hidden'}" data-lb-board="${bIdx}"><div class="lb-board-head"><div><div class="lb-board-title">${esc(b.title)}</div><div class="lb-board-sub">${esc(b.sub)}</div></div>${rangeControls}</div>${pageRows.length?`<ol class="lb-list">${pageRows.map((r,idx)=>{const rank=offset+idx+1,me=isMeName(r.username);return `<li class="lb-row${me?' is-me':''} ${b.barTone}" style="--lb-pct:${pctFor(r)}%" data-rank="${rank}"><span class="lb-rank">${rank}</span><div class="lb-main"><div class="lb-user">${esc(r.username||'匿名用户')}</div>${b.meta?`<div class="lb-meta">${esc(b.meta(r))}</div>`:''}</div><div class="lb-val ${b.valCls}">${esc(b.val(r))}</div></li>`;}).join('')}</ol>`:'<p class="hint" style="margin:8px 0">暂无上榜记录</p>'}</div>`;
   }).join(''));
  }
 
@@ -566,7 +891,7 @@ let currentAppearanceSettings={};
     return `<a href="${esc(url)}">${esc(url)}</a>${esc(part.slice(url.length))}`;
    }).join('');
  }
- updateNoticeContent({});
+ updateNoticeContent({credential_notice:statusGate.credential_notice});
 
  function applyPublicFeatures(features){
   if(!features||typeof features!=='object')return;
@@ -587,10 +912,12 @@ let currentAppearanceSettings={};
  }
 
  function render(data){
+  if(data.timezone||data.timezone_label)syncStatusTimezone(data.timezone,data.timezone_label);
+  else if(data.hourly_success_72h&&(data.hourly_success_72h.timezone||data.hourly_success_72h.timezone_label))syncStatusTimezone(data.hourly_success_72h.timezone,data.hourly_success_72h.timezone_label);
   if(data.features)applyPublicFeatures(data.features);
   if(data.refresh)pauseWhenUnfocused=data.refresh.pause_when_unfocused===true;
   if(data.table_layout)applyTableLayout(data.table_layout);
-  renderWinners(data);renderActive(data);$('updated').textContent='更新于 '+new Date(data.updated_at).toLocaleTimeString();
+  renderWinners(data);renderActive(data);$('updated').textContent='更新于 '+formatStatusTime(data.updated_at);
   if(!data.run)return;
   lastRenderData=data;
   const notice=typeof data.lobby_notice==='string'
@@ -625,11 +952,15 @@ let currentAppearanceSettings={};
    ['流式输出中',number(data.output_count)],
    isDirectOutbound?['出站模式','服务器直连']:['可用节点',number(data.available_nodes)]
   ]);
-  renderLoadHourly(data.hourly_success_72h);
-  renderRunMetrics('run',run);
-  renderRunMetrics('runToday',data.run_today||{});
-  renderRunMetrics('runYesterday',data.run_yesterday||{});
-  $('period').textContent=run.since?'统计始于 '+new Date(run.since).toLocaleString()+'；可在右侧切换不同时段概况。':'统计尚未初始化。';
+  const includeCanceled=resolveIncludeCanceled(data.success_rate_include_canceled);
+  if(hasResolvedIncludeCanceled&&successRateIncludeCanceled!==includeCanceled)lastPersonalFetch=0;
+  successRateIncludeCanceled=includeCanceled;
+  hasResolvedIncludeCanceled=true;
+  renderLoadHourly(data.hourly_success_72h,includeCanceled);
+  renderRunMetrics('run',run,includeCanceled);
+  renderRunMetrics('runToday',data.run_today||data.windows?.today||{},includeCanceled);
+  renderRunMetrics('runYesterday',data.run_yesterday||data.windows?.yesterday||{},includeCanceled);
+  $('period').textContent=run.since?'统计始于 '+formatStatusDateTime(run.since)+'（'+statusTimezoneLabel+'）；可在右侧切换不同时段概况。':'统计尚未初始化。';
   renderLeaderboard(data.leaderboard);
   const waitSec=v=>v!=null?v+' 秒':'-';
   const rules=[
@@ -655,32 +986,350 @@ let currentAppearanceSettings={};
   }
   html('policy',JSON.stringify(rules),()=>rules.map(([label,value])=>`<div><span class="hint">${esc(label)}：</span>${esc(value)}${label==='思考等级'?'<small class="hint" style="display:block;font-size:12px">仅在请求本身未自带思考等级时进行指定。</small>':''}</div>`).join(''));
   updatePaginationUI(data);
-  html('history',JSON.stringify([layoutKey,data.history_columns,data.history,Array.from(personalDisplayNames)]),()=>table(data.history||[],data.history_columns||[],false,true,'history'));
+  html('history',JSON.stringify([statusTimezone,layoutKey,data.history_columns,data.history,Array.from(personalDisplayNames)]),()=>table(data.history||[],data.history_columns||[],false,true,'history'));
   $('historyState').textContent=data.history_available?'':'历史查询暂不可用，稍后自动重试。';
  }
+
+ const endedStatuses=new Set([
+  '成功结束 (๑•̀ㅂ•́)و',
+  '失败收场 (つд⊂)',
+  '请求取消 (´-ω-`)',
+  '出字取消 Σ(ﾟДﾟ)!!',
+  INTERCEPT_LABEL,
+ ]);
+ function activeRowKey(row,idx){
+  if(row&&typeof row._k==='string'&&row._k)return row._k;
+  if(row&&typeof row.id==='string'&&row.id)return row.id;
+  return '__idx_'+idx;
+ }
+ function advanceLocalActiveTimers(row,dt){
+  if(!row||!(dt>0))return;
+  const st=row.state||row.raw_status||'';
+  const ended=(Number(row.finished_at)>0)||(row.finish_reason!=null)||endedStatuses.has(st);
+  if(ended)return;
+  if(typeof row.elapsed_ms==='number'&&Number.isFinite(row.elapsed_ms))row.elapsed_ms+=dt;
+  const outputting=st==='输出中 (ﾉ>ω<)ﾉ';
+  if(!outputting&&row.current_wait_ms!=null&&typeof row.current_wait_ms==='number'&&Number.isFinite(row.current_wait_ms))row.current_wait_ms+=dt;
+  if(st==='酝酿中 (･ω･?)'&&row.brewing_ms!=null&&typeof row.brewing_ms==='number'&&Number.isFinite(row.brewing_ms))row.brewing_ms+=dt;
+ }
+ function applyStatusDelta(raw){
+  if(!raw||typeof raw!=='object')return raw;
+  const nextBoot=typeof raw.boot_id==='string'?raw.boot_id:'';
+  const bootChanged=Boolean(nextBoot&&bootId&&nextBoot!==bootId);
+  if(bootChanged){
+   summaryRev=0;activeRev=0;lastUpdatedAt=0;lastFullData=null;
+   activeRowsByKey=new Map();activeOrder=[];
+   etagByUrl.clear();
+   if(!raw.run)lastFull=0;
+  }
+  if(nextBoot)bootId=nextBoot;
+
+  const prevUpdatedAt=lastUpdatedAt;
+  const curUpdatedAt=Number(raw.updated_at);
+  const dt=(prevUpdatedAt>0&&Number.isFinite(curUpdatedAt)&&curUpdatedAt>prevUpdatedAt)?(curUpdatedAt-prevUpdatedAt):0;
+  if(Number.isFinite(curUpdatedAt)&&curUpdatedAt>0)lastUpdatedAt=curUpdatedAt;
+
+  let merged=raw;
+  if(raw.summary_unchanged){
+   if(lastFullData)merged={...lastFullData,...raw};
+   else summaryRev=0;
+  }
+  if(Number.isSafeInteger(raw.summary_rev)&&raw.summary_rev>0&&(!raw.summary_unchanged||lastFullData)){
+   summaryRev=raw.summary_rev;
+  }
+
+  const colsChanged=Array.isArray(raw.active_columns);
+  if(colsChanged)activeColumns=raw.active_columns;
+
+  if(raw.delta===true){
+   const upsertedKeys=new Set();
+   if(Array.isArray(raw.removed)&&raw.removed.length){
+    const removedSet=new Set(raw.removed);
+    for(const k of removedSet)activeRowsByKey.delete(k);
+    if(!Array.isArray(raw.order))activeOrder=activeOrder.filter(k=>!removedSet.has(k));
+   }
+   if(Array.isArray(raw.upserts)){
+    for(let i=0;i<raw.upserts.length;i++){
+     const incoming=raw.upserts[i];
+     if(!incoming||typeof incoming!=='object')continue;
+     const k=activeRowKey(incoming,i);
+     const existing=activeRowsByKey.get(k);
+     activeRowsByKey.set(k,(existing&&!colsChanged)?{...existing,...incoming}:{...incoming});
+     upsertedKeys.add(k);
+     if(!Array.isArray(raw.order)&&!activeOrder.includes(k))activeOrder.push(k);
+    }
+   }
+   if(dt>0){
+    for(const [k,row] of activeRowsByKey.entries()){
+     if(!upsertedKeys.has(k))advanceLocalActiveTimers(row,dt);
+    }
+   }
+   if(Array.isArray(raw.order)){
+    activeOrder=raw.order.filter(k=>activeRowsByKey.has(k));
+   }else{
+    activeOrder=activeOrder.filter(k=>activeRowsByKey.has(k));
+   }
+   if(activeOrder.length<activeRowsByKey.size){
+    const seen=new Set(activeOrder);
+    for(const k of activeRowsByKey.keys())if(!seen.has(k))activeOrder.push(k);
+   }
+   merged={...merged,active:activeOrder.map(k=>({...activeRowsByKey.get(k)})),active_columns:activeColumns};
+  }else if(Array.isArray(raw.active)){
+   activeRowsByKey=new Map();
+   activeOrder=[];
+   for(let i=0;i<raw.active.length;i++){
+    const row=raw.active[i];
+    if(!row||typeof row!=='object')continue;
+    const k=activeRowKey(row,i);
+    activeRowsByKey.set(k,{...row});
+    activeOrder.push(k);
+   }
+   merged={...merged,active:activeOrder.map(k=>({...activeRowsByKey.get(k)})),active_columns:colsChanged?raw.active_columns:activeColumns};
+  }
+  if(Number.isSafeInteger(raw.active_rev)&&raw.active_rev>0)activeRev=raw.active_rev;
+
+  if(raw.run&&!raw.summary_unchanged){
+   const {active:_a,active_columns:_ac,winners:_w,delta:_d,full_active:_fa,summary_unchanged:_su,upserts:_u,removed:_rm,order:_ord,...baseFull}=merged;
+   lastFullData=baseFull;
+  }else if(!merged.run&&lastRenderData){
+   lastRenderData={...lastRenderData,active:merged.active,active_columns:merged.active_columns};
+  }
+  return merged;
+ }
+ function buildPollUrl(full){
+  const params=[];
+  if(!full)params.push('part=active');
+  else if(historyPage!==1||historyLimit!==20){
+   params.push('page='+historyPage);
+   params.push('limit='+historyLimit);
+  }
+  if(bootId){
+   params.push('boot='+encodeURIComponent(bootId));
+   if(full&&summaryRev>0)params.push('srev='+summaryRev);
+   if(activeRev>0)params.push('arev='+activeRev);
+  }
+  return params.length?'/status/data?'+params.join('&'):'/status/data';
+ }
+ async function parseStatusJSONSafe(response){
+  try{
+   if(typeof response.json==='function')return await response.json();
+   if(typeof response.text==='function'){
+    const raw=await response.text();
+    return raw?JSON.parse(raw):null;
+   }
+  }catch(_){}
+  return null;
+ }
+ function applyStatusAvatar(imgEl,fallbackEl,user){
+  const label=pickStatusDiscordName(user)||'D';
+  const initial=Array.from(label)[0]?Array.from(label)[0].toUpperCase():'D';
+  if(fallbackEl){fallbackEl.textContent=initial;fallbackEl.hidden=false;}
+  if(!imgEl)return;
+  const safeURL=safeStatusAvatarURL(user?.avatar_url);
+  if(safeURL){
+   if(!imgEl.dataset||imgEl.dataset.boundAvatar!=='1'){
+    if(!imgEl.dataset)imgEl.dataset={};
+    imgEl.dataset.boundAvatar='1';
+    if(typeof imgEl.addEventListener==='function'){
+     imgEl.addEventListener('error',()=>{imgEl.hidden=true;if(fallbackEl)fallbackEl.hidden=false;});
+     imgEl.addEventListener('load',()=>{imgEl.hidden=false;if(fallbackEl)fallbackEl.hidden=true;});
+    }
+   }
+   imgEl.src=safeURL;
+   imgEl.hidden=false;
+   if(fallbackEl)fallbackEl.hidden=true;
+  }else{
+   imgEl.hidden=true;
+   if(typeof imgEl.removeAttribute==='function')imgEl.removeAttribute('src');
+   else imgEl.src='';
+   if(fallbackEl)fallbackEl.hidden=false;
+  }
+ }
+ function syncStatusGateHeaderVisibility(hideHeader){
+  if(typeof document.querySelector!=='function')return;
+  const headerEl=document.querySelector('.public-header');
+  const mainEl=document.querySelector('main');
+  if(headerEl)headerEl.hidden=Boolean(hideHeader);
+  if(mainEl&&mainEl.classList){
+   if(hideHeader)mainEl.classList.add('discord-gate-centered');
+   else mainEl.classList.remove('discord-gate-centered');
+  }
+ }
+ function applyStatusGateUI(){
+  const gateCard=$('discordGateCard'),contentWrap=$('statusContent'),headerBadge=$('statusDiscordBadge');
+  const liveControls=[$('liveBadge'),$('refresh'),$('pause')];
+  if(statusGateLocked){
+   syncStatusGateHeaderVisibility(statusGate.show_header_when_unauthenticated===false);
+   if(contentWrap)contentWrap.hidden=true;
+   if(headerBadge)headerBadge.hidden=true;
+   for(const ctrl of liveControls)if(ctrl)ctrl.hidden=true;
+   if(gateCard)gateCard.hidden=false;
+   const info=resolveStatusGateReason(statusGate);
+   const pill=$('discordGatePill'),reasonEl=$('discordGateReason'),noticeEl=$('discordGateNotice');
+   if(pill){
+    pill.textContent=info.badge;
+    pill.className='discord-gate-pill'+(info.tone!=='info'?' tone-'+info.tone:'');
+   }
+   if(reasonEl){
+    if(info.showReason&&info.detail){
+     reasonEl.textContent=info.detail;
+     reasonEl.className='discord-gate-reason'+(info.tone!=='info'?' tone-'+info.tone:'');
+     reasonEl.hidden=false;
+    }else{
+     reasonEl.textContent='';
+     reasonEl.className='discord-gate-reason';
+     reasonEl.hidden=true;
+    }
+   }
+   if(noticeEl){
+    if(statusGate.custom_notice){noticeEl.textContent=statusGate.custom_notice;noticeEl.hidden=false;}
+    else{noticeEl.textContent='';noticeEl.hidden=true;}
+   }
+   const acctBox=$('discordGateAccount');
+   if(acctBox){
+    if(statusGate.authenticated){
+     acctBox.hidden=false;
+     const name=pickStatusDiscordName(statusGate.user)||'已登录的 Discord 账号';
+     const username=cleanGateStr(statusGate.user?.username);
+     if($('discordGateDisplayName'))$('discordGateDisplayName').textContent=name;
+     if($('discordGateUsername'))$('discordGateUsername').textContent=username?'@'+username:'';
+     applyStatusAvatar($('discordGateAvatarImg'),$('discordGateAvatarFallback'),statusGate.user);
+    }else{
+     acctBox.hidden=true;
+    }
+   }
+   const loginBtn=$('discordGateLoginBtn'),loginText=$('discordGateLoginText');
+   if(loginBtn){
+    const loginURL=safeStatusLoginURL(statusGate.login_url);
+    if(info.isNotConfigured){
+     if(typeof loginBtn.removeAttribute==='function')loginBtn.removeAttribute('href');
+     else loginBtn.href='';
+     setAttr(loginBtn,'aria-disabled','true');
+     loginBtn.className='discord-login-btn is-disabled';
+     if(loginText)loginText.textContent='暂不可用（等待管理员配置）';
+    }else{
+     loginBtn.href=loginURL;
+     setAttr(loginBtn,'href',loginURL);
+     if(typeof loginBtn.removeAttribute==='function')loginBtn.removeAttribute('aria-disabled');
+     loginBtn.className='discord-login-btn';
+     const isExpired=cleanGateStr(statusGate.reason_code).toLowerCase()==='expired';
+     if(loginText)loginText.textContent=isExpired?'使用 Discord 续期代理密码':'使用 Discord 登录';
+    }
+   }
+   return;
+  }
+  syncStatusGateHeaderVisibility(false);
+  if(gateCard)gateCard.hidden=true;
+  if(contentWrap)contentWrap.hidden=false;
+  for(const ctrl of liveControls)if(ctrl)ctrl.hidden=false;
+  if(headerBadge){
+   if(statusGate.enabled&&statusGate.verified&&statusGate.user){
+    const name=pickStatusDiscordName(statusGate.user)||'已验证成员';
+    if($('statusDiscordLabel'))$('statusDiscordLabel').textContent='已验证: '+name;
+    applyStatusAvatar($('statusDiscordAvatarImg'),$('statusDiscordAvatarFallback'),statusGate.user);
+    headerBadge.hidden=false;
+   }else{
+    headerBadge.hidden=true;
+   }
+  }
+ }
+ function enterRuntimeDiscordGate(errObj){
+  statusGateLocked=true;
+  const nextCode=cleanGateStr(errObj?.reason_code)||'session_expired';
+  const nextMsg=cleanGateStr(errObj?.message)||'当前 Discord 验证会话已失效，请重新登录验证后继续查看实时状态大厅。';
+  const nextShowHeader=typeof errObj?.show_header_when_unauthenticated==='boolean'
+   ?errObj.show_header_when_unauthenticated
+   :statusGate.show_header_when_unauthenticated;
+  statusGate={...statusGate,enabled:true,required:true,verified:false,show_header_when_unauthenticated:nextShowHeader,reason_code:nextCode,reason:nextMsg};
+  stop();
+  if(personalController){personalController.abort();personalController=null;}
+  if(personalRefreshTimer){clearTimeout(personalRefreshTimer);personalRefreshTimer=null;}
+  personalRefreshNextAt=0;
+  applyStatusGateUI();
+ }
+ async function performStatusDiscordLogout(btn,feedbackEl){
+  if(btn&&btn.disabled)return;
+  const prevText=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='退出中…';}
+  if(feedbackEl)feedbackEl.textContent='';
+  try{
+   const response=await fetch('/auth/discord/logout',{method:'POST',credentials:'same-origin',cache:'no-store'});
+   if(!response.ok){
+    const errData=await parseStatusJSONSafe(response);
+    throw Error(cleanGateStr(errData?.error?.message)||'退出登录失败（HTTP '+response.status+'）');
+   }
+   statusGate={...statusGate,authenticated:false,verified:false,user:null,reason_code:'not_logged_in',reason:''};
+   statusGateLocked=Boolean(statusGate.required);
+   if(statusGateLocked)stop();
+   if(typeof window!=='undefined'&&window.location&&typeof window.location.reload==='function'){
+    window.location.reload();
+   }else{
+    applyStatusGateUI();
+   }
+  }catch(err){
+   if(btn){btn.disabled=false;btn.textContent=prevText;}
+   const msg=err&&err.message?err.message:'退出登录失败，请稍后重试';
+   if(feedbackEl)feedbackEl.textContent=msg;
+   else if($('message')){$('message').textContent=msg;$('message').className='error';}
+  }
+ }
+ if($('discordGateLoginBtn')){
+  $('discordGateLoginBtn').addEventListener('click',e=>{
+   const btn=$('discordGateLoginBtn');
+   if(String(btn.className||'').includes('is-disabled')||(typeof btn.getAttribute==='function'&&btn.getAttribute('aria-disabled')==='true')){
+    e.preventDefault();
+   }
+  });
+ }
+ if($('discordGateLogoutBtn'))$('discordGateLogoutBtn').addEventListener('click',()=>performStatusDiscordLogout($('discordGateLogoutBtn'),$('discordGateFeedback')));
+ if($('statusDiscordLogoutBtn'))$('statusDiscordLogoutBtn').addEventListener('click',()=>performStatusDiscordLogout($('statusDiscordLogoutBtn'),null));
+ applyStatusGateUI();
 
  function stop(){generation++;clearTimeout(timer);timer=null;if(controller){controller.abort();controller=null;}}
  async function poll(current){
   timer=null;
-  if(current!==generation||paused||!focused())return;
+  if(current!==generation||paused||statusGateLocked||!focused())return;
   renderWinners({});const request=new AbortController();controller=request;const full=!lastFull||Date.now()-lastFull>=5000;
-  const fullUrl=historyPage===1&&historyLimit===20?'/status/data':`/status/data?page=${historyPage}&limit=${historyLimit}`;
+  const reqUrl=buildPollUrl(full);
   try{
-   const headers=viewerHeartbeat();
-   const response=await fetch(full?fullUrl:'/status/data?part=active',{signal:request.signal,credentials:'omit',cache:'no-store',headers});
-   if(!response.ok)throw Error('统计暂不可用（HTTP '+response.status+'）');
-   const data=await response.json();
+   const hb=viewerHeartbeat();
+   const cachedEtag=etagByUrl.get(reqUrl);
+   let headers=hb?{...hb}:undefined;
+   if(cachedEtag){headers=headers||{};headers['If-None-Match']=cachedEtag;}
+   const response=await fetch(reqUrl,{signal:request.signal,credentials:statusFetchCredentials(),cache:'no-cache',headers});
    if(current!==generation)return;
-   if(headers)nextViewerHeartbeat=Date.now()+10000;
+   const respEtag=typeof response.headers?.get==='function'?response.headers.get('ETag'):'';
+   if(response.status===304){
+    if(hb)nextViewerHeartbeat=Date.now()+10000;
+    if(respEtag){if(etagByUrl.size>=16)etagByUrl.clear();etagByUrl.set(reqUrl,respEtag);}
+    $('updated').textContent='更新于 '+formatStatusTime(Date.now());
+    if(full){lastFull=Date.now();if(personalStatsEnabled&&personalQueries.length&&Date.now()-lastPersonalFetch>=15000)fetchPersonal({silent:true});}
+    $('message').textContent='';$('message').className='hint';
+    return;
+   }
+   if(response.status===401||response.status===403){
+    const errData=await parseStatusJSONSafe(response);
+    if(current!==generation)return;
+    if(errData?.error?.code==='discord_auth_required'){
+     enterRuntimeDiscordGate(errData.error);
+     return;
+    }
+   }
+   if(!response.ok)throw Error('统计暂不可用（HTTP '+response.status+'）');
+   if(respEtag){if(etagByUrl.size>=16)etagByUrl.clear();etagByUrl.set(reqUrl,respEtag);}
+   const raw=await response.json();
+   if(current!==generation)return;
+   if(hb)nextViewerHeartbeat=Date.now()+10000;
+   const data=applyStatusDelta(raw);
    render(data);if(full){lastFull=Date.now();if(personalStatsEnabled&&personalQueries.length&&Date.now()-lastPersonalFetch>=15000)fetchPersonal({silent:true});}$('message').textContent='';$('message').className='hint';
   }
   catch(error){if(current===generation&&error.name!=='AbortError'){$('message').textContent=error.message;$('message').className='error';}}
-  finally{if(controller===request)controller=null;if(current===generation&&!paused&&focused())timer=setTimeout(()=>poll(current),1000);}
+  finally{if(controller===request)controller=null;if(current===generation&&!paused&&!statusGateLocked&&focused())timer=setTimeout(()=>poll(current),1000);}
  }
 
  // Cosmetic acknowledgment only: this button deliberately does not schedule network work.
  $('refresh').addEventListener('click',()=>{$('refresh').textContent='已刷新';setTimeout(()=>{$('refresh').textContent='立即刷新';},600);});
- $('pause').addEventListener('click',()=>{paused=!paused;stop();$('pause').textContent=paused?'恢复刷新':'暂停刷新';if($('liveDot'))$('liveDot').className=paused?'live-dot paused':'live-dot';if(!paused){lastFull=0;poll(generation);}});
+ $('pause').addEventListener('click',()=>{if(statusGateLocked)return;paused=!paused;stop();$('pause').textContent=paused?'恢复刷新':'暂停刷新';if($('liveDot'))$('liveDot').className=paused?'live-dot paused':'live-dot';if(!paused){summaryRev=0;etagByUrl.clear();lastFull=0;poll(generation);}});
 
  // Notice modal on /status (auto-popup unless dismissed via gpp_status_notice_hide, plus manual trigger)
  const noticeModal=$('noticeModal'),noticeDontShow=$('noticeDontShowAgain');
@@ -689,7 +1338,7 @@ let currentAppearanceSettings={};
  const syncStatusNoticeDismiss=()=>{if(noticeDontShow)saveStatusNoticeHidden(Boolean(noticeDontShow.checked));};
  const showNotice=()=>{if(!noticeModal)return;noticeModal.classList?.remove('hidden');noticeModal.className='notice-modal-backdrop';noticeModal.hidden=false;noticeModal.removeAttribute?.('hidden');};
  const hideNotice=()=>{syncStatusNoticeDismiss();if(!noticeModal)return;noticeModal.classList?.add('hidden');noticeModal.className='notice-modal-backdrop hidden';noticeModal.hidden=true;noticeModal.setAttribute?.('hidden','');};
- if(!noticeInitialHidden)showNotice();else if(noticeModal&&!noticeModal.hidden){noticeModal.classList?.add('hidden');noticeModal.className='notice-modal-backdrop hidden';noticeModal.hidden=true;noticeModal.setAttribute?.('hidden','');}
+ if(!noticeInitialHidden&&!statusGateLocked)showNotice();else if(noticeModal&&!noticeModal.hidden){noticeModal.classList?.add('hidden');noticeModal.className='notice-modal-backdrop hidden';noticeModal.hidden=true;noticeModal.setAttribute?.('hidden','');}
  if(noticeDontShow)noticeDontShow.addEventListener('change',syncStatusNoticeDismiss);
  if($('openNoticeBtn'))$('openNoticeBtn').addEventListener('click',showNotice);
  if($('closeNoticeBtn'))$('closeNoticeBtn').addEventListener('click',hideNotice);
@@ -699,7 +1348,17 @@ let currentAppearanceSettings={};
 
  // Row detail modal (Plan A: native <dialog>)
  const detailModal=$('rowDetailModal'),detailBody=$('rowDetailBody'),copyDetailBtn=$('copyRowDetailBtn');
- function formatDetailValue(row,column){
+ function formatDetailValue(row,column,columns=[]){
+  const intercepted=isInterceptedRow(row);
+  if(intercepted&&(column.kind==='finish'||column.id==='result'||column.id==='raw_status'||column.id==='state')){
+   const tag=`<span class="pvp-state pvp-intercept">${INTERCEPT_LABEL}</span>`;
+   if(column.kind==='finish'||column.id==='result'){
+    const summary=extractInterceptSummary(row);
+    const body=summary?`${tag}<div class="detail-reason-raw">${esc(summary)}</div>`:tag;
+    return {html:body,copy:summary?`${INTERCEPT_LABEL} (${summary})`:INTERCEPT_LABEL,full:Boolean(summary)};
+   }
+   return {html:tag,copy:INTERCEPT_LABEL,full:false};
+  }
   const raw=row?.[column.id];
   if(raw==null||(column.kind==='time'&&!(Number(raw)>0)))return {html:'-',copy:'-',full:false};
   if(column.kind==='finish'){
@@ -710,7 +1369,7 @@ let currentAppearanceSettings={};
    return {html:body,copy:detailStr?`${raw.label||''} (${detailStr})`:String(raw.label||'-'),full:Boolean(detailStr)};
   }
   const text=cellText(row,column);
-  const rendered=column.kind==='duration'||column.kind==='waiting'||column.kind==='time'||column.kind==='number'||column.kind==='boolean'||column.kind==='channel'||column.kind==='cost'||column.kind==='tps'||column.kind==='decimal'||['state','raw_status','outbound_mode','cache_hit_rate','thought_ratio'].includes(column.id)?cell(row,column):esc(text);
+  const rendered=column.kind==='duration'||column.kind==='waiting'||column.kind==='time'||column.kind==='number'||column.kind==='boolean'||column.kind==='channel'||column.kind==='cost'||column.kind==='tps'||column.kind==='decimal'||['state','raw_status','outbound_mode','cache_hit_rate','thought_ratio','error_reason'].includes(column.id)?cell(row,column,columns):esc(text);
   const full=text.length>28||columnClass(column)==='col-detail'||columnClass(column)==='col-node';
   return {html:rendered,copy:text,full};
  }
@@ -720,7 +1379,7 @@ let currentAppearanceSettings={};
   if(!detailModal||!detailBody||!row||!columns.length)return;
   const items=[],lines=[];
   for(const column of columns){
-   const formatted=formatDetailValue(row,column),colLabel=displayColumnLabel(column);
+   const formatted=formatDetailValue(row,column,columns),colLabel=displayColumnLabel(column);
    items.push(`<div class="detail-item${formatted.full?' detail-item-full':''}"><dt>${esc(colLabel)}</dt><dd>${formatted.html}</dd></div>`);
    lines.push(`${colLabel}：${formatted.copy}`);
   }
@@ -797,11 +1456,21 @@ let currentAppearanceSettings={};
   const btn=$('lbTab'+i);
   if(btn)btn.addEventListener('click',()=>selectLbTab(i));
  }
+ if($('leaderboard'))$('leaderboard').addEventListener('click',e=>{
+  const target=e&&e.target;
+  const btn=target?(typeof target.closest==='function'?target.closest('[data-lbpage]'):(target.dataset&&target.dataset.lbpage!==undefined?target:null)):null;
+  if(!btn)return;
+  const nextPage=Number(btn.dataset.lbpage)===1?1:0;
+  if(nextPage===currentLbPage)return;
+  currentLbPage=nextPage;
+  if(lastRenderData&&lastRenderData.leaderboard)renderLeaderboard(lastRenderData.leaderboard);
+ });
 
  // History pagination controls
  function triggerHistoryPage(newPage){
-  
+  if(statusGateLocked)return;
   historyPage=Math.max(1,newPage);
+  summaryRev=0;etagByUrl.clear();
   stop();lastFull=0;poll(generation);
  }
  if($('historyLimit'))$('historyLimit').addEventListener('change',()=>{historyLimit=Math.max(1,Number($('historyLimit').value)||20);triggerHistoryPage(1);});
@@ -879,7 +1548,7 @@ let currentAppearanceSettings={};
   renderWinners({});
   renderActive(lastRenderData);
   renderLeaderboard(lastRenderData.leaderboard);
-  html('history',JSON.stringify([layoutKey,lastRenderData.history_columns,lastRenderData.history,Array.from(personalDisplayNames)]),()=>table(lastRenderData.history||[],lastRenderData.history_columns||[],false,true,'history'));
+  html('history',JSON.stringify([statusTimezone,layoutKey,lastRenderData.history_columns,lastRenderData.history,Array.from(personalDisplayNames)]),()=>table(lastRenderData.history||[],lastRenderData.history_columns||[],false,true,'history'));
  }
  function setPersonalRangeUI(range){
   personalRange=range;
@@ -919,15 +1588,19 @@ let currentAppearanceSettings={};
   ];
   html('personalRanks',JSON.stringify(cards),()=>cards.map(c=>`<div class="personal-rank-item${c.item.rank>0?' ranked':''}"><div class="personal-rank-top"><span>${esc(c.title)}</span><span class="personal-rank-pos">${esc(rankText(c.item))}</span></div><div class="personal-rank-val">${esc(c.val)}</div><div class="personal-rank-note">${esc(c.note)}</div></div>`).join(''));
  }
- function renderPersonalModels(models){
+ function renderPersonalModels(models,includeCanceled=true){
   const list=Array.isArray(models)?models:[];
-  const key=JSON.stringify(list);
+  const key=JSON.stringify([includeCanceled,list]);
   html('personalModels',key,()=>{
    if(!list.length)return '<p class="hint">该时段暂无模型调用记录</p>';
-   return `<table><thead><tr><th>模型</th><th>请求数</th><th>成功率</th><th>输入 Token</th><th>输出 Token</th><th>思考 Token</th><th>花费</th><th>平均首包耗时</th><th>平均 TPS</th><th>累计 429</th></tr></thead><tbody>${list.map(m=>{const req=Number(m.requests||0),rate=req>0?(100*Number(m.success||0)/req).toFixed(2)+'%':'-';return `<tr><td class="personal-model-name">${esc(m.model||'-')}</td><td class="col-number">${esc(number(req))}</td><td class="col-number">${esc(rate)}</td><td class="col-number">${esc(number(m.prompt_tokens||0))}</td><td class="col-number">${esc(number(m.output_tokens||0))}</td><td class="col-number">${esc(number(m.thought_tokens||0))}</td><td class="col-cost">${esc(cost({usd:m.cost_usd,cny:m.cost_cny}))}</td><td class="col-number">${esc(seconds(m.avg_first_ms||0))}</td><td class="col-number">${esc(m.avg_tps==null?'-':Number(m.avg_tps).toFixed(2))}</td><td class="col-number">${esc(number(m.total_429||0))}</td></tr>`;}).join('')}</tbody></table>`;
+   const hasIntercepted=list.some(m=>Number(m?.intercepted||0)>0);
+   const rateHeader=successRateLabel(includeCanceled);
+   const interceptedTh=hasIntercepted?`<th>${INTERCEPT_LABEL}</th>`:'';
+   return `<table><thead><tr><th>模型</th><th>请求数</th>${interceptedTh}<th>${esc(rateHeader)}</th><th>输入 Token</th><th>输出 Token</th><th>思考 Token</th><th>花费</th><th>平均首包耗时</th><th>平均 TPS</th><th>累计 429</th></tr></thead><tbody>${list.map(m=>{const req=Number(m.requests||0),mRate=computeSuccessRate(req,m.success,m.canceled,includeCanceled),mInt=Math.max(0,Number(m.intercepted||0));const interceptedTd=hasIntercepted?`<td class="col-number">${mInt>0?`<span class="intercept-count">${esc(number(mInt))}</span>`:esc(number(0))}</td>`:'';return `<tr><td class="personal-model-name">${esc(m.model||'-')}</td><td class="col-number">${esc(number(req))}</td>${interceptedTd}<td class="col-number">${esc(mRate.text)}</td><td class="col-number">${esc(number(m.prompt_tokens||0))}</td><td class="col-number">${esc(number(m.output_tokens||0))}</td><td class="col-number">${esc(number(m.thought_tokens||0))}</td><td class="col-cost">${esc(cost({usd:m.cost_usd,cny:m.cost_cny}))}</td><td class="col-number">${esc(seconds(m.avg_first_ms||0))}</td><td class="col-number">${esc(m.avg_tps==null?'-':Number(m.avg_tps).toFixed(2))}</td><td class="col-number">${esc(number(m.total_429||0))}</td></tr>`;}).join('')}</tbody></table>`;
   });
  }
  function renderPersonalData(data){
+  if(data.timezone||data.timezone_label)syncStatusTimezone(data.timezone,data.timezone_label);
   applyPersonalDisplayNames(data.display_names);
   const badge=$('personalBadge');
   if(badge){
@@ -960,23 +1633,29 @@ let currentAppearanceSettings={};
   else setPersonalMessage('');
 
   const periodMap={
-   today:data.since_ms?'本日统计始于 '+new Date(data.since_ms).toLocaleString():'本日统计',
-   yesterday:(data.since_ms&&data.until_ms)?'昨日统计（'+new Date(data.since_ms).toLocaleString()+' 至 '+new Date(data.until_ms).toLocaleString()+'）':'上一完整统计日（前一日早 8 点至今日早 8 点）',
+   today:data.since_ms?'本日统计始于 '+formatStatusDateTime(data.since_ms)+'（'+statusTimezoneLabel+'）':'本日统计（'+statusTimezoneLabel+'）',
+   yesterday:(data.since_ms&&data.until_ms)?'昨日统计（'+formatStatusDateTime(data.since_ms)+' 至 '+formatStatusDateTime(data.until_ms)+' · '+statusTimezoneLabel+'）':'上一完整统计日（'+statusTimezoneLabel+' 前一日早 8 点至今日早 8 点）',
    '7d':'最近 7 天内完成的请求',
    '30d':'最近 30 天内完成的请求',
    all:'保留期内的全部历史请求'
   };
   if($('personalPeriod'))$('personalPeriod').textContent=periodMap[data.range]||periodMap.today;
-  if($('personalUpdated'))$('personalUpdated').textContent='更新于 '+new Date(data.updated_at||Date.now()).toLocaleTimeString();
+  if($('personalUpdated'))$('personalUpdated').textContent='更新于 '+formatStatusTime(data.updated_at||Date.now());
 
   renderPersonalRanks(data.today_ranks);
 
-  const s=data.summary||{},den=Number(s.requests||0),prompt=Number(s.prompt_tokens||0),cached=Number(s.cached_tokens||0);
+  const includeCanceled=resolveIncludeCanceled(data.success_rate_include_canceled);
+  const s=data.summary||{},req=Number(s.requests||0),ok=Number(s.success||0),errs=Number(s.errors||0),can=Number(s.canceled||0),intercepted=Math.max(0,Number(s.intercepted||0)),prompt=Number(s.prompt_tokens||0),cached=Number(s.cached_tokens||0);
+  const rate=computeSuccessRate(req,ok,can,includeCanceled);
+  const reqNote=intercepted>0?'另请求非法 '+number(intercepted)+' 条':null;
+  const failItem=includeCanceled
+   ?['失败（含取消）',number(errs),'其中取消 '+number(can)+' 条']
+   :['失败（不含取消）',number(Math.max(0,errs-can)),'另取消 '+number(can)+' 条'];
   metrics('personalMetrics',[
-   ['请求次数',number(den)],
-   ['成功',number(s.success||0)],
-   ['失败（含取消）',number(s.errors||0),'其中取消 '+number(s.canceled||0)+' 条'],
-   ['成功率',den>0?(100*Number(s.success||0)/den).toFixed(2)+'%':'-'],
+   ['请求次数',number(req),reqNote],
+   ['成功',number(ok)],
+   failItem,
+   [successRateLabel(includeCanceled),rate.text],
    ['累计输入token',number(prompt)],
    ['累计输出token',number(s.output_tokens||0)],
    ['累计缓存token',number(cached),(prompt>0&&cached>0)?'缓存占比 '+(100*cached/prompt).toFixed(1)+'%':null],
@@ -987,13 +1666,13 @@ let currentAppearanceSettings={};
    ['平均TPS',s.avg_tps==null?'-':Number(s.avg_tps).toFixed(2)]
   ]);
 
-  renderPersonalModels(s.models);
+  renderPersonalModels(s.models,includeCanceled);
   updatePersonalPaginationUI(data);
-  html('personalHistory',JSON.stringify([layoutKey,data.history_columns,data.history]),()=>table(data.history||[],data.history_columns||[],false,false,'personalHistory'));
+  html('personalHistory',JSON.stringify([statusTimezone,layoutKey,data.history_columns,data.history]),()=>table(data.history||[],data.history_columns||[],false,false,'personalHistory'));
  }
 
  async function fetchPersonal(opts={}){
-  if(!personalStatsEnabled||!personalQueries.length)return;
+  if(!personalStatsEnabled||statusGateLocked||!personalQueries.length)return;
   if(personalController)personalController.abort();
   const req=new AbortController();
   personalController=req;
@@ -1002,7 +1681,7 @@ let currentAppearanceSettings={};
    const response=await fetch('/status/personal',{
     method:'POST',
     signal:req.signal,
-    credentials:'omit',
+    credentials:statusFetchCredentials(),
     cache:'no-store',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({
@@ -1025,6 +1704,10 @@ let currentAppearanceSettings={};
    }else{
     data=await response.json();
     if(personalController!==req)return;
+   }
+   if((response.status===401||response.status===403)&&data?.error?.code==='discord_auth_required'){
+    enterRuntimeDiscordGate(data.error);
+    return;
    }
    if(!response.ok){
     setPersonalMessage(data?.error?.message||('查询失败（HTTP '+response.status+'）'),'error');
@@ -1179,11 +1862,11 @@ let currentAppearanceSettings={};
  if(initialPersonal.length){
   personalQueries=initialPersonal;
   if($('personalQueryInput'))$('personalQueryInput').value=initialPersonal.join(', ');
-  fetchPersonal({silent:true});
+  if(!statusGateLocked)fetchPersonal({silent:true});
  }
 
- const resume=()=>{if(paused||!focused()){stop();return;}if(!timer&&!controller){lastFull=0;poll(generation);}};
+ const resume=()=>{if(paused||statusGateLocked||!focused()){stop();return;}if(!timer&&!controller){lastFull=0;poll(generation);}};
  const focusChanged=()=>{if(pauseWhenUnfocused)resume();};
  stickyHeaders=createViewportTableHeaders();
- document.addEventListener('visibilitychange',focusChanged);window.addEventListener('blur',focusChanged);window.addEventListener('focus',focusChanged);window.addEventListener('pagehide',stop);window.addEventListener('pageshow',resume);poll(generation);
+ document.addEventListener('visibilitychange',focusChanged);window.addEventListener('blur',focusChanged);window.addEventListener('focus',focusChanged);window.addEventListener('pagehide',stop);window.addEventListener('pageshow',resume);if(!statusGateLocked)poll(generation);
 })();

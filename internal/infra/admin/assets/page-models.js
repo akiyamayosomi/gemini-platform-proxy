@@ -1,4 +1,4 @@
-// 模型与计价：模型规格、默认策略与 Token 计价汇率
+// 模型与计价：模型规格与 Token 计价汇率
 
 const MODEL_FAMILY_LABELS = {
   text: '文本',
@@ -20,135 +20,6 @@ const IMAGE_RATIO_OPTIONS = [
 ];
 const IMAGE_MIME_OPTIONS = ['image/png', 'image/jpeg'];
 
-const DEFAULT_FORCED_TOOL_NAME = 'vertex_emit_';
-const DEFAULT_FORCED_TOOL_PROMPT = '请只通过工具 {{tool_name}} 回复：把你需要对用户说的全部内容完整放进它的 content 参数，不要在工具调用之外输出任何文字。';
-const DEFAULT_FORCED_TOOL_DESCRIPTION = '把你要对用户说的全部内容原样、完整、逐字地放进 content 字段。不要总结、不要省略、不要改写、不要加任何前后缀或额外说明。content 字段的内容会直接展示给用户，调用之外不要输出任何内容。';
-
-const SAFETY_MODE_OPTIONS = [
-  { value: 'replace', label: '完全删除请求自带 safety_settings 并新注入（推荐）' },
-  { value: 'merge', label: '覆盖或追加 safety_settings（保留请求自带条目）' },
-];
-
-const SAFETY_CATEGORY_DEFS = [
-  { k: 'HARM_CATEGORY_HATE_SPEECH', label: '仇恨言论 (HATE_SPEECH)', defaultVal: 'OFF' },
-  { k: 'HARM_CATEGORY_DANGEROUS_CONTENT', label: '危险内容 (DANGEROUS_CONTENT)', defaultVal: 'OFF' },
-  { k: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', label: '色情露骨 (SEXUALLY_EXPLICIT)', defaultVal: 'OFF' },
-  { k: 'HARM_CATEGORY_HARASSMENT', label: '骚扰内容 (HARASSMENT)', defaultVal: 'OFF' },
-  { k: 'HARM_CATEGORY_JAILBREAK', label: '越狱提示检测 (JAILBREAK · 可选)', defaultVal: '' },
-];
-
-const SAFETY_THRESHOLD_OPTIONS = [
-  { value: 'OFF', label: 'OFF（完全关闭安全过滤）' },
-  { value: 'BLOCK_NONE', label: 'BLOCK_NONE（不拦截）' },
-  { value: 'BLOCK_ONLY_HIGH', label: 'BLOCK_ONLY_HIGH（仅拦截高风险）' },
-  { value: 'BLOCK_MEDIUM_AND_ABOVE', label: 'BLOCK_MEDIUM_AND_ABOVE（拦截中/高风险）' },
-  { value: 'BLOCK_LOW_AND_ABOVE', label: 'BLOCK_LOW_AND_ABOVE（拦截低/中/高风险）' },
-  { value: '', label: '不注入此条目' },
-];
-
-const MODEL_POLICY_FIELDS = [
-  {
-    k: 'force_max_output_tokens',
-    label: '强制设置最大 maxOutputTokens',
-    type: 'bool',
-    defaultVal: false,
-    group: 'output',
-    desc: '忽略客户端传入的 maxOutputTokens，固定使用模型规格中的最大输出上限。',
-  },
-  {
-    k: 'force_return_thoughts',
-    label: '强制要求并返回思维链',
-    type: 'bool',
-    defaultVal: false,
-    group: 'output',
-    desc: '仅对 OpenAI 兼容格式请求生效：对支持思考的文本模型强制请求思维链并返回给客户端。',
-  },
-  {
-    k: 'strip_trailing_thoughts',
-    label: '剥离正文后的尾随思考文本',
-    type: 'bool',
-    defaultVal: false,
-    group: 'output',
-    desc: '开启后，一旦模型已开始输出正文，后续段或收尾阶段再次出现的思考文本将被剥离（完整保留思考签名），防止被客户端拼接到正文尾部。',
-  },
-  {
-    k: 'default_thinking_level',
-    label: '默认思考等级',
-    type: 'select',
-    defaultVal: '中',
-    group: 'output',
-    opts: ['自动', '最低', '低', '中', '高', '超高'],
-    desc: '客户端未指定思考参数时的默认档位（默认：中）。',
-  },
-  {
-    k: 'default_image_size',
-    label: '默认图片清晰度',
-    type: 'select',
-    defaultVal: '4K',
-    group: 'image',
-    opts: ['512', '1K', '2K', '4K', '8K'],
-    desc: '图像请求未指定清晰度时的默认尺寸（默认：4K）。',
-  },
-  {
-    k: 'default_response_modalities',
-    label: '默认图片输出模态',
-    type: 'select',
-    defaultVal: '图文',
-    group: 'image',
-    opts: ['图文', '仅图片'],
-    desc: '图文 = 同时返回文本与图片；仅图片 = 只返回图片（默认：图文）。',
-  },
-  {
-    k: 'safety_settings_mode',
-    label: 'safety_settings 处理方式',
-    type: 'select_kv',
-    defaultVal: 'replace',
-    group: 'safety',
-    opts: SAFETY_MODE_OPTIONS,
-    desc: '「完全删除并新注入」会清空请求自带的所有项，仅发送下方配置的条目；「覆盖或追加」会完整保留请求自带的所有旧条目，仅用下方已配置的条目覆盖同名项或追加缺失项。',
-  },
-  {
-    k: 'forced_tool_name',
-    label: '抗截断工具名称（前缀）',
-    type: 'text',
-    defaultVal: DEFAULT_FORCED_TOOL_NAME,
-    group: 'forced_tool',
-    desc: '请求 -抗截断 或 -抗截断与搜索 后缀模型时注入的合成工具基础名称（须以英文字母或下划线开头）。',
-  },
-  {
-    k: 'forced_tool_random_suffix',
-    label: '追加 16 位随机十六进制后缀',
-    type: 'bool',
-    defaultVal: true,
-    group: 'forced_tool',
-    desc: '开启后在工具名末尾附加 16 位随机字符（如 vertex_emit_a1b2...），避免与客户端自定义工具重名。',
-  },
-  {
-    k: 'forced_tool_prompt_enabled',
-    label: '附加抗截断控制提示词',
-    type: 'bool',
-    defaultVal: true,
-    group: 'forced_tool',
-    desc: '开启后向对话末尾追加下方引导提示词，指示模型将完整回复写入合成工具的 content 参数。',
-  },
-  {
-    k: 'forced_tool_description',
-    label: '抗截断工具描述（description）',
-    type: 'textarea',
-    defaultVal: DEFAULT_FORCED_TOOL_DESCRIPTION,
-    group: 'forced_tool',
-    desc: '作为合成工具声明的 description 发送给模型。',
-  },
-  {
-    k: 'forced_tool_prompt',
-    label: '抗截断控制提示词（支持 {{tool_name}} 占位符）',
-    type: 'textarea',
-    defaultVal: DEFAULT_FORCED_TOOL_PROMPT,
-    group: 'forced_tool',
-    desc: '附加到对话中的控制提示词，{{tool_name}} 会自动替换为当次实际生成的工具名。',
-  },
-];
-
 const FALLBACK_MODEL_PRESETS = [
   {
     id: 'gemini4_long_decode',
@@ -169,6 +40,47 @@ const FALLBACK_MODEL_PRESETS = [
       thinking_mechanism: 'level',
       max_thinking_budget: 0,
       allowed_levels: ['LOW', 'MEDIUM', 'HIGH'],
+      allow_search: true,
+      search_auto_bind_maps: true,
+      search_web_and_image: false,
+      allow_code_execution: true,
+      supports_tools: true,
+      supports_system: true,
+      native_tool_protocol: true,
+      thought_signature_fallback: true,
+      supports_argument_stream: true,
+      convert_trailing_prefill: true,
+      reject_explicit_cache: true,
+      global_endpoint_only: false,
+      express_attempt_wait_sec: 0,
+      supported_sizes: [],
+      supported_ratios: [],
+      supported_mimes: [],
+      default_size: '',
+      default_ratio: '',
+      allow_auto_ratio: false,
+      hybrid_text_image: false,
+    },
+  },
+  {
+    id: 'gemini4_xhigh',
+    label: 'Gemini 4 / Helium 超高思考模板（含 XHIGH）',
+    description: '1M 输入与输出、全档位思考（含 XHIGH）、支持工具与搜索',
+    spec: {
+      family: 'text',
+      input_token_limit: 1048576,
+      max_output_tokens: 1048576,
+      allow_temperature: false,
+      max_temperature: 0,
+      default_temperature: null,
+      allow_top_p: false,
+      max_top_p: 0,
+      default_top_p: null,
+      allow_top_k: false,
+      allow_penalty: false,
+      thinking_mechanism: 'level',
+      max_thinking_budget: 0,
+      allowed_levels: ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH'],
       allow_search: true,
       search_auto_bind_maps: true,
       search_web_and_image: false,
@@ -275,26 +187,26 @@ const FALLBACK_MODEL_PRESETS = [
   },
   {
     id: 'image_standard',
-    label: '通用图像模板',
-    description: '支持 1K–4K 分辨率、多宽高比与图文输出',
+    label: '通用图像模板（3.1 Flash Image）',
+    description: '128K 输入、支持 512–4K 分辨率、auto 比例、图文双搜与档位思考',
     spec: {
       family: 'image',
-      input_token_limit: 1048576,
+      input_token_limit: 131072,
       max_output_tokens: 32768,
       allow_temperature: true,
       max_temperature: 2,
-      default_temperature: null,
+      default_temperature: 1,
       allow_top_p: true,
       max_top_p: 1,
-      default_top_p: null,
+      default_top_p: 0.95,
       allow_top_k: false,
       allow_penalty: false,
-      thinking_mechanism: 'none',
+      thinking_mechanism: 'level',
       max_thinking_budget: 0,
-      allowed_levels: [],
+      allowed_levels: ['MINIMAL', 'HIGH'],
       allow_search: true,
       search_auto_bind_maps: false,
-      search_web_and_image: false,
+      search_web_and_image: true,
       allow_code_execution: false,
       supports_tools: false,
       supports_system: true,
@@ -305,12 +217,12 @@ const FALLBACK_MODEL_PRESETS = [
       reject_explicit_cache: false,
       global_endpoint_only: false,
       express_attempt_wait_sec: 0,
-      supported_sizes: ['1K', '2K', '4K'],
-      supported_ratios: ['1:1', '3:2', '2:3', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'],
+      supported_sizes: ['512', '1K', '2K', '4K'],
+      supported_ratios: ['auto', '1:1', '3:2', '2:3', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '1:4', '4:1', '1:8', '8:1', '21:9'],
       supported_mimes: ['image/png', 'image/jpeg'],
       default_size: '1K',
-      default_ratio: '1:1',
-      allow_auto_ratio: false,
+      default_ratio: 'auto',
+      allow_auto_ratio: true,
       hybrid_text_image: true,
     },
   },
@@ -376,9 +288,8 @@ const modelState = {
   familyFilter: 'all',
   searchQuery: '',
   cloneOpen: false,
-  policySettings: {},
+  priceSettings: {},
   modelsDirty: false,
-  policyDirty: false,
   pricesDirty: false,
 };
 
@@ -691,7 +602,7 @@ function buildModelSummary(id, spec) {
 }
 
 function updateDirtyIndicators() {
-  const dirty = !!(modelState.modelsDirty || modelState.policyDirty || modelState.pricesDirty);
+  const dirty = !!(modelState.modelsDirty || modelState.pricesDirty);
   if (typeof window !== 'undefined') window.hasUnsavedModels = dirty;
   if (typeof AdminDirty !== 'undefined' && typeof AdminDirty.syncBar === 'function') {
     AdminDirty.syncBar('models');
@@ -703,11 +614,6 @@ function markModelsDirty(flag = true) {
   updateDirtyIndicators();
 }
 
-function markPolicyDirty(flag = true) {
-  modelState.policyDirty = !!flag;
-  updateDirtyIndicators();
-}
-
 function markPricesDirty(flag = true) {
   modelState.pricesDirty = !!flag;
   updateDirtyIndicators();
@@ -716,23 +622,18 @@ function markPricesDirty(flag = true) {
 function registerModelsDirtyHandler() {
   if (typeof AdminDirty !== 'undefined' && typeof AdminDirty.register === 'function') {
     AdminDirty.register('models', {
-      isDirty: () => !!(modelState.modelsDirty || modelState.policyDirty || modelState.pricesDirty || (typeof window !== 'undefined' && window.hasUnsavedModels)),
+      isDirty: () => !!(modelState.modelsDirty || modelState.pricesDirty || (typeof window !== 'undefined' && window.hasUnsavedModels)),
       clear: () => {
         modelState.modelsDirty = false;
-        modelState.policyDirty = false;
         modelState.pricesDirty = false;
         modelState.aliasDraftError = '';
         modelPriceFXDirty = false;
         if (typeof window !== 'undefined') window.hasUnsavedModels = false;
       },
       save: async () => {
-        const anyDirty = modelState.modelsDirty || modelState.policyDirty || modelState.pricesDirty;
+        const anyDirty = modelState.modelsDirty || modelState.pricesDirty;
         if (modelState.modelsDirty || (!anyDirty && modelState.activeTab === 'specs')) {
           const ok = await saveModels();
-          if (!ok) return false;
-        }
-        if (modelState.policyDirty || (!anyDirty && modelState.activeTab === 'policy')) {
-          const ok = await saveModelPolicy();
           if (!ok) return false;
         }
         if (modelState.pricesDirty || (!anyDirty && modelState.activeTab === 'prices')) {
@@ -801,7 +702,13 @@ async function loadModels(opts = {}) {
     }
     const res = await Promise.all(reqs);
     d = res[0] || {};
-    if (res[1]) settingsRes = res[1];
+    if (res[1]) {
+      settingsRes = res[1];
+      const st = (settingsRes && (settingsRes.settings || settingsRes)) || {};
+      if (st.timezone && typeof setAppTimezone === 'function') {
+        setAppTimezone(st.timezone, st.timezone_label);
+      }
+    }
   } catch (e) {
     toast('加载模型配置失败: ' + e.message, 'err');
     return;
@@ -851,7 +758,7 @@ async function loadModels(opts = {}) {
     spec: normalizeSpec(p.spec || {}, p.spec && p.spec.family ? p.spec.family : 'text'),
   }));
 
-  modelState.policySettings = settingsRes.settings || settingsRes || {};
+  modelState.priceSettings = settingsRes.settings || settingsRes || {};
   modelState.cloneOpen = false;
 
   const allIds = allCatalogModelIds();
@@ -867,7 +774,6 @@ async function loadModels(opts = {}) {
   }
 
   if (!opts.keepModelsDirty) modelState.modelsDirty = false;
-  if (!opts.keepPolicyDirty) modelState.policyDirty = false;
   if (!opts.keepPricesDirty) {
     modelState.pricesDirty = false;
     modelPriceFXDirty = false;
@@ -878,7 +784,6 @@ async function loadModels(opts = {}) {
   renderPresetOptions();
   renderModelsSidebar();
   renderModelEditor();
-  renderPolicyTab();
   if (!opts.keepPricesDirty) {
     renderPricesTab();
   }
@@ -886,7 +791,7 @@ async function loadModels(opts = {}) {
 }
 
 function switchModelsTab(tab) {
-  const valid = ['specs', 'policy', 'prices'].includes(tab) ? tab : 'specs';
+  const valid = tab === 'prices' ? 'prices' : 'specs';
   modelState.activeTab = valid;
 
   if (typeof document !== 'undefined' && document.querySelectorAll) {
@@ -898,10 +803,8 @@ function switchModelsTab(tab) {
   }
 
   const specsPanel = $('#modelsTabSpecs');
-  const policyPanel = $('#modelsTabPolicy');
   const pricesPanel = $('#modelsTabPrices');
   if (specsPanel) specsPanel.classList.toggle('hidden', valid !== 'specs');
-  if (policyPanel) policyPanel.classList.toggle('hidden', valid !== 'policy');
   if (pricesPanel) pricesPanel.classList.toggle('hidden', valid !== 'prices');
   if (typeof AdminDirty !== 'undefined' && typeof AdminDirty.syncBar === 'function') {
     AdminDirty.syncBar('models');
@@ -1906,242 +1809,11 @@ async function saveModels() {
   modelState.aliasDraftError = '';
   updateDirtyIndicators();
   toast('模型与规格已保存', 'ok');
-  await loadModels({ preserveSelection: true, preserveTab: true, keepPolicyDirty: true, keepPricesDirty: true });
+  await loadModels({ preserveSelection: true, preserveTab: true, keepPricesDirty: true });
   return true;
 }
 
-// 默认策略（标签 2）
-
-function resolveEffectiveSafetyMap(cur) {
-  const raw = cur && typeof cur.safety_settings === 'object' && cur.safety_settings !== null
-    ? cur.safety_settings
-    : null;
-  const out = {};
-  for (const def of SAFETY_CATEGORY_DEFS) {
-    if (raw === null) {
-      out[def.k] = def.defaultVal;
-    } else {
-      const v = String(raw[def.k] ?? '').trim().toUpperCase();
-      out[def.k] = SAFETY_THRESHOLD_OPTIONS.some((o) => o.value === v) ? v : '';
-    }
-  }
-  return out;
-}
-
-function readSafetySettingsFromUI() {
-  const out = {};
-  for (const def of SAFETY_CATEGORY_DEFS) {
-    const el = $('#mp_safety_' + def.k);
-    if (!el) continue;
-    const v = String(el.value ?? '').trim().toUpperCase();
-    if (v) out[def.k] = v;
-  }
-  return out;
-}
-
-function snapshotPolicyFormIntoState() {
-  for (const f of MODEL_POLICY_FIELDS) {
-    const el = $('#mp_' + f.k);
-    if (!el) continue;
-    modelState.policySettings[f.k] = f.type === 'bool' ? !!el.checked : el.value;
-  }
-  if ($('#mp_safety_' + SAFETY_CATEGORY_DEFS[0].k)) {
-    modelState.policySettings.safety_settings = readSafetySettingsFromUI();
-  }
-}
-
-function resetForcedToolPolicyDefaults() {
-  snapshotPolicyFormIntoState();
-  modelState.policySettings.forced_tool_name = DEFAULT_FORCED_TOOL_NAME;
-  modelState.policySettings.forced_tool_random_suffix = true;
-  modelState.policySettings.forced_tool_prompt_enabled = true;
-  modelState.policySettings.forced_tool_description = DEFAULT_FORCED_TOOL_DESCRIPTION;
-  modelState.policySettings.forced_tool_prompt = DEFAULT_FORCED_TOOL_PROMPT;
-  modelState.policyDirty = false;
-  renderPolicyTab();
-  markPolicyDirty(true);
-  toast('已填入默认抗截断工具参数，请点击保存更改生效', 'ok');
-}
-
-function renderPolicyTab() {
-  const form = $('#modelsPolicyForm');
-  if (!form) return;
-  if (modelState.policyDirty) {
-    snapshotPolicyFormIntoState();
-  }
-
-  const cur = modelState.policySettings || {};
-  const forceMax = MODEL_POLICY_FIELDS.find((f) => f.k === 'force_max_output_tokens');
-  const forceThoughts = MODEL_POLICY_FIELDS.find((f) => f.k === 'force_return_thoughts');
-  const stripTrailing = MODEL_POLICY_FIELDS.find((f) => f.k === 'strip_trailing_thoughts');
-  const thinkLvl = MODEL_POLICY_FIELDS.find((f) => f.k === 'default_thinking_level');
-  const imgSize = MODEL_POLICY_FIELDS.find((f) => f.k === 'default_image_size');
-  const imgMod = MODEL_POLICY_FIELDS.find((f) => f.k === 'default_response_modalities');
-  const safetyModeField = MODEL_POLICY_FIELDS.find((f) => f.k === 'safety_settings_mode');
-  const ftName = MODEL_POLICY_FIELDS.find((f) => f.k === 'forced_tool_name');
-  const ftRnd = MODEL_POLICY_FIELDS.find((f) => f.k === 'forced_tool_random_suffix');
-  const ftPromptEn = MODEL_POLICY_FIELDS.find((f) => f.k === 'forced_tool_prompt_enabled');
-  const ftDesc = MODEL_POLICY_FIELDS.find((f) => f.k === 'forced_tool_description');
-  const ftPrompt = MODEL_POLICY_FIELDS.find((f) => f.k === 'forced_tool_prompt');
-
-  const resolveSelectVal = (f) => {
-    const raw = String(cur[f.k] ?? '').trim();
-    return f.opts.includes(raw) ? raw : f.defaultVal;
-  };
-  const resolveBoolVal = (f) => (cur[f.k] === undefined ? !!f.defaultVal : !!cur[f.k]);
-  const resolveTextVal = (f) => (cur[f.k] === undefined || cur[f.k] === null ? f.defaultVal : String(cur[f.k]));
-
-  const renderSelectField = (f) => {
-    const v = resolveSelectVal(f);
-    return `<div class="field m-0">
-      <label for="mp_${f.k}">${esc(f.label)}</label>
-      <select id="mp_${f.k}">${f.opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>
-      <div class="desc">${esc(f.desc)}</div>
-    </div>`;
-  };
-  const renderBoolField = (f) => {
-    const checked = resolveBoolVal(f);
-    return `<div class="field bool">
-      <div class="min-w-0">
-        <label for="mp_${f.k}">${esc(f.label)}</label>
-        <div class="desc mt-4px">${esc(f.desc)}</div>
-      </div>
-      <label class="toggle">
-        <input type="checkbox" id="mp_${f.k}" ${checked ? 'checked' : ''}>
-        <span class="track"></span>
-      </label>
-    </div>`;
-  };
-
-  const thinkVal = resolveSelectVal(thinkLvl);
-  const rawSafetyMode = String(cur.safety_settings_mode ?? '').trim().toLowerCase();
-  const safetyModeVal = SAFETY_MODE_OPTIONS.some((o) => o.value === rawSafetyMode) ? rawSafetyMode : 'replace';
-  const safetyMap = resolveEffectiveSafetyMap(cur);
-  const safetyCategoryFieldsHtml = SAFETY_CATEGORY_DEFS.map((def) => {
-    const v = safetyMap[def.k] ?? '';
-    const optsHtml = SAFETY_THRESHOLD_OPTIONS.map((o) => `<option value="${esc(o.value)}" ${o.value === v ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
-    return `<div class="field m-0">
-      <label for="mp_safety_${def.k}">${esc(def.label)}</label>
-      <select id="mp_safety_${def.k}">${optsHtml}</select>
-      <div class="desc font-mono">${esc(def.k)}</div>
-    </div>`;
-  }).join('');
-
-  form.innerHTML = `
-    <div class="settings-section-title">输出与思考默认值</div>
-    <div class="toggle-stack mb-16">
-      ${renderBoolField(forceMax)}
-      ${renderBoolField(forceThoughts)}
-      ${renderBoolField(stripTrailing)}
-    </div>
-    <div class="field mb-18">
-      <label for="mp_${thinkLvl.k}">${esc(thinkLvl.label)}</label>
-      <select id="mp_${thinkLvl.k}">${thinkLvl.opts.map((o) => `<option value="${esc(o)}" ${o === thinkVal ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>
-      <div class="desc">${esc(thinkLvl.desc)}</div>
-    </div>
-
-    <div class="settings-section-title">图像生成默认值</div>
-    <div class="grid grid-2 mb-18">
-      ${renderSelectField(imgSize)}
-      ${renderSelectField(imgMod)}
-    </div>
-
-    <div class="settings-section-title">安全过滤设置（safety_settings）</div>
-    <div class="field mb-14">
-      <label for="mp_${safetyModeField.k}">${esc(safetyModeField.label)}</label>
-      <select id="mp_${safetyModeField.k}">${SAFETY_MODE_OPTIONS.map((o) => `<option value="${esc(o.value)}" ${o.value === safetyModeVal ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>
-      <div class="desc">${esc(safetyModeField.desc)}</div>
-    </div>
-    <div class="grid grid-2 mb-18">
-      ${safetyCategoryFieldsHtml}
-    </div>
-
-    <div class="row-between gap-8 mb-10">
-      <div class="settings-section-title m-0">抗截断工具设置</div>
-      <button type="button" class="btn ghost btn-compact" id="btnResetForcedToolDefaults" onclick="resetForcedToolPolicyDefaults()">恢复默认抗截断参数</button>
-    </div>
-    <div class="field mb-14">
-      <label for="mp_${ftName.k}">${esc(ftName.label)}</label>
-      <input type="text" id="mp_${ftName.k}" class="font-mono" value="${esc(resolveTextVal(ftName))}" placeholder="${esc(DEFAULT_FORCED_TOOL_NAME)}">
-      <div class="desc">${esc(ftName.desc)}</div>
-    </div>
-    <div class="toggle-stack mb-14">
-      ${renderBoolField(ftRnd)}
-      ${renderBoolField(ftPromptEn)}
-    </div>
-    <div class="field mb-14">
-      <label for="mp_${ftDesc.k}">${esc(ftDesc.label)}</label>
-      <textarea id="mp_${ftDesc.k}" rows="3">${esc(resolveTextVal(ftDesc))}</textarea>
-      <div class="desc">${esc(ftDesc.desc)}</div>
-    </div>
-    <div class="field m-0">
-      <label for="mp_${ftPrompt.k}">${esc(ftPrompt.label)}</label>
-      <textarea id="mp_${ftPrompt.k}" rows="3">${esc(resolveTextVal(ftPrompt))}</textarea>
-      <div class="desc">${esc(ftPrompt.desc)}</div>
-    </div>`;
-
-  for (const f of MODEL_POLICY_FIELDS) {
-    const el = $('#mp_' + f.k);
-    if (!el) continue;
-    if (f.type === 'bool') el.checked = resolveBoolVal(f);
-    else if (f.type === 'select_kv') el.value = safetyModeVal;
-    else if (f.type === 'select') el.value = resolveSelectVal(f);
-    else el.value = resolveTextVal(f);
-  }
-  for (const def of SAFETY_CATEGORY_DEFS) {
-    const el = $('#mp_safety_' + def.k);
-    if (el) el.value = safetyMap[def.k] ?? '';
-  }
-
-  if (!form._policyWired && typeof form.addEventListener === 'function') {
-    form._policyWired = true;
-    form.addEventListener('input', () => markPolicyDirty(true));
-    form.addEventListener('change', () => markPolicyDirty(true));
-  }
-}
-
-async function saveModelPolicy() {
-  const out = {};
-  for (const f of MODEL_POLICY_FIELDS) {
-    const el = $('#mp_' + f.k);
-    if (!el) continue;
-    if (f.type === 'bool') {
-      out[f.k] = !!el.checked;
-    } else if (f.type === 'select_kv') {
-      const raw = String(el.value ?? '').trim().toLowerCase();
-      out[f.k] = f.opts.some((o) => o.value === raw) ? raw : f.defaultVal;
-    } else if (f.type === 'textarea') {
-      out[f.k] = String(el.value ?? '');
-    } else if (f.type === 'text') {
-      out[f.k] = String(el.value ?? '').trim();
-    } else {
-      const raw = String(el.value ?? '').trim();
-      out[f.k] = (f.opts && f.opts.includes(raw)) ? raw : (raw || f.defaultVal || '');
-    }
-  }
-  if ($('#mp_safety_' + SAFETY_CATEGORY_DEFS[0].k)) {
-    out.safety_settings = readSafetySettingsFromUI();
-  }
-  if (typeof out.forced_tool_name === 'string' && !/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(out.forced_tool_name)) {
-    toast('抗截断工具名须以英文字母或下划线开头，且仅包含英文字母、数字、下划线、点、冒号或连字符', 'err');
-    return false;
-  }
-
-  try {
-    await API.settings.put(out);
-  } catch (e) {
-    toast('保存全局策略失败: ' + e.message, 'err');
-    return false;
-  }
-
-  Object.assign(modelState.policySettings, out);
-  modelState.policyDirty = false;
-  updateDirtyIndicators();
-  toast('默认策略已保存', 'ok');
-  return true;
-}
-
-// ── 模型 Token 计价与汇率（标签 3） ──────────────────────────────────────────
+// ── 模型 Token 计价与汇率（标签 2） ──────────────────────────────────────────
 
 function modelPriceRow(p = {}) {
   const number = (key) => `<input data-price="${key}" type="number" min="0" step="any" value="${esc(p[key] ?? '')}" placeholder="未定价" aria-label="${esc(key)}">`;
@@ -2163,9 +1835,14 @@ function removeModelPriceRow(btn) {
 function modelPriceFXLabel(s) {
   if (!s || s.usd_to_cny == null) return '尚未设置汇率，CNY 金额留空';
   const source = s.exchange_rate_source === 'ECB' ? 'ECB 参考汇率' : '手动汇率';
+  const fxTime = s.exchange_rate_updated_at
+    ? (typeof formatAppDateTime === 'function'
+      ? formatAppDateTime(s.exchange_rate_updated_at, { unit: 'sec' })
+      : new Intl.DateTimeFormat('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }).format(new Date(s.exchange_rate_updated_at * 1000)))
+    : '';
   return source
     + (s.exchange_rate_date ? ' · 汇率日期 ' + s.exchange_rate_date : '')
-    + (s.exchange_rate_updated_at ? ' · 获取于 ' + new Date(s.exchange_rate_updated_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '');
+    + (fxTime && fxTime !== '-' ? ' · 获取于 ' + fxTime : '');
 }
 
 function onModelPriceFXInput() {
@@ -2220,7 +1897,7 @@ function renderModelPriceSettings(settings) {
 function renderPricesTab() {
   const form = $('#modelsPricesForm');
   if (!form) return;
-  form.innerHTML = renderModelPriceSettings(modelState.policySettings || {});
+  form.innerHTML = renderModelPriceSettings(modelState.priceSettings || {});
   if (!form._pricesWired && typeof form.addEventListener === 'function') {
     form._pricesWired = true;
     form.addEventListener('input', () => markPricesDirty(true));
@@ -2241,7 +1918,7 @@ function addModelPriceRow() {
 
 function readModelPriceRows() {
   const body = $('#modelPriceRows');
-  if (!body) return (modelState.policySettings && modelState.policySettings.model_prices) || [];
+  if (!body) return (modelState.priceSettings && modelState.priceSettings.model_prices) || [];
   const seen = new Set();
   return Array.from(body.querySelectorAll('tr')).map((row) => {
     const model = row.querySelector('[data-price="model"]').value.trim();
@@ -2271,7 +1948,7 @@ async function refreshModelPriceFX() {
     const stateEl = $('#modelPriceFXState');
     if (stateEl) stateEl.textContent = modelPriceFXLabel(data);
     modelPriceFXDirty = false;
-    Object.assign(modelState.policySettings, {
+    Object.assign(modelState.priceSettings, {
       usd_to_cny: data.usd_to_cny,
       exchange_rate_date: data.exchange_rate_date,
       exchange_rate_source: data.exchange_rate_source,
@@ -2311,7 +1988,7 @@ async function saveModelPrices() {
     return false;
   }
 
-  Object.assign(modelState.policySettings, out);
+  Object.assign(modelState.priceSettings, out);
   modelPriceFXDirty = false;
   markPricesDirty(false);
   toast('模型计价与汇率已保存', 'ok');

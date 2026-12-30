@@ -11,6 +11,12 @@ if (_nodesBodyInit && typeof _nodesBodyInit.addEventListener === 'function') {
     else if (action === 'enable-node') enableNode(uri);
     else if (action === 'disable-node') disableNode(uri);
     else if (action === 'lock-node') lockNode(uri, btn.dataset.locked !== '1');
+    else if (action === 'trace-node') {
+      var nodeKey = btn.dataset.nodeName || uri || '';
+      if (nodeKey && typeof openTraceQuery === 'function') {
+        openTraceQuery({ q: nodeKey, mode: 'node' });
+      }
+    }
   });
 }
 
@@ -378,7 +384,12 @@ function refreshNodePoolStats(sequence, scope) {
     if (sequence !== nodeLoadSequence || scope !== nodeStatsScope) return;
     window.nodeStatsMap = d.stats || {};
     const at = Number(d.updated_at);
-    nodeStatsStatus = at > 0 ? '统计更新于 ' + new Date(at * 1000).toLocaleTimeString() + '（缓存 30 秒）' : '';
+    const updatedClock = at > 0
+      ? (typeof formatAppTime === 'function'
+        ? formatAppTime(at, { unit: 'sec' })
+        : new Intl.DateTimeFormat('en-GB', { hour12: false, timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(at * 1000)))
+      : '';
+    nodeStatsStatus = updatedClock && updatedClock !== '-' ? '统计更新于 ' + updatedClock + '（缓存 30 秒）' : '';
     refreshNodesView();
   }, () => {
     if (sequence !== nodeLoadSequence || scope !== nodeStatsScope) return;
@@ -570,6 +581,14 @@ function renderNodesTable(nodes, health) {
       testBtn.dataset.uri = n.raw_uri;
       testBtn.textContent = '测试';
       actionTd.appendChild(testBtn);
+      var traceBtn = document.createElement('button');
+      traceBtn.className = 'btn ghost btn-row';
+      traceBtn.dataset.action = 'trace-node';
+      traceBtn.dataset.uri = n.raw_uri;
+      traceBtn.dataset.nodeName = n.name || serverInfo || '';
+      traceBtn.textContent = '查请求';
+      traceBtn.title = '在记录追踪中检索该出口节点近期请求与故障';
+      actionTd.appendChild(traceBtn);
       if (n.disabled) {
         var enableBtn = document.createElement('button');
         enableBtn.className = 'btn ghost btn-row btn-tone-ok';

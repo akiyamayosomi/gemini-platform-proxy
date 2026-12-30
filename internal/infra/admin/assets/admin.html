@@ -208,8 +208,9 @@
                     <option value="random_start">随机起点以后顺序</option>
                     <option value="random">随机</option>
                     <option value="sequential" selected>顺序</option>
+                    <option value="continue">继续（从上次尝试的下一个开始顺序轮询）</option>
                   </select>
-                  <div class="desc">默认顺序。</div>
+                  <div class="desc">默认顺序。「继续」模式会在每次新请求与重试时接续上次尝试项目的下一个继续轮询。</div>
                 </div>
               </div>
             </form>
@@ -317,6 +318,7 @@
                   <option value="random_start">随机起点以后顺序</option>
                   <option value="random">随机</option>
                   <option value="sequential" selected>顺序</option>
+                  <option value="continue">继续（从上次尝试的下一个开始顺序轮询）</option>
                 </select>
               </div>
             </div>
@@ -328,12 +330,13 @@
           <div class="page-head">
             <div>
               <h2>转发与超时</h2>
-              <div class="hint">设置上游地区轮询、重试与超时、流式心跳、请求限制及出站请求头。</div>
+              <div class="hint">设置上游地区轮询、出口节点选取、默认策略、重试与超时、请求限制及出站请求头。</div>
             </div>
           </div>
 
           <div class="ov-tabs models-tabs" role="tablist" aria-label="转发与超时子视图">
             <button type="button" class="btn ghost ov-tab models-tab active" data-etab="race" role="tab" aria-selected="true" onclick="switchEngineTab('race')">轮询与超时</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-etab="policy" role="tab" aria-selected="false" onclick="switchEngineTab('policy')">默认策略</button>
             <button type="button" class="btn ghost ov-tab models-tab" data-etab="limits" role="tab" aria-selected="false" onclick="switchEngineTab('limits')">请求限制</button>
             <button type="button" class="btn ghost ov-tab models-tab" data-etab="headers" role="tab" aria-selected="false" onclick="switchEngineTab('headers')">请求头与指纹</button>
           </div>
@@ -389,7 +392,48 @@
                 </div>
               </div>
               <p class="desc m-0">排队超时从单次尝试发起计至收到有效首包；429 在达到阈值前保留当前节点，其他可重试错误优先切换本请求未使用的节点。</p>
+
+              <div class="divider"></div>
+              <h3 class="section-subtitle">出口节点选取与探索策略</h3>
+              <p class="desc mb-12">控制出口节点的分层晋升与低分/冷节点主动探索；保存后平滑热生效，不中断在途请求。</p>
+              <div class="grid grid-2">
+                <div class="field">
+                  <label for="exExitExplorationInterval">探索触发间隔（0 表示关闭）</label>
+                  <input id="exExitExplorationInterval" type="number" min="0" max="1000" step="1" value="5" required>
+                  <div class="desc">整数 0–1000，默认 5。每完成 N 次节点使用探索 1 次低分/冷节点；0 表示关闭主动探索。</div>
+                </div>
+                <div class="field">
+                  <label for="exExitSuccessWindowHours">成功历史统计窗口（小时）</label>
+                  <input id="exExitSuccessWindowHours" type="number" min="1" max="720" step="1" value="168" required>
+                  <div class="desc">整数 1–720，默认 168（即 7 天）。仅统计窗口内的节点成功次数。</div>
+                </div>
+                <div class="field">
+                  <label for="exExitRank2Threshold">中级节点晋升门槛（成功次数）</label>
+                  <input id="exExitRank2Threshold" type="number" min="1" max="1000" step="1" value="3" required>
+                  <div class="desc">整数 1–1000，默认 3。窗口内达到该成功次数后晋升中级节点。</div>
+                </div>
+                <div class="field">
+                  <label for="exExitRank3Threshold">高级节点晋升门槛（成功次数）</label>
+                  <input id="exExitRank3Threshold" type="number" min="1" max="10000" step="1" value="10" required>
+                  <div class="desc">整数 1–10000，须 ≥ 中级门槛，默认 10。窗口内达到该成功次数后晋升高级节点。</div>
+                </div>
+              </div>
+              <div class="toggle-stack">
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="exExitAllowBorrowCooling">无空闲节点时允许借用冷却中节点</label>
+                    <div class="desc mt-4px">默认开启。关闭后若无空闲节点，将等待最近冷却节点恢复而非借用冷却中节点。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="exExitAllowBorrowCooling" checked><span class="track"></span></label>
+                </div>
+              </div>
             </form>
+          </div>
+
+          <div id="engineTabPolicy" class="models-tab-panel hidden">
+            <div class="card glass" id="modelsPolicyForm">
+              <div class="models-empty-state">正在加载默认策略…</div>
+            </div>
           </div>
 
           <div id="engineTabLimits" class="models-tab-panel hidden">
@@ -655,12 +699,13 @@
               </div>
               <div class="grid grid-2 mb-12">
                 <div class="field m-0">
-                  <label for="subDailyTimeInput">每日拉取时间点（UTC+8，可添加多个）</label>
+                  <label for="subDailyTimeInput">每日拉取时间点（按当前系统时区执行，可添加多个）</label>
                   <div id="subDailyTimesList" class="sub-times-list" role="list" aria-label="已配置的每日拉取时间点"></div>
                   <div class="inline-controls-tight mt-8">
                     <input id="subDailyTimeInput" type="time" value="16:30" class="w-auto">
                     <button type="button" class="btn ghost btn-compact" id="btnAddSubDailyTime" onclick="addSubscriptionDailyTime()">添加时间点</button>
                   </div>
+                  <div id="subTimezoneHint" class="desc mt-4px">定时任务按当前配置的系统时区执行（<span data-app-tz-summary>Asia/Shanghai · UTC+8</span>）。</div>
                 </div>
                 <div class="field m-0">
                   <label for="probeDeleteThreshold">测速失败自动删除阈值</label>
@@ -809,13 +854,12 @@
           <div class="page-head models-page-head">
             <div>
               <h2>模型与计价</h2>
-              <div class="hint">管理可用模型列表、别名、参数规格、默认策略与 Token 价格。</div>
+              <div class="hint">管理可用模型列表、别名、参数规格与 Token 价格。</div>
             </div>
           </div>
 
           <div class="ov-tabs models-tabs" role="tablist" aria-label="模型与计价子视图">
             <button type="button" class="btn ghost ov-tab models-tab active" data-mtab="specs" role="tab" aria-selected="true" onclick="switchModelsTab('specs')">模型与规格 <span id="modelsTabCount" class="models-tab-count"></span></button>
-            <button type="button" class="btn ghost ov-tab models-tab" data-mtab="policy" role="tab" aria-selected="false" onclick="switchModelsTab('policy')">默认策略</button>
             <button type="button" class="btn ghost ov-tab models-tab" data-mtab="prices" role="tab" aria-selected="false" onclick="switchModelsTab('prices')">计价与汇率</button>
           </div>
 
@@ -905,12 +949,6 @@
             </div>
           </div>
 
-          <div id="modelsTabPolicy" class="models-tab-panel hidden">
-            <div class="card glass" id="modelsPolicyForm">
-              <div class="models-empty-state">正在加载默认策略…</div>
-            </div>
-          </div>
-
           <div id="modelsTabPrices" class="models-tab-panel hidden">
             <div class="card glass" id="modelsPricesForm">
               <div class="models-empty-state">正在加载计价与汇率设置…</div>
@@ -923,7 +961,7 @@
           <div class="page-head">
             <div>
               <h2>日志与诊断</h2>
-              <div class="hint">查看运行日志、检索上游 HTTP 记录并设置数据保留天数。</div>
+              <div class="hint">查看运行日志、检索上游 HTTP 记录、追踪请求与门外拦截记录，并设置数据保留天数。</div>
             </div>
           </div>
 
@@ -931,6 +969,9 @@
             <button type="button" class="btn ghost ov-tab models-tab active" data-dtab="runtime" role="tab" aria-selected="true" onclick="switchDiagnosticsTab('runtime')">运行日志</button>
             <button type="button" class="btn ghost ov-tab models-tab" data-dtab="http" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('http')">HTTP 日志</button>
             <button type="button" class="btn ghost ov-tab models-tab" data-dtab="retention" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('retention')">保留与采集</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-dtab="trace" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('trace')">记录追踪</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-dtab="blocks" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('blocks')">拦截记录</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-dtab="ipblock" role="tab" aria-selected="false" onclick="switchDiagnosticsTab('ipblock')">IP 黑名单</button>
           </div>
 
           <div id="diagTabRuntime" class="models-tab-panel">
@@ -1006,9 +1047,10 @@
                   <label for="httpLogScope" class="sr-only">日志范围</label>
                   <input id="httpLogScope" list="httpLogScopeList" placeholder="范围 (如 request-diagnostic)" onkeydown="if(event.key==='Enter')loadHTTPLog(true)">
                   <datalist id="httpLogScopeList">
-                    <option value="request-diagnostic">失败诊断</option>
-                    <option value="express">Express</option>
-                    <option value="connectivity-probe">连通性探针</option>
+                    <option value="request-diagnostic">失败诊断 (request-diagnostic)</option>
+                    <option value="express">AI 上游请求 (express)</option>
+                    <option value="connectivity-probe">连通性探针 (connectivity-probe)</option>
+                    <option value="node-speed">节点测速 (node-speed)</option>
                     <option value="other">其他</option>
                   </datalist>
                 </div>
@@ -1082,9 +1124,19 @@
                   <div class="desc">默认 90 天。公开状态页 72 小时图表需至少 3 天，30 天用量查询需至少 30 天。</div>
                 </div>
                 <div class="field m-0">
+                  <label for="set_runtime_log_retention_days">运行日志保留天数</label>
+                  <input id="set_runtime_log_retention_days" type="number" min="1" max="365" value="7">
+                  <div class="desc">按配置时区按日轮转归档 gpp-YYYY-MM-DD.log，到期自动清理。</div>
+                </div>
+                <div class="field m-0">
                   <label for="set_http_log_retention_days">HTTP 日志保留天数</label>
                   <input id="set_http_log_retention_days" type="number" min="1">
                   <div class="desc">默认 30 天，到期自动清理。</div>
+                </div>
+                <div class="field m-0">
+                  <label for="set_http_log_body_cap_kb">HTTP 正文记录上限（KB）</label>
+                  <input id="set_http_log_body_cap_kb" type="number" min="0">
+                  <div class="desc">默认 64 KB，0 表示不截断。</div>
                 </div>
                 <div class="field m-0">
                   <label for="set_failure_diagnostic_retention_days">失败诊断日志保留天数</label>
@@ -1092,19 +1144,38 @@
                   <div class="desc">默认 3 天，最小 1 天。</div>
                 </div>
                 <div class="field m-0">
-                  <label for="set_http_log_body_cap_kb">HTTP 正文记录上限（KB）</label>
-                  <input id="set_http_log_body_cap_kb" type="number" min="0">
-                  <div class="desc">默认 64 KB，0 表示不截断。</div>
+                  <label for="set_failure_diagnostic_max_kb">单条失败诊断体积上限（KB）</label>
+                  <input id="set_failure_diagnostic_max_kb" type="number" min="0" max="1024" value="64">
+                  <div class="desc">默认 64 KB（范围 16–1024 KB），0 表示不限制；超限时自动折叠长对话/工具结构，优先保留核心错误与耗时信息。</div>
                 </div>
+              </div>
+
+              <div class="toolbar m-0 mb-18 flex-wrap gap-8 align-center">
+                <button type="button" class="btn danger btn-compact" id="btnPruneOversizedDiagnostics" onclick="pruneOversizedDiagnostics()">清理超限诊断负载</button>
+                <span class="desc">按上方设置的单条体积上限，直接删除历史中超过该上限的失败诊断记录以释放数据库空间。</span>
               </div>
 
               <div class="toggle-stack">
                 <div class="field bool">
                   <div class="min-w-0">
                     <label for="set_http_log_enabled">记录完整上游 HTTP 日志</label>
-                    <div class="desc mt-4px">默认关闭。开启后记录每次上游请求的 URL、请求头/体与响应头/体（含敏感信息，仅管理员可见）。</div>
+                    <div class="desc mt-4px">默认关闭。开启后记录完整 AI 上游请求（含请求头、请求正文与谷歌返回数据），仅管理员可见；可配合下方探活日志与脱敏开关细化采集范围。</div>
                   </div>
                   <label class="toggle"><input type="checkbox" id="set_http_log_enabled"><span class="track"></span></label>
+                </div>
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_http_log_include_probe">同时记录节点探活与测速日志</label>
+                    <div class="desc mt-4px">仅在开启“记录完整上游 HTTP 日志”时生效。默认关闭以避免高频探活测速淹没 AI 上游日志。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_http_log_include_probe"><span class="track"></span></label>
+                </div>
+                <div class="field bool">
+                  <div class="min-w-0">
+                    <label for="set_http_log_redact_sensitive">完整 HTTP 日志敏感信息脱敏</label>
+                    <div class="desc mt-4px">开启时对请求头/URL 中的 API Key、Cookie 与凭据密文脱敏，同时完整保留请求正文与谷歌返回数据；关闭后将原样保存明文密钥，排查完请及时重新开启。</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="set_http_log_redact_sensitive" checked><span class="track"></span></label>
                 </div>
                 <div class="field bool">
                   <div class="min-w-0">
@@ -1123,6 +1194,89 @@
               </div>
             </form>
           </div>
+
+          <div id="diagTabTrace" class="models-tab-panel hidden">
+            <div class="card glass mb-14px">
+              <form id="traceSearchForm" onsubmit="event.preventDefault(); runRecordTraceSearch();">
+                <div class="trace-search-bar">
+                  <div class="trace-mode-select-wrap">
+                    <label for="traceModeSelect" class="sr-only">查询类型</label>
+                    <select id="traceModeSelect" class="w-auto" onchange="onTraceModeSelectChange()">
+                      <option value="auto" selected>自动识别</option>
+                      <option value="record_id">记录编号 / req_id</option>
+                      <option value="ip">来源 IP / 网段</option>
+                      <option value="project_id">项目 ID</option>
+                      <option value="nickname">昵称 / Discord ID</option>
+                      <option value="node">出口节点</option>
+                      <option value="global">全局条件筛选</option>
+                    </select>
+                  </div>
+                  <div class="trace-search-input-wrap">
+                    <label for="traceQueryInput" class="sr-only">追踪查询条件</label>
+                    <input id="traceQueryInput" type="search" class="font-mono" autocomplete="off" spellcheck="false" placeholder="输入 #记录编号、req_id、IP / CIDR、项目 ID、昵称或节点名（全局筛选可留空）…">
+                  </div>
+                  <div class="inline-controls-tight">
+                    <button type="submit" class="btn btn-compact" id="btnTraceSearch">追踪查询</button>
+                    <button type="button" class="btn ghost btn-compact" id="btnTraceClear" onclick="clearRecordTrace()">清空</button>
+                    <button type="button" class="btn ghost btn-compact" id="btnTraceCopyJson" onclick="copyRecordTraceSummaryJSON(this)" disabled>复制诊断摘要（JSON）</button>
+                  </div>
+                </div>
+
+                <div class="trace-filter-bar mt-10" id="traceFilterBar">
+                  <div class="trace-filter-item">
+                    <label for="traceRangeSelect">时间范围</label>
+                    <select id="traceRangeSelect" class="w-auto" onchange="onTraceRangeSelectChange()">
+                      <option value="all" selected>全部时间</option>
+                      <option value="1h">近 1 小时</option>
+                      <option value="24h">近 24 小时</option>
+                      <option value="7d">近 7 天</option>
+                      <option value="30d">近 30 天</option>
+                      <option value="custom">自定义起止</option>
+                    </select>
+                  </div>
+                  <div id="traceCustomTimeWrap" class="trace-custom-time-wrap hidden">
+                    <div class="trace-filter-item">
+                      <label for="traceFromTime">起</label>
+                      <input id="traceFromTime" type="datetime-local" onchange="onTraceFilterChange()">
+                    </div>
+                    <div class="trace-filter-item">
+                      <label for="traceToTime">止</label>
+                      <input id="traceToTime" type="datetime-local" onchange="onTraceFilterChange()">
+                    </div>
+                  </div>
+                  <div class="trace-filter-item">
+                    <label for="traceOutcomeSelect">结果状态</label>
+                    <select id="traceOutcomeSelect" class="w-auto" onchange="onTraceFilterChange()">
+                      <option value="" selected>全部状态</option>
+                      <option value="failed">仅失败</option>
+                      <option value="upstream_failed">仅上游失败</option>
+                      <option value="intercepted">仅请求非法</option>
+                      <option value="canceled">仅取消 499</option>
+                    </select>
+                  </div>
+                  <div class="trace-filter-item trace-filter-code">
+                    <label for="traceStatusCodeInput">状态码</label>
+                    <input id="traceStatusCodeInput" type="number" min="100" max="599" step="1" class="font-mono" placeholder="如 429">
+                  </div>
+                  <div class="trace-filter-item trace-filter-text">
+                    <label for="traceModelFilterInput">模型</label>
+                    <input id="traceModelFilterInput" type="search" autocomplete="off" spellcheck="false" placeholder="模型名过滤">
+                  </div>
+                  <div class="trace-filter-item trace-filter-text">
+                    <label for="traceErrorKeywordInput">错误词</label>
+                    <input id="traceErrorKeywordInput" type="search" autocomplete="off" spellcheck="false" placeholder="错误原因关键词">
+                  </div>
+                  <button type="button" class="btn ghost btn-compact" id="btnTraceResetFilters" onclick="resetRecordTraceFilters()">重置筛选</button>
+                </div>
+              </form>
+              <div id="traceStatusBanner" class="desc mt-8 hidden" role="status" aria-live="polite"></div>
+            </div>
+            <div id="traceResultContainer"></div>
+          </div>
+
+          <div id="diagTabBlocks" class="models-tab-panel hidden"></div>
+
+          <div id="diagTabIpBlock" class="models-tab-panel hidden"></div>
         </section>
 
         <!-- 8. 外观与安全 -->
@@ -1130,13 +1284,13 @@
           <div class="page-head">
             <div>
               <h2>外观与安全</h2>
-              <div class="hint">设置界面样式、背景壁纸、后台访问路径与管理员密码。</div>
+              <div class="hint">设置界面样式、背景壁纸、系统时区、后台访问路径与管理员密码。</div>
             </div>
           </div>
 
           <div class="ov-tabs models-tabs" role="tablist" aria-label="外观与安全子视图">
             <button type="button" class="btn ghost ov-tab models-tab active" data-stab="appearance" role="tab" aria-selected="true" onclick="switchSystemTab('appearance')">界面外观</button>
-            <button type="button" class="btn ghost ov-tab models-tab" data-stab="security" role="tab" aria-selected="false" onclick="switchSystemTab('security')">安全设置</button>
+            <button type="button" class="btn ghost ov-tab models-tab" data-stab="security" role="tab" aria-selected="false" onclick="switchSystemTab('security')">常规与安全</button>
           </div>
 
           <div id="systemTabAppearance" class="models-tab-panel">
@@ -1206,37 +1360,57 @@
                 <div class="slider-card-item">
                   <div class="slider-label-row">
                     <label for="sliderCardRadius">卡片圆角</label>
-                    <span class="slider-readout" id="valCardRadius">16px</span>
+                    <div class="slider-num-readout">
+                      <label for="inputCardRadius" class="sr-only">卡片圆角数值（px）</label>
+                      <input type="number" id="inputCardRadius" class="slider-num-input" min="0" max="32" step="1" value="16" inputmode="numeric" oninput="onGlassNumberInput('card_radius', this)" onchange="onGlassNumberCommit('card_radius', this)">
+                      <span class="slider-num-unit" aria-hidden="true">px</span>
+                      <span class="sr-only" id="valCardRadius">16px</span>
+                    </div>
                   </div>
-                  <input type="range" id="sliderCardRadius" class="admin-range" min="8" max="28" step="1" value="16" aria-valuetext="16px" oninput="onGlassSliderInput()">
-                  <div class="desc">默认 16 px</div>
+                  <input type="range" id="sliderCardRadius" class="admin-range" min="0" max="32" step="1" value="16" aria-valuetext="16px" oninput="onGlassSliderInput()">
+                  <div class="desc">范围 0–32 px，默认 16 px</div>
                 </div>
 
                 <div class="slider-card-item">
                   <div class="slider-label-row">
                     <label for="sliderBgZoom">背景缩放（放大 / 缩小）</label>
-                    <span class="slider-readout" id="valBgZoom">100%</span>
+                    <div class="slider-num-readout">
+                      <label for="inputBgZoom" class="sr-only">背景缩放百分比</label>
+                      <input type="number" id="inputBgZoom" class="slider-num-input" min="10" max="500" step="1" value="100" inputmode="numeric" oninput="onGlassNumberInput('bg_zoom', this)" onchange="onGlassNumberCommit('bg_zoom', this)">
+                      <span class="slider-num-unit" aria-hidden="true">%</span>
+                      <span class="sr-only" id="valBgZoom">100%</span>
+                    </div>
                   </div>
-                  <input type="range" id="sliderBgZoom" class="admin-range" min="50" max="250" step="1" value="100" aria-valuetext="100%" oninput="onGlassSliderInput()">
-                  <div class="desc">默认 100%</div>
+                  <input type="range" id="sliderBgZoom" class="admin-range" min="10" max="500" step="1" value="100" aria-valuetext="100%" oninput="onGlassSliderInput()">
+                  <div class="desc">范围 10%–500%，默认 100%</div>
                 </div>
 
                 <div class="slider-card-item">
                   <div class="slider-label-row">
                     <label for="sliderBgOffsetX">背景水平偏移</label>
-                    <span class="slider-readout" id="valBgOffsetX">0%</span>
+                    <div class="slider-num-readout">
+                      <label for="inputBgOffsetX" class="sr-only">背景水平偏移百分比</label>
+                      <input type="number" id="inputBgOffsetX" class="slider-num-input" min="-100" max="100" step="0.1" value="0" inputmode="decimal" oninput="onGlassNumberInput('bg_offset_x', this)" onchange="onGlassNumberCommit('bg_offset_x', this)">
+                      <span class="slider-num-unit" aria-hidden="true">%</span>
+                      <span class="sr-only" id="valBgOffsetX">0%</span>
+                    </div>
                   </div>
-                  <input type="range" id="sliderBgOffsetX" class="admin-range" min="-50" max="50" step="1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
-                  <div class="desc">默认 0%</div>
+                  <input type="range" id="sliderBgOffsetX" class="admin-range" min="-100" max="100" step="0.1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
+                  <div class="desc">范围 -100% 至 +100%（步进 0.1%），默认 0%</div>
                 </div>
 
                 <div class="slider-card-item">
                   <div class="slider-label-row">
                     <label for="sliderBgOffsetY">背景垂直偏移</label>
-                    <span class="slider-readout" id="valBgOffsetY">0%</span>
+                    <div class="slider-num-readout">
+                      <label for="inputBgOffsetY" class="sr-only">背景垂直偏移百分比</label>
+                      <input type="number" id="inputBgOffsetY" class="slider-num-input" min="-100" max="100" step="0.1" value="0" inputmode="decimal" oninput="onGlassNumberInput('bg_offset_y', this)" onchange="onGlassNumberCommit('bg_offset_y', this)">
+                      <span class="slider-num-unit" aria-hidden="true">%</span>
+                      <span class="sr-only" id="valBgOffsetY">0%</span>
+                    </div>
                   </div>
-                  <input type="range" id="sliderBgOffsetY" class="admin-range" min="-50" max="50" step="1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
-                  <div class="desc">默认 0%</div>
+                  <input type="range" id="sliderBgOffsetY" class="admin-range" min="-100" max="100" step="0.1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
+                  <div class="desc">范围 -100% 至 +100%（步进 0.1%），默认 0%</div>
                 </div>
 
                 <div class="slider-card-item">
@@ -1252,24 +1426,198 @@
 
                 <div class="slider-card-item">
                   <div class="slider-label-row">
-                    <label for="selBgPositionX">水平对齐</label>
+                    <label for="sliderBgFocusX">水平焦点（0%–100%）</label>
+                    <div class="slider-num-readout">
+                      <label for="inputBgFocusX" class="sr-only">桌面端水平焦点百分比</label>
+                      <input type="number" id="inputBgFocusX" class="slider-num-input" min="0" max="100" step="0.1" value="50" inputmode="decimal" oninput="onGlassNumberInput('bg_focus_x', this)" onchange="onGlassNumberCommit('bg_focus_x', this)">
+                      <span class="slider-num-unit" aria-hidden="true">%</span>
+                      <span class="sr-only" id="valBgFocusX">50%</span>
+                    </div>
                   </div>
-                  <select id="selBgPositionX" onchange="onGlassSliderInput()">
-                    <option value="center" selected>居中</option>
-                    <option value="left">靠左</option>
-                    <option value="right">靠右</option>
-                  </select>
+                  <input type="range" id="sliderBgFocusX" class="admin-range" min="0" max="100" step="0.1" value="50" aria-valuetext="50%" oninput="onGlassSliderInput()">
+                  <div class="focus-quick-row">
+                    <span class="desc">快捷点位</span>
+                    <div class="focus-quick-btns" role="group" aria-label="水平焦点快捷点位">
+                      <button type="button" class="btn ghost btn-xs" data-focus-preset="desktop-x" data-focus-val="0" onclick="setBgFocusPreset('desktop', 'x', 0)">左</button>
+                      <button type="button" class="btn ghost btn-xs is-active" data-focus-preset="desktop-x" data-focus-val="50" onclick="setBgFocusPreset('desktop', 'x', 50)">中</button>
+                      <button type="button" class="btn ghost btn-xs" data-focus-preset="desktop-x" data-focus-val="100" onclick="setBgFocusPreset('desktop', 'x', 100)">右</button>
+                    </div>
+                  </div>
                 </div>
 
                 <div class="slider-card-item">
                   <div class="slider-label-row">
-                    <label for="selBgPosition">垂直对齐</label>
+                    <label for="sliderBgFocusY">垂直焦点（0%–100%）</label>
+                    <div class="slider-num-readout">
+                      <label for="inputBgFocusY" class="sr-only">桌面端垂直焦点百分比</label>
+                      <input type="number" id="inputBgFocusY" class="slider-num-input" min="0" max="100" step="0.1" value="50" inputmode="decimal" oninput="onGlassNumberInput('bg_focus_y', this)" onchange="onGlassNumberCommit('bg_focus_y', this)">
+                      <span class="slider-num-unit" aria-hidden="true">%</span>
+                      <span class="sr-only" id="valBgFocusY">50%</span>
+                    </div>
                   </div>
-                  <select id="selBgPosition" onchange="onGlassSliderInput()">
-                    <option value="center" selected>居中</option>
-                    <option value="top">靠上</option>
-                    <option value="bottom">靠下</option>
-                  </select>
+                  <input type="range" id="sliderBgFocusY" class="admin-range" min="0" max="100" step="0.1" value="50" aria-valuetext="50%" oninput="onGlassSliderInput()">
+                  <div class="focus-quick-row">
+                    <span class="desc">快捷点位</span>
+                    <div class="focus-quick-btns" role="group" aria-label="垂直焦点快捷点位">
+                      <button type="button" class="btn ghost btn-xs" data-focus-preset="desktop-y" data-focus-val="0" onclick="setBgFocusPreset('desktop', 'y', 0)">上</button>
+                      <button type="button" class="btn ghost btn-xs is-active" data-focus-preset="desktop-y" data-focus-val="50" onclick="setBgFocusPreset('desktop', 'y', 50)">中</button>
+                      <button type="button" class="btn ghost btn-xs" data-focus-preset="desktop-y" data-focus-val="100" onclick="setBgFocusPreset('desktop', 'y', 100)">下</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card glass mb-18 bg-preview-card">
+              <div class="toolbar m-0 mb-12 flex-wrap gap-8 align-center">
+                <div>
+                  <h3 class="section-subtitle m-0">多画幅可视化取景预览与窄屏适配</h3>
+                  <div class="desc mt-4px">切换画幅预览实时裁切效果，并可在预览框内直接点击或拖动十字准星设定焦点。</div>
+                </div>
+                <span class="slider-readout ml-auto" id="bgPreviewCoordReadout">焦点 50% × 50%</span>
+              </div>
+
+              <div class="bg-preview-toolbar">
+                <div class="bg-aspect-tabs" role="group" aria-label="预览画幅切换">
+                  <button type="button" class="btn ghost btn-compact active" data-preview-aspect="desktop" aria-pressed="true" onclick="setBgPreviewAspect('desktop')">宽屏（16:9）</button>
+                  <button type="button" class="btn ghost btn-compact" data-preview-aspect="narrow" aria-pressed="false" onclick="setBgPreviewAspect('narrow')">窄窗口（4:5）</button>
+                  <button type="button" class="btn ghost btn-compact" data-preview-aspect="mobile" aria-pressed="false" onclick="setBgPreviewAspect('mobile')">手机竖屏（9:19.5）</button>
+                </div>
+                <span class="pill pill-gold" id="bgPreviewTargetBadge">当前编辑：桌面端焦点</span>
+              </div>
+
+              <div class="bg-preview-stage">
+                <div class="bg-preview-frame" id="bgPreviewCanvas" data-aspect="desktop" tabindex="0" role="application" aria-label="背景取景预览画布，点击或拖动可设置焦点坐标，支持方向键微调">
+                  <div class="bg-preview-bg" id="bgPreviewBgLayer" aria-hidden="true"></div>
+                  <div class="bg-preview-veil" id="bgPreviewVeilLayer" aria-hidden="true"></div>
+                  <div class="bg-preview-guides" aria-hidden="true"></div>
+                  <div class="bg-preview-mock-ui" aria-hidden="true">
+                    <div class="bg-preview-mock-bar"></div>
+                    <div class="bg-preview-mock-cards">
+                      <div class="bg-preview-mock-card"></div>
+                      <div class="bg-preview-mock-card"></div>
+                    </div>
+                  </div>
+                  <div class="bg-preview-crosshair" id="bgPreviewCrosshair" aria-hidden="true">
+                    <span class="bg-preview-crosshair-dot"></span>
+                  </div>
+                </div>
+              </div>
+              <div class="desc bg-preview-tip" id="bgPreviewHint">在宽屏（16:9）画幅拖动十字准星将实时更新桌面端水平与垂直焦点。</div>
+
+              <div class="divider"></div>
+
+              <div class="mobile-bg-section">
+                <div class="mobile-bg-head">
+                  <div class="min-w-0">
+                    <div class="field bool m-0">
+                      <div class="min-w-0">
+                        <label for="chkMobileBgCustom" class="mobile-bg-title">窄屏 / 移动端独立背景适配</label>
+                        <div class="desc mt-4px">在视口宽度 ≤ 650px 或高宽比 ≥ 1:1（竖屏/窄窗口）时生效。未开启时，窄屏下在铺满（cover）模式也会直接沿用桌面端精准百分比焦点。</div>
+                      </div>
+                      <label class="toggle"><input type="checkbox" id="chkMobileBgCustom" onchange="onGlassSliderInput()"><span class="track"></span></label>
+                    </div>
+                  </div>
+                  <div class="mobile-bg-head-actions">
+                    <button type="button" class="btn ghost btn-compact" id="btnCopyDesktopToMobileBg" onclick="copyDesktopBgToMobile()">从桌面端同步参数</button>
+                  </div>
+                </div>
+
+                <div class="slider-field-grid mobile-bg-controls is-inactive" id="mobileBgControlsWrap">
+                  <div class="slider-card-item">
+                    <div class="slider-label-row">
+                      <label for="selectMobileBgSize">窄屏填充模式</label>
+                    </div>
+                    <select id="selectMobileBgSize" onchange="onGlassSliderInput()">
+                      <option value="cover" selected>铺满 (cover)</option>
+                      <option value="contain">完整显示 (contain)</option>
+                    </select>
+                    <div class="desc">推荐铺满，配合焦点不留黑边</div>
+                  </div>
+
+                  <div class="slider-card-item">
+                    <div class="slider-label-row">
+                      <label for="sliderMobileBgFocusX">窄屏水平焦点（0%–100%）</label>
+                      <div class="slider-num-readout">
+                        <label for="inputMobileBgFocusX" class="sr-only">窄屏水平焦点百分比</label>
+                        <input type="number" id="inputMobileBgFocusX" class="slider-num-input" min="0" max="100" step="0.1" value="50" inputmode="decimal" oninput="onGlassNumberInput('mobile_bg_focus_x', this)" onchange="onGlassNumberCommit('mobile_bg_focus_x', this)">
+                        <span class="slider-num-unit" aria-hidden="true">%</span>
+                        <span class="sr-only" id="valMobileBgFocusX">50%</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sliderMobileBgFocusX" class="admin-range" min="0" max="100" step="0.1" value="50" aria-valuetext="50%" oninput="onGlassSliderInput()">
+                    <div class="focus-quick-row">
+                      <span class="desc">快捷点位</span>
+                      <div class="focus-quick-btns" role="group" aria-label="窄屏水平焦点快捷点位">
+                        <button type="button" class="btn ghost btn-xs" data-focus-preset="mobile-x" data-focus-val="0" onclick="setBgFocusPreset('mobile', 'x', 0)">左</button>
+                        <button type="button" class="btn ghost btn-xs is-active" data-focus-preset="mobile-x" data-focus-val="50" onclick="setBgFocusPreset('mobile', 'x', 50)">中</button>
+                        <button type="button" class="btn ghost btn-xs" data-focus-preset="mobile-x" data-focus-val="100" onclick="setBgFocusPreset('mobile', 'x', 100)">右</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="slider-card-item">
+                    <div class="slider-label-row">
+                      <label for="sliderMobileBgFocusY">窄屏垂直焦点（0%–100%）</label>
+                      <div class="slider-num-readout">
+                        <label for="inputMobileBgFocusY" class="sr-only">窄屏垂直焦点百分比</label>
+                        <input type="number" id="inputMobileBgFocusY" class="slider-num-input" min="0" max="100" step="0.1" value="50" inputmode="decimal" oninput="onGlassNumberInput('mobile_bg_focus_y', this)" onchange="onGlassNumberCommit('mobile_bg_focus_y', this)">
+                        <span class="slider-num-unit" aria-hidden="true">%</span>
+                        <span class="sr-only" id="valMobileBgFocusY">50%</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sliderMobileBgFocusY" class="admin-range" min="0" max="100" step="0.1" value="50" aria-valuetext="50%" oninput="onGlassSliderInput()">
+                    <div class="focus-quick-row">
+                      <span class="desc">快捷点位</span>
+                      <div class="focus-quick-btns" role="group" aria-label="窄屏垂直焦点快捷点位">
+                        <button type="button" class="btn ghost btn-xs" data-focus-preset="mobile-y" data-focus-val="0" onclick="setBgFocusPreset('mobile', 'y', 0)">上</button>
+                        <button type="button" class="btn ghost btn-xs is-active" data-focus-preset="mobile-y" data-focus-val="50" onclick="setBgFocusPreset('mobile', 'y', 50)">中</button>
+                        <button type="button" class="btn ghost btn-xs" data-focus-preset="mobile-y" data-focus-val="100" onclick="setBgFocusPreset('mobile', 'y', 100)">下</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="slider-card-item">
+                    <div class="slider-label-row">
+                      <label for="sliderMobileBgZoom">窄屏背景缩放</label>
+                      <div class="slider-num-readout">
+                        <label for="inputMobileBgZoom" class="sr-only">窄屏背景缩放百分比</label>
+                        <input type="number" id="inputMobileBgZoom" class="slider-num-input" min="10" max="500" step="1" value="100" inputmode="numeric" oninput="onGlassNumberInput('mobile_bg_zoom', this)" onchange="onGlassNumberCommit('mobile_bg_zoom', this)">
+                        <span class="slider-num-unit" aria-hidden="true">%</span>
+                        <span class="sr-only" id="valMobileBgZoom">100%</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sliderMobileBgZoom" class="admin-range" min="10" max="500" step="1" value="100" aria-valuetext="100%" oninput="onGlassSliderInput()">
+                    <div class="desc">范围 10%–500%，默认 100%</div>
+                  </div>
+
+                  <div class="slider-card-item">
+                    <div class="slider-label-row">
+                      <label for="sliderMobileBgOffsetX">窄屏水平偏移</label>
+                      <div class="slider-num-readout">
+                        <label for="inputMobileBgOffsetX" class="sr-only">窄屏水平偏移百分比</label>
+                        <input type="number" id="inputMobileBgOffsetX" class="slider-num-input" min="-100" max="100" step="0.1" value="0" inputmode="decimal" oninput="onGlassNumberInput('mobile_bg_offset_x', this)" onchange="onGlassNumberCommit('mobile_bg_offset_x', this)">
+                        <span class="slider-num-unit" aria-hidden="true">%</span>
+                        <span class="sr-only" id="valMobileBgOffsetX">0%</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sliderMobileBgOffsetX" class="admin-range" min="-100" max="100" step="0.1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
+                    <div class="desc">微调范围 -100% 至 +100%（步进 0.1%）</div>
+                  </div>
+
+                  <div class="slider-card-item">
+                    <div class="slider-label-row">
+                      <label for="sliderMobileBgOffsetY">窄屏垂直偏移</label>
+                      <div class="slider-num-readout">
+                        <label for="inputMobileBgOffsetY" class="sr-only">窄屏垂直偏移百分比</label>
+                        <input type="number" id="inputMobileBgOffsetY" class="slider-num-input" min="-100" max="100" step="0.1" value="0" inputmode="decimal" oninput="onGlassNumberInput('mobile_bg_offset_y', this)" onchange="onGlassNumberCommit('mobile_bg_offset_y', this)">
+                        <span class="slider-num-unit" aria-hidden="true">%</span>
+                        <span class="sr-only" id="valMobileBgOffsetY">0%</span>
+                      </div>
+                    </div>
+                    <input type="range" id="sliderMobileBgOffsetY" class="admin-range" min="-100" max="100" step="0.1" value="0" aria-valuetext="0%" oninput="onGlassSliderInput()">
+                    <div class="desc">微调范围 -100% 至 +100%（步进 0.1%）</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1355,6 +1703,43 @@
           </div>
 
           <div id="systemTabSecurity" class="models-tab-panel hidden">
+            <form id="systemTimezoneForm" class="card glass mb-18" onsubmit="event.preventDefault(); saveSystemTimezone();">
+              <h3 class="section-subtitle">系统时区</h3>
+              <p class="desc mb-12">统一控制运行日志按日轮转、统计日边界、订阅定时拉取、管理后台及公开页的时间展示，保存后立即生效。</p>
+              <div class="grid grid-2 mb-12">
+                <div class="field m-0">
+                  <label for="sysTimezonePreset">常用时区预设</label>
+                  <select id="sysTimezonePreset">
+                    <option value="Asia/Shanghai">中国标准时间（Asia/Shanghai · UTC+8）</option>
+                    <option value="Asia/Hong_Kong">香港（Asia/Hong_Kong · UTC+8）</option>
+                    <option value="Asia/Taipei">台北（Asia/Taipei · UTC+8）</option>
+                    <option value="Asia/Singapore">新加坡（Asia/Singapore · UTC+8）</option>
+                    <option value="Asia/Tokyo">东京（Asia/Tokyo · UTC+9）</option>
+                    <option value="UTC">协调世界时（UTC · UTC+0）</option>
+                    <option value="Europe/London">伦敦（Europe/London · UTC+0/+1）</option>
+                    <option value="America/New_York">纽约（America/New_York · UTC-5/-4）</option>
+                    <option value="America/Los_Angeles">洛杉矶（America/Los_Angeles · UTC-8/-7）</option>
+                    <option value="__custom__">自定义 IANA 时区…</option>
+                  </select>
+                </div>
+                <div class="field m-0 hidden" id="sysTimezoneCustomWrap">
+                  <label for="sysTimezoneCustom">自定义 IANA 时区名</label>
+                  <input id="sysTimezoneCustom" type="text" class="font-mono" autocomplete="off" spellcheck="false" placeholder="例如 Asia/Seoul、Europe/Berlin、Asia/Kolkata">
+                </div>
+              </div>
+              <div class="endpoint-box">
+                <div class="desc">所选时区当前时间预览：</div>
+                <div class="endpoint-row">
+                  <code id="sysTimezonePreviewTime" class="font-mono">-</code>
+                  <span id="sysTimezonePreviewOffset" class="pill pill-dim font-mono">UTC+8</span>
+                </div>
+              </div>
+              <div id="sysTimezoneError" class="err mt-8" role="alert" aria-live="polite"></div>
+              <div class="actions mt-12">
+                <button type="submit" class="btn" id="btnSaveSystemTimezone">保存时区</button>
+              </div>
+            </form>
+
             <form id="adminPathForm" class="card glass" onsubmit="event.preventDefault(); saveAdminPath();">
               <h3 class="section-subtitle">后台访问路径</h3>
               <p class="desc mb-12">由 16 位英文字母或数字组成。保存后自动跳转至新地址。</p>
@@ -1482,6 +1867,41 @@
     </div>
   </dialog>
 
+  <dialog id="quickBlockIPDialog" class="admin-dialog glass" aria-labelledby="quickBlockIPTitle">
+    <form id="quickBlockIPForm" onsubmit="event.preventDefault(); submitQuickBlockIPModal();">
+      <h1 id="quickBlockIPTitle" class="dialog-title">快捷拉黑来源 IP</h1>
+      <p class="dialog-desc">拉黑后将立即拦截该 IP 对公开页面与代理 API 的访问，并联动掐断其在途请求；管理后台路径自动豁免防自锁。</p>
+      <div class="field">
+        <label for="quickBlockIPTarget">目标 IP / CIDR</label>
+        <input id="quickBlockIPTarget" type="text" class="font-mono" autocomplete="off" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label for="quickBlockIPTtlSelect">拉黑时长</label>
+        <select id="quickBlockIPTtlSelect" onchange="onQuickBlockTtlSelectChange()">
+          <option value="0">永久</option>
+          <option value="3600">1 小时</option>
+          <option value="86400" selected>24 小时</option>
+          <option value="604800">7 天</option>
+          <option value="2592000">30 天</option>
+          <option value="custom">自定义小时数</option>
+        </select>
+        <div id="quickBlockIPCustomHoursWrap" class="mt-8 hidden">
+          <label for="quickBlockIPCustomHours" class="sr-only">自定义有效小时数</label>
+          <input id="quickBlockIPCustomHours" type="number" min="0.5" max="87600" step="0.5" placeholder="输入小时数，如 12">
+        </div>
+      </div>
+      <div class="field m-0">
+        <label for="quickBlockIPNote">备注（选填）</label>
+        <input id="quickBlockIPNote" type="text" maxlength="500" autocomplete="off" placeholder="输入拉黑原因或备注…">
+      </div>
+      <div id="quickBlockIPError" class="err mt-8" role="alert"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" onclick="closeQuickBlockIPModal()">取消</button>
+        <button type="submit" class="btn danger" id="quickBlockIPSubmitBtn">确认拉黑</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="utils.js"></script>
   <script src="api.js"></script>
   <script src="page-overview.js"></script>
@@ -1498,6 +1918,9 @@
   <script src="page-appearance-ui.js"></script>
   <script src="page-logs.js"></script>
   <script src="page-httplog.js"></script>
+  <script src="page-ipblock.js"></script>
+  <script src="page-gateway-blocks.js"></script>
+  <script src="page-trace.js"></script>
   <script src="page-diagnostics.js"></script>
   <script src="page-system.js"></script>
   <script src="admin.js"></script>

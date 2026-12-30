@@ -44,8 +44,9 @@ test('policy validates multi daily_times and delete threshold before saving, res
  await h.ctx.resetSubscriptionProbeCounts();assert.equal(h.resets(),1);assert.equal(h.reloads(),1);
 });
 test('pool page exposes all automation controls and still reuses the existing batch progress',()=>{
- const html=fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/admin.html'),'utf8');for(const id of ['subscriptionRows','subAutoRefresh','subDailyTimesList','subDailyTimeInput','btnAddSubDailyTime','subEnableAndTest','probeDeleteThreshold','probeDeleteMode'])assert.ok(html.includes('id="'+id+'"'));
- assert.ok(html.includes('每日拉取时间点（UTC+8，可添加多个）'));
+ const html=fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/admin.html'),'utf8');for(const id of ['subscriptionRows','subAutoRefresh','subDailyTimesList','subDailyTimeInput','btnAddSubDailyTime','subEnableAndTest','probeDeleteThreshold','probeDeleteMode','subTimezoneHint'])assert.ok(html.includes('id="'+id+'"'));
+ assert.ok(html.includes('每日拉取时间点（按当前系统时区执行，可添加多个）'));
+ assert.ok(!html.includes('每日拉取时间点（UTC+8，可添加多个）'));
  assert.ok(html.includes('id="subAutoRefresh" type="checkbox" checked'));
  assert.ok(html.includes('id="subDailyTimeInput" type="time" value="16:30"'));
  assert.ok(html.includes('id="probeDeleteThreshold" type="number" min="0" value="3"'));
@@ -66,4 +67,41 @@ test('subscription policy defaults to auto_refresh enabled, 16:30 daily time fal
  assert.deepEqual(Array.from(ctx.getSubscriptionDailyTimes()),['16:30']);
  assert.equal(get('subDailyTimeInput').value,'16:30');
  assert.equal(get('probeDeleteThreshold').value,3);
+});
+
+test('subscriptions page formats timestamps and timezone hint using configured app timezone while preserving [data-app-tz-summary] anchor for hot refresh',async()=>{
+ const summarySpan={textContent:'Asia/Shanghai · UTC+8'};
+ const nodes=new Map(),get=id=>{
+  if(!nodes.has(id)){
+   const el={value:'',checked:false,innerHTML:'',textContent:'',className:'',addEventListener(){}};
+   if(id==='subTimezoneHint'){
+    el.querySelector=sel=>(sel==='[data-app-tz-summary]'?summarySpan:null);
+   }
+   nodes.set(id,el);
+  }
+  return nodes.get(id);
+ };
+ const ts=Math.floor(Date.UTC(2026,6,15,12,0,0)/1000);
+ const ctx=vm.createContext({
+  document:{
+   getElementById:get,
+   querySelector:()=>null,
+   querySelectorAll:sel=>(sel==='[data-app-tz-summary]'?[summarySpan]:[])
+  },
+  window:{},
+  API:{subscriptions:{list:async()=>({sources:[{id:1,name:'src-1',url:'https://example.test/s',enabled:true,last_success:ts,node_count:1}],settings:{timezone:'America/New_York',timezone_label:'UTC-4'},next_fetch:{1:ts+3600}})},settings:{put:async()=>{}}},
+  toast(){},showConfirm:(_,fn)=>fn(),loadNodes:async()=>{},startTestProgressPolling(){}
+ });
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/utils.js'),'utf8'),ctx);
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../internal/infra/admin/assets/page-subscriptions.js'),'utf8'),ctx);
+ await ctx.loadSubscriptions();
+ assert.equal(ctx.getAppTimezone(),'America/New_York');
+ assert.ok(get('subscriptionRows').innerHTML.includes('2026-07-15 08:00:00'));
+ assert.ok(get('subscriptionRows').innerHTML.includes('2026-07-15 09:00:00'));
+ assert.equal(summarySpan.textContent,'America/New_York · UTC-4');
+ assert.equal(get('subTimezoneHint').textContent,'','must update [data-app-tz-summary] child without clobbering parent DOM');
+
+ // Subsequent hot timezone switch still refreshes preserved [data-app-tz-summary] anchor
+ ctx.setAppTimezone('Asia/Tokyo');
+ assert.equal(summarySpan.textContent,'Asia/Tokyo · UTC+9');
 });

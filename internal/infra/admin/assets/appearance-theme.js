@@ -113,6 +113,120 @@ function applySpecifiedThemeColor(colorStr) {
   return true;
 }
 
+const GPP_MOBILE_BG_MEDIA = '@media (max-width: 650px), (max-aspect-ratio: 1/1)';
+const GPP_MOBILE_BG_STYLE_ID = 'gppMobileBgOverride';
+
+function legacyBgPosXToFocus(posX, fallback = 50) {
+  if (posX === 'left') return 0;
+  if (posX === 'right') return 100;
+  if (posX === 'center') return 50;
+  return fallback;
+}
+
+function legacyBgPosYToFocus(posY, fallback = 50) {
+  if (posY === 'top') return 0;
+  if (posY === 'bottom') return 100;
+  if (posY === 'center') return 50;
+  return fallback;
+}
+
+function bgFocusToLegacyPosX(focusX) {
+  if (focusX <= 25) return 'left';
+  if (focusX >= 75) return 'right';
+  return 'center';
+}
+
+function bgFocusToLegacyPosY(focusY) {
+  if (focusY <= 25) return 'top';
+  if (focusY >= 75) return 'bottom';
+  return 'center';
+}
+
+function clampThemeInt(raw, min, max, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.round(Math.min(max, Math.max(min, num)));
+}
+
+function clampThemeFloat(raw, min, max, fallback, decimals = 1) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  const clamped = Math.min(max, Math.max(min, num));
+  const factor = Math.pow(10, decimals);
+  const rounded = Math.round(clamped * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function resolveBgFocusAxis(rawFocus, rawLegacyPos, legacyMapper, fallback) {
+  if (rawFocus !== undefined && rawFocus !== null && rawFocus !== '') {
+    const num = Number(rawFocus);
+    if (Number.isFinite(num)) {
+      return { value: clampThemeFloat(num, 0, 100, fallback, 1), explicit: true };
+    }
+  }
+  const mapped = legacyMapper(rawLegacyPos, null);
+  if (mapped !== null) {
+    return { value: clampThemeFloat(mapped, 0, 100, fallback, 1), explicit: true };
+  }
+  return { value: clampThemeFloat(fallback, 0, 100, 50, 1), explicit: false };
+}
+
+function buildMobileBgOverrideCSS(appearance, desktopFallback) {
+  if (!appearance || typeof appearance !== 'object' || appearance.mobile_bg_custom !== true) {
+    return '';
+  }
+  const desk = desktopFallback && typeof desktopFallback === 'object' ? desktopFallback : {};
+  const deskFocusX = clampThemeFloat(desk.focusX, 0, 100, 50, 1);
+  const deskFocusY = clampThemeFloat(desk.focusY, 0, 100, 50, 1);
+  const deskBlur = Number.isFinite(Number(desk.bgBlur)) ? Number(desk.bgBlur) : 0;
+
+  const mobSize = appearance.mobile_bg_size === 'contain' ? 'contain' : 'cover';
+  const mobFocusX = clampThemeFloat(appearance.mobile_bg_focus_x, 0, 100, deskFocusX, 1);
+  const mobFocusY = clampThemeFloat(appearance.mobile_bg_focus_y, 0, 100, deskFocusY, 1);
+  const mobZoom = clampThemeInt(appearance.mobile_bg_zoom, 10, 500, 100);
+  const mobOffsetX = clampThemeFloat(appearance.mobile_bg_offset_x, -100, 100, 0, 1);
+  const mobOffsetY = clampThemeFloat(appearance.mobile_bg_offset_y, -100, 100, 0, 1);
+  const mobScale = ((mobZoom / 100) * (deskBlur > 0 ? 1.03 : 1)).toFixed(4);
+
+  const decls = [
+    `--bg-size:${mobSize}`,
+    `--bg-pos-x:${mobFocusX}%`,
+    `--bg-pos-y:${mobFocusY}%`,
+    `--bg-pos:${mobFocusX}% ${mobFocusY}%`,
+    `--bg-zoom:${(mobZoom / 100).toFixed(2)}`,
+    `--bg-scale:${mobScale}`,
+    `--bg-offset-x:${mobOffsetX}%`,
+    `--bg-offset-y:${mobOffsetY}%`,
+  ].join(';');
+  // 同时作用于 :root 与 .bg，避免行内 :root 变量压制媒体查询，同时保持 0 !important。
+  return `${GPP_MOBILE_BG_MEDIA}{:root{${decls}}.bg{${decls}}}`;
+}
+
+function syncMobileBgOverrideStyle(appearance, desktopFallback) {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return '';
+  const hasCustomFlag = appearance && typeof appearance === 'object' && typeof appearance.mobile_bg_custom === 'boolean';
+  let styleEl = document.getElementById(GPP_MOBILE_BG_STYLE_ID);
+  if (!hasCustomFlag || appearance.mobile_bg_custom !== true) {
+    if (styleEl) styleEl.textContent = '';
+    return '';
+  }
+  const cssText = buildMobileBgOverrideCSS(appearance, desktopFallback);
+  if (!styleEl && typeof document.createElement === 'function') {
+    styleEl = document.createElement('style');
+    styleEl.id = GPP_MOBILE_BG_STYLE_ID;
+    const host = document.head || document.documentElement || document.body;
+    if (host && typeof host.appendChild === 'function') {
+      host.appendChild(styleEl);
+    }
+  }
+  if (styleEl) {
+    styleEl.textContent = cssText;
+  }
+  return cssText;
+}
+
 function applySharedAppearanceVars(style, appearance) {
   if (!style || typeof style.setProperty !== 'function' || !appearance || typeof appearance !== 'object') return;
   const pickNumOrDefault = (raw, fallback) => {
@@ -126,6 +240,12 @@ function applySharedAppearanceVars(style, appearance) {
     if (!Number.isFinite(num)) return;
     const clamped = Math.min(max, Math.max(min, num));
     setter(clamped);
+  };
+  const setClampedFloat = (raw, min, max, decimals, setter) => {
+    if (raw === undefined || raw === null || raw === '') return;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return;
+    setter(clampThemeFloat(num, min, max, min, decimals));
   };
   setClampedNum(pickNumOrDefault(appearance.veil_opacity, 67), 0, 90, v => {
     style.setProperty('--veil-alpha', String(Math.round(v * 100) / 10000));
@@ -145,7 +265,7 @@ function applySharedAppearanceVars(style, appearance) {
   const hasBgBlur = appearance.bg_blur !== undefined && appearance.bg_blur !== null && appearance.bg_blur !== '' && Number.isFinite(Number(appearance.bg_blur));
   const hasBgZoom = appearance.bg_zoom !== undefined && appearance.bg_zoom !== null && appearance.bg_zoom !== '' && Number.isFinite(Number(appearance.bg_zoom));
   const effBgBlur = hasBgBlur ? Math.round(Math.min(24, Math.max(0, Number(appearance.bg_blur)))) : 0;
-  const effBgZoom = hasBgZoom ? Math.round(Math.min(250, Math.max(50, Number(appearance.bg_zoom)))) : 100;
+  const effBgZoom = hasBgZoom ? Math.round(Math.min(500, Math.max(10, Number(appearance.bg_zoom)))) : 100;
   if (hasBgBlur) {
     style.setProperty('--bg-blur', effBgBlur + 'px');
   }
@@ -155,33 +275,34 @@ function applySharedAppearanceVars(style, appearance) {
   if (hasBgBlur || hasBgZoom) {
     style.setProperty('--bg-scale', ((effBgZoom / 100) * (effBgBlur > 0 ? 1.03 : 1)).toFixed(4));
   }
-  setClampedNum(appearance.bg_offset_x, -50, 50, v => {
-    style.setProperty('--bg-offset-x', Math.round(v) + '%');
+  setClampedFloat(appearance.bg_offset_x, -100, 100, 1, v => {
+    style.setProperty('--bg-offset-x', v + '%');
   });
-  setClampedNum(appearance.bg_offset_y, -50, 50, v => {
-    style.setProperty('--bg-offset-y', Math.round(v) + '%');
+  setClampedFloat(appearance.bg_offset_y, -100, 100, 1, v => {
+    style.setProperty('--bg-offset-y', v + '%');
   });
-  setClampedNum(pickNumOrDefault(appearance.card_radius, 16), 8, 28, v => {
+  setClampedNum(pickNumOrDefault(appearance.card_radius, 16), 0, 32, v => {
     style.setProperty('--radius', Math.round(v) + 'px');
   });
   if (appearance.bg_size === 'cover' || appearance.bg_size === 'contain') {
     style.setProperty('--bg-size', appearance.bg_size);
   }
-  const validPosX = (appearance.bg_position_x === 'left' || appearance.bg_position_x === 'center' || appearance.bg_position_x === 'right')
-    ? appearance.bg_position_x
-    : null;
-  const validPosY = (appearance.bg_position === 'top' || appearance.bg_position === 'center' || appearance.bg_position === 'bottom')
-    ? appearance.bg_position
-    : null;
-  if (validPosX) {
-    style.setProperty('--bg-pos-x', validPosX);
+  const focusXInfo = resolveBgFocusAxis(appearance.bg_focus_x, appearance.bg_position_x, legacyBgPosXToFocus, 50);
+  const focusYInfo = resolveBgFocusAxis(appearance.bg_focus_y, appearance.bg_position, legacyBgPosYToFocus, 50);
+  if (focusXInfo.explicit) {
+    style.setProperty('--bg-pos-x', focusXInfo.value + '%');
   }
-  if (validPosY) {
-    style.setProperty('--bg-pos-y', validPosY);
+  if (focusYInfo.explicit) {
+    style.setProperty('--bg-pos-y', focusYInfo.value + '%');
   }
-  if (validPosX || validPosY) {
-    style.setProperty('--bg-pos', (validPosX || 'center') + ' ' + (validPosY || 'center'));
+  if (focusXInfo.explicit || focusYInfo.explicit) {
+    style.setProperty('--bg-pos', focusXInfo.value + '% ' + focusYInfo.value + '%');
   }
+  syncMobileBgOverrideStyle(appearance, {
+    focusX: focusXInfo.value,
+    focusY: focusYInfo.value,
+    bgBlur: effBgBlur,
+  });
 }
 
 function applyThemeColorFromBg(bgValue) {

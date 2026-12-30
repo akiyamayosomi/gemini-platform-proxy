@@ -5,9 +5,9 @@
 }
 .bg {
   z-index: -2;
-  background: var(--bg-img) var(--bg-pos-x, center) var(--bg-pos-y, center) / var(--bg-size, cover) no-repeat;
+  background: var(--bg-img) var(--bg-pos-x, 50%) var(--bg-pos-y, 50%) / var(--bg-size, cover) no-repeat;
   filter: brightness(var(--bg-brightness, 1)) saturate(var(--bg-saturate, 1)) blur(var(--bg-blur, 0px));
-  transform-origin: var(--bg-pos-x, center) var(--bg-pos-y, center);
+  transform-origin: var(--bg-pos-x, 50%) var(--bg-pos-y, 50%);
   transform: translate3d(var(--bg-offset-x, 0%), var(--bg-offset-y, 0%), 0) scale(var(--bg-scale, 1));
   transition: filter .2s var(--ease), transform .2s var(--ease);
 }

@@ -314,18 +314,18 @@ async function main() {
         assert.notEqual(paletteState.textCustom.toLowerCase(), '#ff2255', 'custom theme color must NOT tint body font color');
         await evaluate(`closeColorPalette()`);
 
-        // Verify 2D wallpaper alignment (bg_position_x + bg_position)
+        // Verify 2D wallpaper focus (bg_focus_x + bg_focus_y)
         const posState = await evaluate(`(() => {
-          const sx = document.getElementById('selBgPositionX');
-          const sy = document.getElementById('selBgPosition');
+          const sx = document.getElementById('sliderBgFocusX');
+          const sy = document.getElementById('sliderBgFocusY');
           const sz = document.getElementById('sliderBgZoom');
           const ox = document.getElementById('sliderBgOffsetX');
           const oy = document.getElementById('sliderBgOffsetY');
           const cr = document.getElementById('sliderCardRadius');
-          sx.value = 'left';
-          sx.dispatchEvent(new Event('change', { bubbles: true }));
-          sy.value = 'top';
-          sy.dispatchEvent(new Event('change', { bubbles: true }));
+          sx.value = '15';
+          sx.dispatchEvent(new Event('input', { bubbles: true }));
+          sy.value = '25';
+          sy.dispatchEvent(new Event('input', { bubbles: true }));
           sz.value = '135';
           sz.dispatchEvent(new Event('input', { bubbles: true }));
           ox.value = '12';
@@ -344,8 +344,8 @@ async function main() {
             subRadius,
           };
         })()`);
-        assert.equal(posState.posX, 'left');
-        assert.equal(posState.posY, 'top');
+        assert.equal(posState.posX, '15%');
+        assert.equal(posState.posY, '25%');
         assert.equal(posState.zoom, '1.35');
         assert.equal(posState.offX, '12%');
         assert.equal(posState.offY, '-8%');
