@@ -38,6 +38,13 @@ type GeminiRequest struct {
 	ForcedToolMode     string                     `json:"-"`
 	Continuation       bool                       `json:"-"`
 	ToolAudit          *ToolTransportAudit        `json:"-"`
+
+	// URLThinkingLevel 保存 URL 路径显式指定的思考等级（最高优先级）。
+	URLThinkingLevel string `json:"-"`
+	// SkipDefaultThinking 标记思考强度已按 remove 策略移除，Enhance 不得再填回默认思考强度。
+	SkipDefaultThinking bool `json:"-"`
+	// ThinkingValidationErr 保存按策略判定出的不支持思考强度错误，供 Validate 统一返回 400。
+	ThinkingValidationErr string `json:"-"`
 }
 
 // Content 是一个对话回合（user / model / function）。

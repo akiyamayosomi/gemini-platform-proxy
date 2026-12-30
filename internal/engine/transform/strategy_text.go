@@ -18,47 +18,20 @@ func (s *TextStrategy) Family() ModelFamily { return FamilyText }
 // FamilyStreamMode 文本家族支持真流式。
 func (s *TextStrategy) FamilyStreamMode() StreamMode { return StreamModeTrue }
 
-// Enhance 注入 thinkingConfig 默认档位：
-//   - 客户端显式传入的 thinkingConfig 优先（经过 NormalizeThinkingConfig 大写规范化与机制折算，不被覆盖）；
-//   - 否则按 (DefaultThinkingLevel, model) 解析注入控制台默认值（自动→-1 预算 / 档位→level 或 budget）。
+// Enhance 按统一策略处理缓存剥离、thinkingConfig 默认档位、不支持思考强度处理与强制返回思考。
 func (s *TextStrategy) Enhance(req *GeminiRequest, cfg config.ConfigProvider) {
-	gc := req.GenerationConfig
-	if gc == nil {
-		gc = &GenerationConfig{}
-		req.GenerationConfig = gc
+	if req == nil || req.Unadjusted {
+		return
 	}
-	defaultLevel := ""
-	if cfg != nil {
-		defaultLevel = cfg.DefaultThinkingLevel()
+	if config.RequestPolicyFrom(cfg).StripExplicitCache {
+		req.CachedContent = ""
 	}
-	gc.ThinkingConfig = fillDefaultThinkingStrength(gc.ThinkingConfig, defaultLevel, s.model)
-	if cfg != nil && cfg.ForceReturnThoughts() && req.FromOpenAI && !req.Unadjusted {
-		if capInfo, ok := thinkingCapabilityFor(s.model); ok && capInfo.mechanism != ThinkingUnsupported {
-			disabled := false
-			if gc.ThinkingConfig != nil {
-				lvl := strings.ToUpper(strings.TrimSpace(gc.ThinkingConfig.ThinkingLevel))
-				if lvl == "OFF" || lvl == "NONE" || (gc.ThinkingConfig.ThinkingBudget != nil && *gc.ThinkingConfig.ThinkingBudget == 0) {
-					disabled = true
-				}
-			}
-			if !disabled {
-				if gc.ThinkingConfig == nil {
-					gc.ThinkingConfig = &ThinkingConfig{}
-				} else {
-					cp := *gc.ThinkingConfig
-					gc.ThinkingConfig = &cp
-				}
-				tr := true
-				gc.ThinkingConfig.IncludeThoughts = &tr
-			}
-		}
-	}
+	ApplyThinkingPolicy(req, s.model, cfg)
 }
 
 // Validate 结合 TextModelSpec 进行强约束拦截：
-//   - 若模型属于 ThinkingUnsupported 且客户端显式传入 thinkingConfig 时抛出 400 Invalid Argument；
-//   - 若模型属于 ThinkingLevel 机制，校验档位是否在 Spec 准许列表（如 HIGH/MEDIUM/LOW/MINIMAL）；
-//   - 校验工具透传约束。
+//   - 若策略校验已产生思考强度错误，或模型不支持当前 thinkingConfig / 档位不在 AllowedLevels（含 XHIGH），返回 400 错误；
+//   - 校验工具透传与显式缓存约束。
 func (s *TextStrategy) Validate(req *GeminiRequest) error {
 	if req == nil {
 		return nil
@@ -82,16 +55,12 @@ func (s *TextStrategy) Validate(req *GeminiRequest) error {
 		return fmt.Errorf("%s does not support explicit cachedContent", name)
 	}
 
-	if req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil && !isXHighThinking(req.GenerationConfig.ThinkingConfig) {
-		tc := req.GenerationConfig.ThinkingConfig
-		if spec.Mechanism == ThinkingUnsupported {
-			return fmt.Errorf("thinkingConfig is not supported for model %s", s.model)
-		}
-		if spec.Mechanism == ThinkingLevel && tc.ThinkingLevel != "" {
-			level := strings.ToUpper(strings.TrimSpace(tc.ThinkingLevel))
-			if len(spec.AllowedLevels) > 0 && !spec.AllowedLevels[level] {
-				return fmt.Errorf("invalid thinking level %s for model %s", level, s.model)
-			}
+	if req.ThinkingValidationErr != "" {
+		return fmt.Errorf("%s", req.ThinkingValidationErr)
+	}
+	if req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
+		if _, errMsg := checkThinkingStrengthSupport(req.GenerationConfig.ThinkingConfig, s.model); errMsg != "" {
+			return fmt.Errorf("%s", errMsg)
 		}
 	}
 
@@ -120,9 +89,30 @@ func applyTextSamplingParams(gc *GenerationConfig, spec TextModelSpec, cfg confi
 		gc = &gcCopy
 	}
 
+	policy := config.RequestPolicyFrom(cfg)
+
 	if (cfg != nil && cfg.ForceMaxOutputTokens()) || gc.MaxOutputTokens == nil {
 		maxVal := spec.MaxOutputTokens
 		gc.MaxOutputTokens = &maxVal
+	}
+
+	if policy.IgnoreClientSamplingParams {
+		if spec.AllowTemperature && spec.DefaultTemperature != nil {
+			t := *spec.DefaultTemperature
+			gc.Temperature = &t
+		} else {
+			gc.Temperature = nil
+		}
+		if spec.AllowTopP && spec.DefaultTopP != nil {
+			p := *spec.DefaultTopP
+			gc.TopP = &p
+		} else {
+			gc.TopP = nil
+		}
+		gc.TopK = nil
+		gc.FrequencyPenalty = nil
+		gc.PresencePenalty = nil
+		return gc
 	}
 
 	if !spec.AllowTemperature {
@@ -267,10 +257,11 @@ func (s *TextStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg co
 	}
 
 	spec := TextSpecFor(model)
+	policy := config.RequestPolicyFrom(cfg)
 	var forcedSettings config.ForcedToolSettings
 
 	contents := sanitizeContentRolesTyped(req.Contents)
-	if spec.ConvertTrailingPrefill {
+	if spec.ConvertTrailingPrefill || policy.ForceConvertTrailingPrefill {
 		contents = convertArgonPrefill(contents)
 	}
 	// 控制指令在合并相邻回合前追加至末尾。
@@ -335,19 +326,33 @@ func (s *TextStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg co
 			toolConfig = ForcedToolConfig()
 		}
 	}
-	if RequestsNativeToolArguments(model, req) {
+	if shouldStreamToolArgumentsForREST(model, req, tools, policy) {
 		if toolConfig == nil {
 			toolConfig = &ToolConfig{}
+		} else {
+			tcCopy := *toolConfig
+			toolConfig = &tcCopy
 		}
 		if toolConfig.FunctionCallingConfig == nil {
 			toolConfig.FunctionCallingConfig = &FunctionCallingConfig{}
+		} else {
+			fccCopy := *toolConfig.FunctionCallingConfig
+			toolConfig.FunctionCallingConfig = &fccCopy
 		}
 		toolConfig.FunctionCallingConfig.StreamFunctionCallArguments = true
 	} else if toolConfig != nil && toolConfig.FunctionCallingConfig != nil {
-		toolConfig.FunctionCallingConfig.StreamFunctionCallArguments = false
+		tcCopy := *toolConfig
+		fccCopy := *toolConfig.FunctionCallingConfig
+		fccCopy.StreamFunctionCallArguments = false
+		tcCopy.FunctionCallingConfig = &fccCopy
+		toolConfig = &tcCopy
 	}
 
 	generation := prepareNativeGenerationConfig(applyTextSamplingParams(req.GenerationConfig, spec, cfg))
+	cachedContent := req.CachedContent
+	if policy.StripExplicitCache {
+		cachedContent = ""
+	}
 	return &GeminiRequest{
 		Contents:          contents,
 		SystemInstruction: sysInstruction,
@@ -355,7 +360,7 @@ func (s *TextStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg co
 		ToolConfig:        toolConfig,
 		SafetySettings:    ResolveSafetySettings(req.SafetySettings, cfg),
 		GenerationConfig:  generation,
-		CachedContent:     req.CachedContent,
+		CachedContent:     cachedContent,
 		ServiceTier:       req.ServiceTier,
 		Store:             req.Store,
 	}

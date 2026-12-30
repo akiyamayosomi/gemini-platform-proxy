@@ -128,6 +128,9 @@ func redactContinuationError(err error, secrets ...string) error {
 		if cloned.Details != nil {
 			cloned.Details = redactDetailsMap(cloned.Details, redact)
 		}
+		if len(cloned.DetailsList) > 0 {
+			cloned.DetailsList = redactDetailsList(cloned.DetailsList, redact)
+		}
 		return &cloned
 	}
 	return err
@@ -139,6 +142,18 @@ func redactDetailsMap(m map[string]any, redact func(string) string) map[string]a
 		return nil
 	}
 	return redactMapRecursive(m, redact, 0)
+}
+
+// redactDetailsList 递归脱敏错误详情列表。
+func redactDetailsList(list []any, redact func(string) string) []any {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]any, len(list))
+	for i, item := range list {
+		out[i] = redactAnyRecursive(item, redact, 0)
+	}
+	return out
 }
 
 func redactMapRecursive(m map[string]any, redact func(string) string, depth int) map[string]any {

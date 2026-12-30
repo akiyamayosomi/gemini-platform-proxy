@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
@@ -25,6 +26,13 @@ var publicSeqBuckets = struct {
 	cursors: make(map[string]uint64),
 }
 
+var publicContinueBuckets = struct {
+	mu      sync.Mutex
+	cursors map[string]*atomic.Uint64
+}{
+	cursors: make(map[string]*atomic.Uint64),
+}
+
 func nextPublicSequentialStart(project string, count int) int {
 	if count <= 1 {
 		return 0
@@ -38,6 +46,24 @@ func nextPublicSequentialStart(project string, count int) int {
 	}
 	cur := publicSeqBuckets.cursors[project]
 	publicSeqBuckets.cursors[project] = cur + 1
+	return int(cur % uint64(count))
+}
+
+func nextPublicContinueIndex(bucketKey string, count int) int {
+	if count <= 1 {
+		return 0
+	}
+	publicContinueBuckets.mu.Lock()
+	counter, exists := publicContinueBuckets.cursors[bucketKey]
+	if !exists {
+		if len(publicContinueBuckets.cursors) >= 8192 {
+			clear(publicContinueBuckets.cursors)
+		}
+		counter = &atomic.Uint64{}
+		publicContinueBuckets.cursors[bucketKey] = counter
+	}
+	publicContinueBuckets.mu.Unlock()
+	cur := counter.Add(1) - 1
 	return int(cur % uint64(count))
 }
 
@@ -66,7 +92,7 @@ type PublicAccount struct {
 	Key       string `json:"-"`
 }
 
-// WithPublicProjectRotation 在上下文中指定公开请求的项目轮询方式（random_start | random | sequential）。
+// WithPublicProjectRotation 在上下文中指定公开请求的项目轮询方式（random_start | random | sequential | continue）。
 func WithPublicProjectRotation(ctx context.Context, rotation string) context.Context {
 	norm := config.NormalizeProjectRotation(rotation)
 	if ctx == nil {
@@ -81,6 +107,8 @@ func WithPublicProjectRotation(ctx context.Context, rotation string) context.Con
 			switch norm {
 			case config.ProjectRotationSequential:
 				p.next = nextPublicSequentialStart(p.Project, len(p.accounts))
+			case config.ProjectRotationContinue:
+				p.next = 0
 			case config.ProjectRotationRandomStart, config.ProjectRotationRandom:
 				if len(p.accounts) > 1 {
 					p.next = rand.IntN(len(p.accounts))
@@ -102,8 +130,12 @@ func WithPublicAccounts(ctx context.Context, accounts []PublicAccount, adjust bo
 			rot = config.NormalizeProjectRotation(v)
 		}
 	}
+	projectID := ""
+	if len(accounts) > 0 {
+		projectID = accounts[0].ProjectID
+	}
 	p := &PublicRace{
-		Project:   accounts[0].ProjectID,
+		Project:   projectID,
 		Adjust:    adjust,
 		rotation:  rot,
 		lastIndex: -1,
@@ -112,10 +144,15 @@ func WithPublicAccounts(ctx context.Context, accounts []PublicAccount, adjust bo
 		pool:      pool,
 		requestID: RequestIDFromContext(ctx),
 	}
-	if rot == config.ProjectRotationSequential {
+	switch rot {
+	case config.ProjectRotationSequential:
 		p.next = nextPublicSequentialStart(p.Project, len(accounts))
-	} else if len(accounts) > 1 {
-		p.next = rand.IntN(len(accounts))
+	case config.ProjectRotationContinue:
+		p.next = 0
+	default:
+		if len(accounts) > 1 {
+			p.next = rand.IntN(len(accounts))
+		}
 	}
 	if len(locations) > 0 {
 		p.locations = append([]string(nil), locations[0]...)
@@ -172,7 +209,8 @@ func (p *PublicRace) nextAccount() (config.ExpressRaceAccount, ExpressRaceOpener
 	}
 	n := len(p.accounts)
 	var index int
-	if p.rotation == config.ProjectRotationRandom {
+	switch p.rotation {
+	case config.ProjectRotationRandom:
 		if n <= 1 {
 			index = 0
 		} else if p.attempts > 0 && p.lastIndex >= 0 && p.lastIndex < n {
@@ -185,7 +223,10 @@ func (p *PublicRace) nextAccount() (config.ExpressRaceAccount, ExpressRaceOpener
 			index = rand.IntN(n)
 		}
 		p.next = (index + 1) % n
-	} else {
+	case config.ProjectRotationContinue:
+		index = nextPublicContinueIndex(p.Project, n)
+		p.next = (index + 1) % n
+	default:
 		index = p.next % n
 		p.next = (index + 1) % n
 	}
@@ -288,7 +329,13 @@ func publicRaceError(err error) *VertexError {
 			ve = NewInternalError("Express upstream failed", nil)
 		}
 		ve.Code = up.Status
+		if up.Status == http.StatusRequestEntityTooLarge && ve.Kind != "payload_too_large" {
+			ve.Kind = "payload_too_large"
+		}
 		ve.UpstreamResponse = string(up.Body)
+		if up.RetryAfter > 0 {
+			ve.RetryAfter = up.RetryAfter
+		}
 		if express.IsPublicTerminal(err) {
 			ve.PublicTerminal = true
 		}

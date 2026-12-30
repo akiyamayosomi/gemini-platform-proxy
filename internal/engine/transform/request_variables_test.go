@@ -14,6 +14,22 @@ type dummyConfig struct {
 func (d *dummyConfig) ForceMaxOutputTokens() bool { return false }
 func (d *dummyConfig) ForceReturnThoughts() bool  { return false }
 func (d *dummyConfig) StripTrailingThoughts() bool { return false }
+func (d *dummyConfig) NonStreamMode() string { return config.DefaultNonStreamMode }
+func (d *dummyConfig) UnsupportedThinkingPolicy() string { return config.DefaultUnsupportedThinkingPolicy }
+func (d *dummyConfig) MixedToolsPolicy() string { return config.DefaultMixedToolsPolicy }
+func (d *dummyConfig) AntiTruncateOtherToolsPolicy() string { return config.DefaultAntiTruncateOtherToolsMode }
+func (d *dummyConfig) InjectStreamToolArgs() bool           { return config.DefaultInjectStreamToolArgs }
+func (d *dummyConfig) ForceConvertTrailingSystem() bool     { return config.DefaultForceConvertTrailingSystem }
+func (d *dummyConfig) ErrorResponseMode() string            { return config.DefaultErrorResponseMode }
+func (d *dummyConfig) TakeoverModeSettings() config.TakeoverModeSettings {
+	return config.DefaultTakeoverModeSettings()
+}
+func (d *dummyConfig) RequestPolicy() config.EffectiveRequestPolicy {
+	return config.RegularRequestPolicy(d)
+}
+func (d *dummyConfig) DefaultThinkingLevel() string      { return "" }
+func (d *dummyConfig) DefaultImageSize() string          { return "" }
+func (d *dummyConfig) DefaultResponseModalities() string { return "" }
 func (d *dummyConfig) SafetySettingsMode() string { return config.SafetyModeReplace }
 func (d *dummyConfig) SafetySettings() map[string]string { return config.DefaultSafetySettings() }
 func (d *dummyConfig) ForcedToolSettings() config.ForcedToolSettings {

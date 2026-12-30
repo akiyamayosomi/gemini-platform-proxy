@@ -188,6 +188,218 @@ func forcedTextTransportCompatible(req *GeminiRequest) bool {
 	return true
 }
 
+// HasBuiltinTool 判定工具列表中是否含任意谷歌原生/托管内置工具（包含 GoogleSearch / GoogleMaps / MCPTool 等）。
+func HasBuiltinTool(tools []Tool) bool {
+	return hasBuiltinTool(tools)
+}
+
+// HasExternalTool 判定工具列表中是否含任意外部注入函数声明（functionDeclarations）。
+func HasExternalTool(tools []Tool) bool {
+	for _, t := range tools {
+		if len(t.FunctionDeclarations) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// StripBuiltinTools 移除工具列表中的所有谷歌原生/托管内置工具，仅保留外部 functionDeclarations。
+func StripBuiltinTools(tools []Tool) []Tool {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]Tool, 0, len(tools))
+	for _, t := range tools {
+		if len(t.FunctionDeclarations) == 0 {
+			continue
+		}
+		out = append(out, Tool{FunctionDeclarations: t.FunctionDeclarations})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// StripExternalTools 移除工具列表中的所有外部 functionDeclarations，保留谷歌原生/托管内置工具。
+func StripExternalTools(tools []Tool) []Tool {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]Tool, 0, len(tools))
+	for _, t := range tools {
+		cp := t
+		cp.FunctionDeclarations = nil
+		if !IsToolEmpty(cp) {
+			out = append(out, cp)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// StripSearchAndMapsTools 移除工具列表中的 googleSearch 与 googleMaps（保留其它工具）。
+func StripSearchAndMapsTools(tools []Tool) []Tool {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]Tool, 0, len(tools))
+	for _, t := range tools {
+		cp := t
+		cp.GoogleSearch = nil
+		cp.GoogleMaps = nil
+		if !IsToolEmpty(cp) {
+			out = append(out, cp)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ClearFunctionCallingConfig 移除请求中的 toolConfig.functionCallingConfig；若无 retrievalConfig 则清空整个 toolConfig。
+func ClearFunctionCallingConfig(req *GeminiRequest) {
+	if req == nil || req.ToolConfig == nil {
+		return
+	}
+	if req.ToolConfig.RetrievalConfig == nil {
+		req.ToolConfig = nil
+		return
+	}
+	cp := *req.ToolConfig
+	cp.FunctionCallingConfig = nil
+	req.ToolConfig = &cp
+}
+
+// ClearRetrievalConfig 移除请求中的 toolConfig.retrievalConfig；若无 functionCallingConfig 则清空整个 toolConfig。
+func ClearRetrievalConfig(req *GeminiRequest) {
+	if req == nil || req.ToolConfig == nil {
+		return
+	}
+	if req.ToolConfig.FunctionCallingConfig == nil {
+		req.ToolConfig = nil
+		return
+	}
+	cp := *req.ToolConfig
+	cp.RetrievalConfig = nil
+	req.ToolConfig = &cp
+}
+
+// HasAntiTruncateOtherTools 判定抗截断模型请求中是否存在「其它工具」：
+//   - 对 -抗截断（isSearchVariant=false）：客户端传入任意非空工具均为「其它工具」；
+//   - 对 -抗截断与搜索（isSearchVariant=true）：除 googleSearch 之外的任何工具均为「其它工具」。
+func HasAntiTruncateOtherTools(req *GeminiRequest, isSearchVariant bool) bool {
+	if req == nil {
+		return false
+	}
+	if !isSearchVariant {
+		return len(FilterEmptyTools(req.Tools)) > 0
+	}
+	for _, t := range req.Tools {
+		other := t
+		other.GoogleSearch = nil
+		if !IsToolEmpty(other) {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyAntiTruncateOtherToolsPolicy 在抗截断注入与 preparePublicSearch 之前处理「其它工具」：
+//   - coexist：保持原样，返回 skipInject=false, err=nil；
+//   - skip_inject：存在其它工具时返回 skipInject=true, err=nil（不删工具，-抗截断与搜索 后续仍由 preparePublicSearch 报搜索冲突）；
+//   - strip_other：移除「其它工具」及冲突的 toolConfig（-抗截断 清空全部客户端工具；-抗截断与搜索 仅保留 googleSearch），返回 skipInject=false, err=nil；
+//   - error：存在其它工具时直接返回明确中文错误，拒绝继续请求。
+func ApplyAntiTruncateOtherToolsPolicy(req *GeminiRequest, isSearchVariant bool, policy string) (skipInject bool, err error) {
+	if req == nil || req.Unadjusted {
+		return false, nil
+	}
+	hasOther := HasAntiTruncateOtherTools(req, isSearchVariant)
+	switch config.NormalizeAntiTruncateOtherToolsPolicy(policy) {
+	case config.AntiTruncateOtherToolsError:
+		if hasOther {
+			return false, fmt.Errorf("当前请求使用了抗截断模型且包含其它工具，已按策略拒绝，请移除其它工具或切换普通模型")
+		}
+		return false, nil
+	case config.AntiTruncateOtherToolsSkipInject:
+		return hasOther, nil
+	case config.AntiTruncateOtherToolsStripOther:
+		if !isSearchVariant {
+			if hasOther {
+				req.Tools = nil
+				req.ToolConfig = nil
+			}
+			return false, nil
+		}
+		// -抗截断与搜索：仅保留 googleSearch，剥离其它工具及与搜索冲突的 toolConfig。
+		if hasOther || (req.ToolConfig != nil && (req.ToolConfig.FunctionCallingConfig != nil || req.ToolConfig.RetrievalConfig != nil)) {
+			var kept []Tool
+			for _, t := range req.Tools {
+				if t.GoogleSearch != nil {
+					kept = append(kept, Tool{GoogleSearch: t.GoogleSearch})
+				}
+			}
+			req.Tools = kept
+			req.ToolConfig = nil
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+// ApplyMixedToolsPolicy 在抗截断工具处理完成后的最终上行工具列表中判定并执行混合工具策略：
+// 同时存在谷歌原生/托管工具与外部注入工具（含客户端 functionDeclarations 与抗截断合成工具）时：
+//   - disable_stream_args：允许共存，确保 streamFunctionCallArguments = false；
+//   - error：返回 400 Invalid Argument 错误；
+//   - strip_builtin：移除所有谷歌原生/托管工具（并清除 GoogleSearchAlias，若仅剩抗截断工具可恢复流式工具参数）；
+//   - strip_external：移除所有外部 functionDeclarations 与冲突的 functionCallingConfig；
+//     若抗截断合成工具也因此被移除，同步清除 ForcedToolName/ForcedToolMode/ForcedToolSettings，不追加提示词也不触发回程解包。
+func ApplyMixedToolsPolicy(req *GeminiRequest, policy string) error {
+	if req == nil || req.Unadjusted {
+		return nil
+	}
+	hasBuiltin := HasBuiltinTool(req.Tools)
+	hasExternal := HasExternalTool(req.Tools) || req.ForcedToolName != ""
+	if !(hasBuiltin && hasExternal) {
+		return nil
+	}
+	switch config.NormalizeMixedToolsPolicy(policy) {
+	case config.MixedToolsError:
+		return fmt.Errorf("当前请求同时包含 Google 原生工具与外部函数工具，已按混合工具策略拒绝，请仅保留一类工具或调整策略")
+	case config.MixedToolsStripBuiltin:
+		req.Tools = StripBuiltinTools(req.Tools)
+		req.GoogleSearchAlias = false
+		ClearRetrievalConfig(req)
+		return nil
+	case config.MixedToolsStripExternal:
+		req.Tools = StripExternalTools(req.Tools)
+		ClearFunctionCallingConfig(req)
+		if req.ForcedToolName != "" {
+			req.ForcedToolName = ""
+			req.ForcedToolMode = ""
+			req.ForcedToolSettings = nil
+			if req.ToolAudit != nil {
+				req.ToolAudit.Enabled = false
+				req.ToolAudit.SkipReason = "mixed_tools_strip_external"
+			}
+		}
+		return nil
+	default: // disable_stream_args
+		if req.ToolConfig != nil && req.ToolConfig.FunctionCallingConfig != nil {
+			cp := *req.ToolConfig
+			fcc := *req.ToolConfig.FunctionCallingConfig
+			fcc.StreamFunctionCallArguments = false
+			cp.FunctionCallingConfig = &fcc
+			req.ToolConfig = &cp
+		}
+		return nil
+	}
+}
+
 // hasBuiltinTool 判定请求是否含任意内置工具标记（包含 GoogleSearch / GoogleMaps）。
 func hasBuiltinTool(tools []Tool) bool {
 	for _, t := range tools {

@@ -159,7 +159,7 @@ func (u *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	for _, preferred := range []string{
 		"X-Goog-Api-Key", "X-Server-Timeout", "Content-Length",
 		"Sec-CH-UA", "Sec-CH-UA-Mobile", "Sec-CH-UA-Platform",
-		"User-Agent", "Content-Type", "Accept",
+		"User-Agent", "Content-Type", "Content-Encoding", "Accept",
 		"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest",
 		"Accept-Encoding", "Accept-Language",
 		"X-Vertex-AI-LLM-Request-Type", "X-Vertex-AI-LLM-Shared-Request-Type",

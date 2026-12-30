@@ -1,6 +1,10 @@
 package transform
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+)
 
 func TestImageStrategy_EnhanceAndValidate(t *testing.T) {
 	cfg := &mockConfigProvider{defaultImageSize: "1K", defaultResponseModalities: "默认"}
@@ -22,19 +26,37 @@ func TestImageStrategy_EnhanceAndValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported image model - thinkingConfig purged to nil", func(t *testing.T) {
+	t.Run("unsupported image model - honors unsupported_thinking_policy", func(t *testing.T) {
 		st := &ImageStrategy{model: "gemini-2.5-flash-image"}
-		req := &GeminiRequest{
+		reqErr := &GeminiRequest{
 			GenerationConfig: &GenerationConfig{
 				ThinkingConfig: &ThinkingConfig{ThinkingLevel: "high"},
 			},
 		}
-		st.Enhance(req, cfg)
-		if err := st.Validate(req); err != nil {
-			t.Fatalf("validation failed: %v", err)
+		st.Enhance(reqErr, cfg)
+		if err := st.Validate(reqErr); err == nil {
+			t.Fatal("default error policy should reject thinkingConfig on unsupported image model")
 		}
-		if req.GenerationConfig.ThinkingConfig != nil {
-			t.Fatalf("expected nil thinkingConfig for unsupported image model, got %v", req.GenerationConfig.ThinkingConfig)
+
+		for _, pol := range []string{config.UnsupportedThinkingDefault, config.UnsupportedThinkingRemove} {
+			polCfg := &mockConfigProvider{
+				defaultImageSize:          "1K",
+				defaultResponseModalities: "默认",
+				defaultThinkingLevel:      "高",
+				unsupportedThinkingPolicy: pol,
+			}
+			req := &GeminiRequest{
+				GenerationConfig: &GenerationConfig{
+					ThinkingConfig: &ThinkingConfig{ThinkingLevel: "high"},
+				},
+			}
+			st.Enhance(req, polCfg)
+			if err := st.Validate(req); err != nil {
+				t.Fatalf("policy=%s: validation failed: %v", pol, err)
+			}
+			if req.GenerationConfig.ThinkingConfig != nil {
+				t.Fatalf("policy=%s: expected nil thinkingConfig for unsupported image model, got %v", pol, req.GenerationConfig.ThinkingConfig)
+			}
 		}
 	})
 
@@ -103,53 +125,108 @@ func TestImageStrategy_All4Models_ThinkingDefaultInjection(t *testing.T) {
 	})
 }
 
-func TestImageStrategy_ThinkingSmoothDowngrade(t *testing.T) {
-	cfg := &mockConfigProvider{defaultImageSize: "1K", defaultResponseModalities: "默认"}
-	st := &ImageStrategy{model: "gemini-3.1-flash-image"}
+func TestImageStrategy_ThinkingPolicyHandling(t *testing.T) {
+	st := &ImageStrategy{model: "gemini-3.1-flash-image"} // 仅支持 MINIMAL / HIGH
 
-	cases := []struct {
-		name  string
-		level string
-		want  string
-	}{
-		{name: "whitelisted HIGH preserved", level: "high", want: "HIGH"},
-		{name: "whitelisted MINIMAL preserved", level: "minimal", want: "MINIMAL"},
-		{name: "out-of-range LOW downgraded to MINIMAL", level: "low", want: "MINIMAL"},
-		{name: "out-of-range MEDIUM downgraded to MINIMAL", level: "medium", want: "MINIMAL"},
-		{name: "Chinese 中 downgraded to MINIMAL", level: "中", want: "MINIMAL"},
-		{name: "Chinese 低 downgraded to MINIMAL", level: "低", want: "MINIMAL"},
-		{name: "OFF treated as not-sent", level: "off", want: ""},
-		{name: "NONE treated as not-sent", level: "none", want: ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	t.Run("whitelisted levels pass under error policy", func(t *testing.T) {
+		cfg := &mockConfigProvider{defaultImageSize: "1K", defaultResponseModalities: "默认"}
+		for _, tc := range []struct{ in, want string }{
+			{"high", "HIGH"},
+			{"minimal", "MINIMAL"},
+		} {
 			req := &GeminiRequest{
 				GenerationConfig: &GenerationConfig{
-					ThinkingConfig: &ThinkingConfig{ThinkingLevel: tc.level},
+					ThinkingConfig: &ThinkingConfig{ThinkingLevel: tc.in},
 				},
 			}
 			st.Enhance(req, cfg)
-			got := req.GenerationConfig.ThinkingConfig
-			if tc.want == "" {
-				if got != nil {
-					t.Fatalf("expected nil thinkingConfig for level %q, got %v", tc.level, got)
-				}
-				return
-			}
-			if got == nil || got.ThinkingLevel != tc.want {
-				t.Fatalf("expected level %q to resolve to %s, got %v", tc.level, tc.want, got)
-			}
 			if err := st.Validate(req); err != nil {
-				t.Fatalf("validation failed after smoothing for level %q: %v", tc.level, err)
+				t.Fatalf("in=%q validation failed: %v", tc.in, err)
 			}
-		})
-	}
+			if got := req.GenerationConfig.ThinkingConfig; got == nil || got.ThinkingLevel != tc.want {
+				t.Fatalf("in=%q got %+v, want %s", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("unsupported levels rejected under error policy", func(t *testing.T) {
+		cfg := &mockConfigProvider{defaultImageSize: "1K", defaultResponseModalities: "默认"}
+		for _, lvl := range []string{"low", "medium", "中", "低", "off", "none", "xhigh"} {
+			req := &GeminiRequest{
+				GenerationConfig: &GenerationConfig{
+					ThinkingConfig: &ThinkingConfig{ThinkingLevel: lvl},
+				},
+			}
+			st.Enhance(req, cfg)
+			if err := st.Validate(req); err == nil {
+				t.Fatalf("level=%q should fail validation under error policy", lvl)
+			}
+		}
+	})
+
+	t.Run("unsupported levels fall back to default under default policy", func(t *testing.T) {
+		inc := true
+		cfg := &mockConfigProvider{
+			defaultImageSize:          "1K",
+			defaultResponseModalities: "默认",
+			defaultThinkingLevel:      "高",
+			unsupportedThinkingPolicy: config.UnsupportedThinkingDefault,
+		}
+		req := &GeminiRequest{
+			GenerationConfig: &GenerationConfig{
+				ThinkingConfig: &ThinkingConfig{ThinkingLevel: "medium", IncludeThoughts: &inc},
+			},
+		}
+		st.Enhance(req, cfg)
+		if err := st.Validate(req); err != nil {
+			t.Fatalf("validation failed: %v", err)
+		}
+		got := req.GenerationConfig.ThinkingConfig
+		if got == nil || got.ThinkingLevel != "HIGH" || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+			t.Fatalf("expected fallback HIGH with includeThoughts preserved, got %+v", got)
+		}
+	})
+
+	t.Run("unsupported levels removed under remove policy preserving includeThoughts", func(t *testing.T) {
+		inc := true
+		cfg := &mockConfigProvider{
+			defaultImageSize:          "1K",
+			defaultResponseModalities: "默认",
+			defaultThinkingLevel:      "高",
+			unsupportedThinkingPolicy: config.UnsupportedThinkingRemove,
+		}
+		reqWithInc := &GeminiRequest{
+			GenerationConfig: &GenerationConfig{
+				ThinkingConfig: &ThinkingConfig{ThinkingLevel: "medium", IncludeThoughts: &inc},
+			},
+		}
+		st.Enhance(reqWithInc, cfg)
+		if err := st.Validate(reqWithInc); err != nil {
+			t.Fatalf("validation failed: %v", err)
+		}
+		got := reqWithInc.GenerationConfig.ThinkingConfig
+		if got == nil || got.ThinkingLevel != "" || got.IncludeThoughts == nil || !*got.IncludeThoughts {
+			t.Fatalf("expected strength removed and includeThoughts kept, got %+v", got)
+		}
+
+		reqWithoutInc := &GeminiRequest{
+			GenerationConfig: &GenerationConfig{
+				ThinkingConfig: &ThinkingConfig{ThinkingLevel: "medium"},
+			},
+		}
+		st.Enhance(reqWithoutInc, cfg)
+		if reqWithoutInc.GenerationConfig.ThinkingConfig != nil {
+			t.Fatalf("expected nil thinkingConfig when no includeThoughts, got %+v", reqWithoutInc.GenerationConfig.ThinkingConfig)
+		}
+	})
 }
 
-func TestImageStrategy_BuildRESTRequest_ThinkingSmoothDowngrade(t *testing.T) {
-	cfg := &mockConfigProvider{}
-
-	t.Run("direct BuildRESTRequest downgrades out-of-range level", func(t *testing.T) {
+func TestImageStrategy_BuildRESTRequest_ThinkingPolicyHandling(t *testing.T) {
+	t.Run("default policy maps unsupported level via defaultThinkingLevel", func(t *testing.T) {
+		cfg := &mockConfigProvider{
+			defaultThinkingLevel:      "中",
+			unsupportedThinkingPolicy: config.UnsupportedThinkingDefault,
+		}
 		st := &ImageStrategy{model: "gemini-3.1-flash-image"}
 		req := &GeminiRequest{
 			Contents: []Content{{Role: "user", Parts: []Part{{Text: "draw"}}}},
@@ -160,11 +237,14 @@ func TestImageStrategy_BuildRESTRequest_ThinkingSmoothDowngrade(t *testing.T) {
 		out := st.BuildRESTRequest("gemini-3.1-flash-image", req, cfg)
 		tc := out.GenerationConfig.ThinkingConfig
 		if tc == nil || tc.ThinkingLevel != "MINIMAL" {
-			t.Fatalf("expected MEDIUM downgraded to MINIMAL by BuildRESTRequest, got %v", tc)
+			t.Fatalf("expected MEDIUM resolved to MINIMAL via default=中, got %v", tc)
 		}
 	})
 
-	t.Run("direct BuildRESTRequest drops OFF to nil", func(t *testing.T) {
+	t.Run("remove policy strips unsupported OFF to nil", func(t *testing.T) {
+		cfg := &mockConfigProvider{
+			unsupportedThinkingPolicy: config.UnsupportedThinkingRemove,
+		}
 		st := &ImageStrategy{model: "gemini-3.1-flash-image"}
 		req := &GeminiRequest{
 			Contents: []Content{{Role: "user", Parts: []Part{{Text: "draw"}}}},
@@ -174,7 +254,7 @@ func TestImageStrategy_BuildRESTRequest_ThinkingSmoothDowngrade(t *testing.T) {
 		}
 		out := st.BuildRESTRequest("gemini-3.1-flash-image", req, cfg)
 		if out.GenerationConfig.ThinkingConfig != nil {
-			t.Fatalf("expected OFF dropped to nil by BuildRESTRequest, got %v", out.GenerationConfig.ThinkingConfig)
+			t.Fatalf("expected OFF dropped to nil, got %v", out.GenerationConfig.ThinkingConfig)
 		}
 	})
 }

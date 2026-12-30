@@ -60,17 +60,33 @@ func geminiTextAndThought(c *Candidate) (content, reasoning string) {
 	return cSB.String(), rSB.String()
 }
 
-// OpenAIToolCallRegistry 维护一次请求内"函数名 → 稳定 ID / index"的映射。
+// OpenAIToolCallRegistry 维护一次请求内"函数名 → 稳定 ID / index"的映射，
+// 并跟踪跨帧 Vertex partialArgs 流式工具调用的增量 JSON 拼装状态。
 type OpenAIToolCallRegistry struct {
-	ids        map[string]string
-	index      map[string]int
-	lastNative map[string]string
-	seq        int
+	ids           map[string]string
+	index         map[string]int
+	lastNative    map[string]string
+	closedStreams map[string]int
+	seq           int
+	active        *openAIActiveToolStream
+}
+
+type openAIActiveToolStream struct {
+	name     string
+	nativeID string
+	id       string
+	index    int
+	asm      PartialArgsAssembler
 }
 
 // NewOpenAIToolCallRegistry 构造空的映射表，供单次请求持有、跨帧复用。
 func NewOpenAIToolCallRegistry() *OpenAIToolCallRegistry {
-	return &OpenAIToolCallRegistry{ids: map[string]string{}, index: map[string]int{}, lastNative: map[string]string{}}
+	return &OpenAIToolCallRegistry{
+		ids:           map[string]string{},
+		index:         map[string]int{},
+		lastNative:    map[string]string{},
+		closedStreams: map[string]int{},
+	}
 }
 
 // Resolve 为工具调用分配并复用跨帧稳定的 ID 与 tool_calls 下标；携带原生调用 ID 时按原生 ID 区分同名并发调用。
@@ -109,23 +125,8 @@ func geminiToolCalls(c *Candidate, resolve func(name string) (string, int)) []Op
 		if p.FunctionCall == nil || p.FunctionCall.Name == "" {
 			continue
 		}
-		args := "{}"
-		if p.FunctionCall.Args != nil {
-			if fragment, ok := p.FunctionCall.Args.(string); ok {
-				args = fragment
-			} else if b, err := json.Marshal(p.FunctionCall.Args); err == nil {
-				args = string(b)
-			}
-		}
-		key := p.FunctionCall.Name
-		if p.FunctionCall.ID != "" || p.ThoughtSignature != "" {
-			nativeID := p.FunctionCall.ID
-			if nativeID == "" {
-				nativeID, _ = resolve(key)
-			}
-			key += "\x00" + encodeNativeToolID(nativeID, p.ThoughtSignature)
-		}
-		id, index := resolve(key)
+		args := serializeFunctionCallArgs(p.FunctionCall, true)
+		id, index := resolveToolCallIdentity(p, resolve)
 		idx := index
 		out = append(out, OpenAIToolCall{
 			ID:           id,
@@ -141,13 +142,257 @@ func geminiToolCalls(c *Candidate, resolve func(name string) (string, int)) []Op
 	return out
 }
 
+func resolveToolCallIdentity(p Part, resolve func(name string) (string, int)) (string, int) {
+	key := p.FunctionCall.Name
+	if p.FunctionCall.ID != "" || p.ThoughtSignature != "" {
+		nativeID := p.FunctionCall.ID
+		if nativeID == "" {
+			nativeID, _ = resolve(key)
+		}
+		key += "\x00" + encodeNativeToolID(nativeID, p.ThoughtSignature)
+	}
+	return resolve(key)
+}
+
+func serializeFunctionCallArgs(fc *FunctionCall, closePartial bool) string {
+	if fc == nil {
+		return "{}"
+	}
+	if fc.Args != nil {
+		if fragment, ok := fc.Args.(string); ok {
+			return fragment
+		}
+		if b, err := json.Marshal(fc.Args); err == nil {
+			return string(b)
+		}
+	}
+	if len(fc.PartialArgs) > 0 {
+		closeJSON := closePartial && (fc.WillContinue == nil || !*fc.WillContinue)
+		return AssemblePartialArgsJSON(fc.PartialArgs, closeJSON)
+	}
+	if fc.WillContinue != nil && *fc.WillContinue {
+		return ""
+	}
+	return "{}"
+}
+
+func appendToolCallDelta(out *[]OpenAIToolCall, idx int, delta string) {
+	if delta == "" {
+		return
+	}
+	if n := len(*out); n > 0 {
+		last := &(*out)[n-1]
+		if last.Index != nil && *last.Index == idx {
+			last.Function.Arguments += delta
+			return
+		}
+	}
+	i := idx
+	*out = append(*out, OpenAIToolCall{
+		Index:    &i,
+		Function: OpenAIFunctionCall{Arguments: delta},
+	})
+}
+
+func (r *OpenAIToolCallRegistry) closeActiveToolStream(out *[]OpenAIToolCall) {
+	if r == nil || r.active == nil {
+		return
+	}
+	act := r.active
+	r.active = nil
+	if act.nativeID == "" && act.name != "" {
+		if r.closedStreams == nil {
+			r.closedStreams = map[string]int{}
+		}
+		r.closedStreams[act.name]++
+	}
+	tail := act.asm.Close()
+	appendToolCallDelta(out, act.index, tail)
+}
+
+func isContinuationOfActiveTool(active *openAIActiveToolStream, fc *FunctionCall) bool {
+	if active == nil || fc == nil {
+		return false
+	}
+	if fc.Name == "" {
+		return fc.ID == "" || active.nativeID == "" || fc.ID == active.nativeID
+	}
+	if fc.Name != active.name {
+		return false
+	}
+	if fc.ID != "" && active.nativeID != "" && fc.ID != active.nativeID {
+		return false
+	}
+	return len(fc.PartialArgs) > 0 || fc.WillContinue != nil || fc.Args != nil
+}
+
+func marshalArgsSnapshot(args any) (string, bool) {
+	if args == nil {
+		return "", false
+	}
+	switch v := args.(type) {
+	case string:
+		return v, isCompleteJSONObject(v)
+	case map[string]any:
+		if len(v) == 0 {
+			return "", false
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", false
+		}
+		return string(b), true
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", false
+		}
+		return string(b), true
+	}
+}
+
+func (r *OpenAIToolCallRegistry) extractStreamToolCalls(c *Candidate) []OpenAIToolCall {
+	if c == nil {
+		return nil
+	}
+	var out []OpenAIToolCall
+	if c.Content != nil {
+		for _, p := range c.Content.Parts {
+			fc := p.FunctionCall
+			if fc == nil {
+				continue
+			}
+			// 纯结束空标记（如 Vertex 尾帧 {"functionCall":{}} 或 {"functionCall":{"willContinue":false}}）。
+			if fc.Name == "" && fc.Args == nil && len(fc.PartialArgs) == 0 {
+				if r.active != nil && (fc.WillContinue == nil || !*fc.WillContinue) {
+					r.closeActiveToolStream(&out)
+				}
+				continue
+			}
+
+			if isContinuationOfActiveTool(r.active, fc) {
+				act := r.active
+				if act.nativeID == "" && fc.ID != "" {
+					act.nativeID = fc.ID
+				}
+				delta := act.asm.Feed(fc.PartialArgs)
+				if fc.Args != nil && !act.asm.HasEmitted() {
+					if snap, complete := marshalArgsSnapshot(fc.Args); snap != "" {
+						delta += snap
+						if complete {
+							act.asm.MarkEnded()
+						}
+					}
+				}
+				idx := act.index
+				if fc.WillContinue != nil && !*fc.WillContinue {
+					delta += act.asm.Close()
+					if act.nativeID == "" && act.name != "" {
+						if r.closedStreams == nil {
+							r.closedStreams = map[string]int{}
+						}
+						r.closedStreams[act.name]++
+					}
+					r.active = nil
+				}
+				appendToolCallDelta(&out, idx, delta)
+				continue
+			}
+
+			if fc.Name == "" {
+				continue
+			}
+
+			// 开启新工具调用前先闭合上一个未收尾的流式调用。
+			r.closeActiveToolStream(&out)
+
+			isStreamed := len(fc.PartialArgs) > 0 || fc.WillContinue != nil
+			id, index := r.resolveNewCallIdentity(p, isStreamed)
+			if isStreamed {
+				st := &openAIActiveToolStream{
+					name:     fc.Name,
+					nativeID: fc.ID,
+					id:       id,
+					index:    index,
+				}
+				delta := st.asm.Feed(fc.PartialArgs)
+				if fc.Args != nil && !st.asm.HasEmitted() {
+					if snap, complete := marshalArgsSnapshot(fc.Args); snap != "" {
+						delta += snap
+						if complete {
+							st.asm.MarkEnded()
+						}
+					}
+				}
+				if fc.WillContinue != nil && !*fc.WillContinue {
+					delta += st.asm.Close()
+					if st.nativeID == "" && st.name != "" {
+						if r.closedStreams == nil {
+							r.closedStreams = map[string]int{}
+						}
+						r.closedStreams[st.name]++
+					}
+				} else {
+					r.active = st
+				}
+				idx := index
+				out = append(out, OpenAIToolCall{
+					ID:           id,
+					Index:        &idx,
+					Type:         "function",
+					ExtraContent: newGoogleThoughtSignatureExtra(p.ThoughtSignature),
+					Function: OpenAIFunctionCall{
+						Name:      fc.Name,
+						Arguments: delta,
+					},
+				})
+				continue
+			}
+
+			// 传统非 partialArgs 完整或字符串分片调用，保持既有行为不变。
+			args := serializeFunctionCallArgs(fc, true)
+			idx := index
+			out = append(out, OpenAIToolCall{
+				ID:           id,
+				Index:        &idx,
+				Type:         "function",
+				ExtraContent: newGoogleThoughtSignatureExtra(p.ThoughtSignature),
+				Function: OpenAIFunctionCall{
+					Name:      fc.Name,
+					Arguments: args,
+				},
+			})
+		}
+	}
+
+	// 终帧到达时自动闭合仍处于开放状态的流式参数调用。
+	if isTerminalFinish(c.FinishReason) && r.active != nil {
+		r.closeActiveToolStream(&out)
+	}
+	return out
+}
+
+func (r *OpenAIToolCallRegistry) resolveNewCallIdentity(p Part, isStreamed bool) (string, int) {
+	if isStreamed && p.FunctionCall != nil && p.FunctionCall.ID == "" {
+		if n := r.closedStreams[p.FunctionCall.Name]; n > 0 {
+			key := fmt.Sprintf("%s\x01#%d", p.FunctionCall.Name, n)
+			if p.ThoughtSignature != "" {
+				nativeID, _ := r.Resolve(key)
+				key += "\x00" + encodeNativeToolID(nativeID, p.ThoughtSignature)
+			}
+			return r.Resolve(key)
+		}
+	}
+	return resolveToolCallIdentity(p, r.Resolve)
+}
+
 func geminiMessageThoughtSignature(c *Candidate) string {
 	if c == nil || c.Content == nil {
 		return ""
 	}
 	sig := ""
 	for _, p := range c.Content.Parts {
-		if p.FunctionCall != nil && p.FunctionCall.Name != "" {
+		if p.FunctionCall != nil && (p.FunctionCall.Name != "" || len(p.FunctionCall.PartialArgs) > 0 || p.FunctionCall.WillContinue != nil) {
 			return ""
 		}
 		if p.ThoughtSignature != "" {
@@ -264,6 +509,15 @@ func OpenAICompleteResponse(resp *GeminiResponse, model, id string, created int6
 	return out
 }
 
+// StreamChunk 使用注册表维护跨帧工具 ID/index 与 Vertex partialArgs 流式参数拼装，
+// 将单条 Gemini 流帧转换为 OpenAI 流式 chunk。
+func (r *OpenAIToolCallRegistry) StreamChunk(chunk *GeminiChunk, model, id string, created int64, first bool) *OpenAIChatResponse {
+	if r == nil {
+		r = NewOpenAIToolCallRegistry()
+	}
+	return openAIStreamChunkWithExtractor(chunk, model, id, created, first, r.extractStreamToolCalls)
+}
+
 // OpenAIStreamChunk 把 Gemini 流帧转为 OpenAI 流式 chunk。
 //
 // first 标记是否为流的第一帧（首帧需携带 role: assistant，OpenAI 客户端依赖此字段
@@ -273,6 +527,13 @@ func OpenAICompleteResponse(resp *GeminiResponse, model, id string, created int6
 // 返回 nil 表示本帧无实质内容可交付（如纯元数据帧），调用方应跳过。
 func OpenAIStreamChunk(chunk *GeminiChunk, model, id string, created int64,
 	first bool, resolve func(name string) (string, int)) *OpenAIChatResponse {
+	return openAIStreamChunkWithExtractor(chunk, model, id, created, first, func(c *Candidate) []OpenAIToolCall {
+		return geminiToolCalls(c, resolve)
+	})
+}
+
+func openAIStreamChunkWithExtractor(chunk *GeminiChunk, model, id string, created int64,
+	first bool, extractCalls func(*Candidate) []OpenAIToolCall) *OpenAIChatResponse {
 
 	if chunk == nil {
 		return nil
@@ -298,7 +559,7 @@ func OpenAIStreamChunk(chunk *GeminiChunk, model, id string, created int64,
 				delta.Content = content
 				hasContent = true
 			}
-			if calls := geminiToolCalls(c, resolve); len(calls) > 0 {
+			if calls := extractCalls(c); len(calls) > 0 {
 				delta.ToolCalls = calls
 				hasContent = true
 			} else if sig := geminiMessageThoughtSignature(c); sig != "" {
@@ -354,6 +615,7 @@ type OpenAIErrorKind string
 
 const (
 	OpenAIErrKindInvalid    OpenAIErrorKind = "invalid"
+	OpenAIErrKindAuth       OpenAIErrorKind = "auth"
 	OpenAIErrKindNotFound   OpenAIErrorKind = "notfound"
 	OpenAIErrKindPermission OpenAIErrorKind = "permission"
 	OpenAIErrKindRateLimit  OpenAIErrorKind = "ratelimit"
@@ -368,7 +630,9 @@ func OpenAIErrorOf(code int, kind, message, friendly, _ string) (OpenAIErrorKind
 		msg += " | Raw: " + message
 	}
 	switch {
-	case kind == "invalid" || code == 400:
+	case code == 401 || (kind == "auth" && (code == 0 || code == 401)):
+		return OpenAIErrKindAuth, msg
+	case kind == "invalid" || kind == "payload_too_large" || code == 400 || code == 413:
 		return OpenAIErrKindInvalid, msg
 	case kind == "notfound" || code == 404:
 		return OpenAIErrKindNotFound, msg

@@ -188,7 +188,7 @@ func TestUpstreamHeaderAdjustmentCanBeDisabled(t *testing.T) {
 		if r.Header.Get("X-Goog-Api-Client") != "" || strings.Contains(r.UserAgent(), "deepseek-harness") {
 			t.Error("adjusted headers sent while disabled")
 		}
-		if r.Header.Get("Accept-Encoding") != "identity" || r.Header.Get("Accept") != "text/event-stream" ||
+		if r.Header.Get("Accept-Encoding") != "gzip, deflate" || r.Header.Get("Accept") != "text/event-stream" ||
 			r.Header.Get("X-Goog-Api-Key") != "test-upstream-secret" || r.Header.Get("Authorization") != "" {
 			t.Error("previous forwarding rules were not restored")
 		}

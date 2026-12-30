@@ -84,13 +84,22 @@ func OpenAIChatToGemini(in *OpenAIChatRequest, actualModel string, cfg config.Co
 		}
 	}
 	var systemParts []Part
+	trailingSystemIdx := -1
+	if config.RequestPolicyFrom(cfg).ForceConvertTrailingSystem {
+		trailingSystemIdx = findTrailingSystemMessageIndex(in.Messages)
+	}
 
-	for _, msg := range in.Messages {
+	for i, msg := range in.Messages {
 		switch strings.ToLower(strings.TrimSpace(msg.Role)) {
 		case "system", "developer":
 			// OpenAI 允许多条 system 消息；Gemini 只有一个 systemInstruction，故合并。
+			// 开启「强制末尾 System 转 User」且命中末尾非空 system/developer 时，改作 user 回合留在对话末尾。
 			if text := messageText(msg.Content); text != "" {
-				systemParts = append(systemParts, Part{Text: text})
+				if i == trailingSystemIdx {
+					out.Contents = append(out.Contents, Content{Role: "user", Parts: []Part{{Text: text}}})
+				} else {
+					systemParts = append(systemParts, Part{Text: text})
+				}
 			}
 		case "user":
 			parts, err := contentToParts(msg.Content)
@@ -137,6 +146,22 @@ func OpenAIChatToGemini(in *OpenAIChatRequest, actualModel string, cfg config.Co
 		return nil, nil, err
 	}
 	return out, ids, nil
+}
+
+// findTrailingSystemMessageIndex 从末尾向前定位最后一条非空消息：
+// 若其角色为 system/developer（即后面不存在任何非空对话消息），返回该下标以便转为 user 消息；否则返回 -1。
+func findTrailingSystemMessageIndex(messages []OpenAIMessage) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		role := strings.ToLower(strings.TrimSpace(messages[i].Role))
+		if role == "system" || role == "developer" {
+			if messageText(messages[i].Content) != "" {
+				return i
+			}
+			continue
+		}
+		return -1
+	}
+	return -1
 }
 
 // messageText 抽取消息的纯文本内容（content 为 string 时直取；为数组时拼接 text 段）。
@@ -536,11 +561,16 @@ func applyGenerationConfig(out *GeminiRequest, in *OpenAIChatRequest, actualMode
 		}
 	}
 
-	if tc, err := resolveOpenAIThinkingConfig(in, actualModel, cfg); err != nil {
+	if tc, skipDefault, err := resolveOpenAIThinkingConfig(in, actualModel, cfg); err != nil {
 		return err
-	} else if tc != nil {
-		gc.ThinkingConfig = tc
-		used = true
+	} else {
+		if tc != nil {
+			gc.ThinkingConfig = tc
+			used = true
+		}
+		if skipDefault {
+			out.SkipDefaultThinking = true
+		}
 	}
 
 	if used {
@@ -616,10 +646,15 @@ func resolveOpenAIIncludeThoughts(in *OpenAIChatRequest) *bool {
 	return nil
 }
 
-func resolveOpenAIThinkingConfig(in *OpenAIChatRequest, actualModel string, cfg config.ConfigProvider) (*ThinkingConfig, error) {
+func resolveOpenAIThinkingConfig(in *OpenAIChatRequest, actualModel string, cfg config.ConfigProvider) (*ThinkingConfig, bool, error) {
 	if in == nil {
-		return nil, nil
+		return nil, false, nil
 	}
+	policy := config.RequestPolicyFrom(cfg)
+	capInfo, capOK := thinkingCapabilityFor(actualModel)
+	supportsThinking := capOK && capInfo.mechanism != ThinkingUnsupported
+	inc := resolveOpenAIIncludeThoughts(in)
+
 	var googleTC *ThinkingConfig
 	if in.Google != nil && in.Google.ThinkingConfig != nil {
 		googleTC = in.Google.ThinkingConfig
@@ -636,11 +671,6 @@ func resolveOpenAIThinkingConfig(in *OpenAIChatRequest, actualModel string, cfg 
 	}
 	if effort == "" && googleTC != nil && strings.TrimSpace(googleTC.ThinkingLevel) != "" {
 		effort = strings.TrimSpace(googleTC.ThinkingLevel)
-	}
-
-	tc, err := thinkingConfigFor(effort, actualModel, cfg)
-	if err != nil {
-		return nil, err
 	}
 
 	var explicitBudget *int
@@ -660,74 +690,60 @@ func resolveOpenAIThinkingConfig(in *OpenAIChatRequest, actualModel string, cfg 
 		b := *in.ExtraBody.Reasoning.MaxTokens
 		explicitBudget = &b
 	}
-	if explicitBudget != nil && tc == nil {
-		tc = NormalizeThinkingConfig(&ThinkingConfig{ThinkingBudget: explicitBudget}, actualModel)
-	}
 
-	if inc := resolveOpenAIIncludeThoughts(in); inc != nil {
-		if tc == nil {
-			if FamilyFor(actualModel) != FamilyText {
-				return nil, nil
-			}
-			if spec := TextSpecFor(actualModel); spec.Mechanism == ThinkingUnsupported {
-				return nil, nil
-			}
-			tc = &ThinkingConfig{}
-		}
-		tc.IncludeThoughts = inc
-	}
-	return tc, nil
-}
-
-// thinkingConfigFor 将 OpenAI 的 reasoning_effort 映射为模型支持的 ThinkingConfig。
-func thinkingConfigFor(effort, actualModel string, _ config.ConfigProvider) (*ThinkingConfig, error) {
-	effort = strings.ToLower(strings.TrimSpace(effort))
-	if effort == "" {
-		return nil, nil
-	}
-
-	// OpenAI 档位 → Gemini level（除 none 外需过白名单）
-	if effort == "xhigh" {
-		return &ThinkingConfig{ThinkingLevel: "XHIGH"}, nil
-	}
-	if effort == "none" {
-		return nil, nil // 不注入：交给策略层按默认档位处理
-	}
-	want := ""
-	switch effort {
-	case "minimal":
-		want = "MINIMAL"
-	case "low":
-		want = "LOW"
-	case "medium":
-		want = "MEDIUM"
-	case "high":
-		want = "HIGH"
-	default:
-		return nil, fmt.Errorf("unsupported reasoning_effort %q", effort)
-	}
-
-	if FamilyFor(actualModel) == FamilyImage {
-		return smoothImageThinkingConfig(&ThinkingConfig{ThinkingLevel: want}, ImageSpecFor(actualModel)), nil
-	}
-	if FamilyFor(actualModel) != FamilyText {
-		return nil, nil
-	}
-
-	spec := TextSpecFor(actualModel)
-	if spec.Mechanism == ThinkingUnsupported {
-		return nil, nil // 模型不支持思考：静默忽略而非报错
-	}
-	if spec.AllowedLevels[want] {
-		return &ThinkingConfig{ThinkingLevel: want}, nil
-	}
-	// 降级顺序：从期望档位向更高档位找最近的可用档（保留"思考强度不低于要求"的语义）。
-	for _, cand := range []string{"LOW", "MEDIUM", "HIGH"} {
-		if spec.AllowedLevels[cand] {
-			return &ThinkingConfig{ThinkingLevel: cand}, nil
+	handleUnsupported := func(errMsg string) (*ThinkingConfig, bool, error) {
+		switch policy.UnsupportedThinkingPolicy {
+		case config.UnsupportedThinkingDefault:
+			return resolveFallbackThinkingForDefault(policy.DefaultThinkingLevel, actualModel, inc, supportsThinking), false, nil
+		case config.UnsupportedThinkingRemove:
+			return resolveRemovedThinkingStrength(inc, supportsThinking), true, nil
+		default:
+			return nil, false, errors.New(errMsg)
 		}
 	}
-	return nil, nil
+
+	// 1. 优先处理字符串思考强度（reasoning_effort / reasoning.effort / google.thinking_config.thinkingLevel）。
+	if effort != "" {
+		lower := strings.ToLower(effort)
+		if lower == "none" {
+			// reasoning_effort="none" 不注入思考强度，交给策略层处理。
+			if inc != nil && supportsThinking {
+				return &ThinkingConfig{IncludeThoughts: inc}, false, nil
+			}
+			return nil, false, nil
+		}
+		if lower == "auto" || lower == "automatic" || effort == "自动" {
+			if inc != nil && supportsThinking {
+				return &ThinkingConfig{IncludeThoughts: inc}, false, nil
+			}
+			return nil, false, nil
+		}
+		enum := normalizeThinkingLevelEnum(effort)
+		knownEffort := enum == "MINIMAL" || enum == "LOW" || enum == "MEDIUM" || enum == "HIGH" || enum == "XHIGH"
+		if !knownEffort {
+			return handleUnsupported(fmt.Sprintf("unsupported reasoning_effort %q", effort))
+		}
+		norm, errMsg := checkThinkingStrengthSupport(&ThinkingConfig{ThinkingLevel: enum, IncludeThoughts: inc}, actualModel)
+		if errMsg != "" {
+			return handleUnsupported(errMsg)
+		}
+		return norm, false, nil
+	}
+
+	// 2. 其次处理显式预算（thinking.budget_tokens / reasoning.max_tokens / google.thinking_config.thinkingBudget）。
+	if explicitBudget != nil {
+		norm, errMsg := checkThinkingStrengthSupport(&ThinkingConfig{ThinkingBudget: explicitBudget, IncludeThoughts: inc}, actualModel)
+		if errMsg != "" {
+			return handleUnsupported(errMsg)
+		}
+		return norm, false, nil
+	}
+
+	// 3. 仅携带 include_thoughts：对支持思考的模型保留，不支持思考的模型忽略。
+	if inc != nil && supportsThinking {
+		return &ThinkingConfig{IncludeThoughts: inc}, false, nil
+	}
+	return nil, false, nil
 }
 
 // applyTools 映射工具声明与 tool_choice。

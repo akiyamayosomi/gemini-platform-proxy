@@ -57,6 +57,15 @@ func (h *dispatchHeap) Pop() any {
 	return item
 }
 
+type exitDispatchPolicy struct {
+	initialized         bool
+	explorationInterval int
+	successWindow       time.Duration
+	rank2Threshold      int
+	rank3Threshold      int
+	allowBorrowCooling  bool
+}
+
 type exitDispatch struct {
 	exits              map[string]*dispatchExit
 	ready              [4]dispatchHeap
@@ -65,10 +74,91 @@ type exitDispatch struct {
 	completions        uint64
 	explored           uint64
 	generation         uint64
+	policy             exitDispatchPolicy
 	refreshAt, pruneAt time.Time
 	changed            chan struct{}
 	dirty              bool
 	save               *time.Timer
+}
+
+func (p *PublicPool) currentDispatchPolicy() exitDispatchPolicy {
+	s := config.DefaultExpressSettings()
+	if p != nil && p.opts.Settings != nil {
+		s = config.NormalizeExpressSettings(p.opts.Settings())
+	}
+	rank2, rank3 := s.ExitRankThresholds()
+	return exitDispatchPolicy{
+		initialized:         true,
+		explorationInterval: s.ExitExplorationIntervalVal(),
+		successWindow:       s.ExitSuccessWindowDuration(),
+		rank2Threshold:      rank2,
+		rank3Threshold:      rank3,
+		allowBorrowCooling:  s.ExitAllowBorrowCoolingVal(),
+	}
+}
+
+// applyDispatchPolicyLocked 检测 ExpressSettings 调度参数热更新并在 p.mu 锁内平滑应用：
+// - 探索间隔变更时立刻重基 d.explored，杜绝探索风暴与探索假死；
+// - 成功窗口或晋升门槛变更时遍历 d.exits 原地重排 ready[0..3] 与 expiries 堆；
+// - 借用冷却开关从关切开且存在冷却节点时立刻唤醒等待队列。
+func (p *PublicPool) applyDispatchPolicyLocked(now time.Time) exitDispatchPolicy {
+	pol := p.currentDispatchPolicy()
+	d := &p.dispatch
+	if !d.policy.initialized {
+		d.policy = pol
+		return pol
+	}
+	prev := d.policy
+	if prev == pol {
+		return pol
+	}
+	d.policy = pol
+
+	if prev.explorationInterval != pol.explorationInterval {
+		if pol.explorationInterval > 0 {
+			d.explored = d.completions / uint64(pol.explorationInterval)
+		} else {
+			d.explored = 0
+		}
+		p.scheduleDispatchSaveLocked()
+	}
+	if prev.successWindow != pol.successWindow ||
+		prev.rank2Threshold != pol.rank2Threshold ||
+		prev.rank3Threshold != pol.rank3Threshold {
+		for _, e := range d.exits {
+			p.updateExitRankWithPolicyLocked(e, now, pol)
+		}
+	}
+	if !prev.allowBorrowCooling && pol.allowBorrowCooling && d.cooling.Len() > 0 {
+		p.dispatchNotifyLocked()
+	}
+	return pol
+}
+
+// nextDispatchWaitInterval 计算无就绪节点等待时的重试定时时长：
+// 禁止借用冷却节点且存在冷却中节点时，按最近冷却到期时间与默认刷新周期取较小值唤醒重试。
+func (p *PublicPool) nextDispatchWaitInterval(now time.Time, remoteContended bool) time.Duration {
+	interval := exitRefresh
+	if remoteContended {
+		interval = coordAcquirePollInterval
+	}
+	if p == nil {
+		return interval
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pol := p.applyDispatchPolicyLocked(now)
+	if !pol.allowBorrowCooling && p.dispatch.cooling.Len() > 0 {
+		rem := time.Duration(p.dispatch.cooling[0].order - now.UnixNano())
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		rem += time.Millisecond
+		if rem < interval {
+			interval = rem
+		}
+	}
+	return interval
 }
 
 func (p *PublicPool) SeedExitSuccesses(history map[string][]int64) {
@@ -176,13 +266,22 @@ func (p *PublicPool) addExitSlotLocked(e *dispatchExit) {
 }
 
 func (p *PublicPool) updateExitRankLocked(e *dispatchExit, now time.Time) {
+	pol := p.applyDispatchPolicyLocked(now)
+	p.updateExitRankWithPolicyLocked(e, now, pol)
+}
+
+func (p *PublicPool) updateExitRankWithPolicyLocked(e *dispatchExit, now time.Time, pol exitDispatchPolicy) {
 	uri := e.node.URI
-	recent := p.pruneExitSuccessesLocked(uri, now.Add(-ExitSuccessWindow).Unix())
+	window := pol.successWindow
+	if window <= 0 {
+		window = ExitSuccessWindow
+	}
+	recent := p.pruneExitSuccessesLocked(uri, now.Add(-window).Unix())
 	rank := 0
 	switch {
-	case len(recent) >= 10:
+	case len(recent) >= pol.rank3Threshold:
 		rank = 3
-	case len(recent) >= 3:
+	case len(recent) >= pol.rank2Threshold:
 		rank = 2
 	case len(recent) > 0:
 		rank = 1
@@ -199,7 +298,7 @@ func (p *PublicPool) updateExitRankLocked(e *dispatchExit, now time.Time) {
 		heap.Remove(&p.dispatch.expiries, e.expiry.index)
 	}
 	if len(recent) != 0 {
-		e.expiry.order = recent[len(recent)-1] + int64(ExitSuccessWindow/time.Second) + 1
+		e.expiry.order = recent[len(recent)-1] + int64(window/time.Second) + 1
 		heap.Push(&p.dispatch.expiries, &e.expiry)
 	}
 }
@@ -220,6 +319,7 @@ func (p *PublicPool) pruneExitSuccessesLocked(uri string, cutoff int64) []int64 
 }
 
 func (p *PublicPool) refreshDispatchLocked(now time.Time) {
+	pol := p.applyDispatchPolicyLocked(now)
 	d := &p.dispatch
 	if now.Before(d.refreshAt) {
 		return
@@ -237,7 +337,7 @@ func (p *PublicPool) refreshDispatchLocked(now time.Time) {
 				e.slot = dispatchItem{exit: e, index: -1}
 				e.expiry = dispatchItem{exit: e, index: -1}
 				d.exits[node.URI] = e
-				p.updateExitRankLocked(e, now)
+				p.updateExitRankWithPolicyLocked(e, now, pol)
 				p.addExitSlotLocked(e)
 			}
 			e.node = node
@@ -251,7 +351,7 @@ func (p *PublicPool) refreshDispatchLocked(now time.Time) {
 	}
 	if !now.Before(d.pruneAt) {
 		d.pruneAt = now.Add(time.Minute)
-		cutoff := now.Add(-ExitSuccessWindow).Unix()
+		cutoff := now.Add(-pol.successWindow).Unix()
 		for uri := range p.successes {
 			if d.exits[uri] == nil {
 				p.pruneExitSuccessesLocked(uri, cutoff)
@@ -274,9 +374,10 @@ func (p *PublicPool) removeDispatchExitLocked(e *dispatchExit) {
 }
 
 func (p *PublicPool) advanceDispatchLocked(now time.Time) {
+	pol := p.applyDispatchPolicyLocked(now)
 	d := &p.dispatch
 	for d.expiries.Len() > 0 && d.expiries[0].order <= now.Unix() {
-		p.updateExitRankLocked(d.expiries[0].exit, now)
+		p.updateExitRankWithPolicyLocked(d.expiries[0].exit, now, pol)
 	}
 	for d.cooling.Len() > 0 && d.cooling[0].order <= now.UnixNano() {
 		e := heap.Pop(&d.cooling).(*dispatchItem).exit
@@ -297,8 +398,9 @@ func (p *PublicPool) dispatchLocked(now time.Time) (Node, bool) {
 func (p *PublicPool) reserveCandidateLocked(now time.Time, skipped map[string]bool, allocateLease bool) (dispatchReservation, bool) {
 	p.refreshDispatchLocked(now)
 	p.advanceDispatchLocked(now)
+	pol := p.applyDispatchPolicyLocked(now)
 	d := &p.dispatch
-	explore := d.completions/exitExplorationInterval > d.explored
+	explore := pol.explorationInterval > 0 && d.completions/uint64(pol.explorationInterval) > d.explored
 	var popped []*dispatchExit
 	restorePopped := func() {
 		for _, item := range popped {
@@ -326,7 +428,7 @@ func (p *PublicPool) reserveCandidateLocked(now time.Time, skipped map[string]bo
 			}
 		}
 		borrowed := false
-		if e == nil && d.cooling.Len() > 0 {
+		if e == nil && pol.allowBorrowCooling && d.cooling.Len() > 0 {
 			e = d.cooling[rand.IntN(d.cooling.Len())].exit
 			borrowed = true
 		}
@@ -476,6 +578,8 @@ func (p *PublicPool) FlushDispatch() {
 		p.mu.Unlock()
 		return
 	}
+	now := time.Now()
+	pol := p.applyDispatchPolicyLocked(now)
 	state := p.stateLocked()
 	state.Used = maps.Clone(state.Used)
 	state.Bindings = maps.Clone(state.Bindings)
@@ -483,7 +587,7 @@ func (p *PublicPool) FlushDispatch() {
 	state.Names = maps.Clone(state.Names)
 	state.Cooldowns = maps.Clone(state.Cooldowns)
 	state.Successes = make(map[string][]int64, len(p.successes))
-	cutoff := time.Now().Add(-ExitSuccessWindow).Unix()
+	cutoff := now.Add(-pol.successWindow).Unix()
 	for uri, recent := range p.successes {
 		n := len(recent)
 		for n > 0 && recent[n-1] < cutoff {

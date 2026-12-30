@@ -2,6 +2,7 @@ package express
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -172,4 +173,97 @@ func TestFailureSummaryAndResponseProtectSavedKey(t *testing.T) {
 	if strings.Contains(string(err.Body), "saved-secret") || !strings.Contains(string(err.Body), "details") {
 		t.Fatal(err)
 	}
+}
+
+func TestUpstreamFailureNonJSONGRPCStatusMapping(t *testing.T) {
+	cases := []struct {
+		status int
+		want   string
+	}{
+		{400, "INVALID_ARGUMENT"},
+		{401, "UNAUTHENTICATED"},
+		{403, "PERMISSION_DENIED"},
+		{404, "NOT_FOUND"},
+		{408, "DEADLINE_EXCEEDED"},
+		{413, "INVALID_ARGUMENT"},
+		{429, "RESOURCE_EXHAUSTED"},
+		{500, "INTERNAL"},
+		{502, "UNAVAILABLE"},
+		{503, "UNAVAILABLE"},
+		{504, "DEADLINE_EXCEEDED"},
+		{418, "UPSTREAM_ERROR"},
+	}
+	for _, tc := range cases {
+		up := upstreamFailure(tc.status, []byte("plain error text"), "")
+		var env struct {
+			Error struct {
+				Code   int    `json:"code"`
+				Status string `json:"status"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(up.Body, &env); err != nil {
+			t.Fatalf("status=%d invalid json: %v", tc.status, err)
+		}
+		if env.Error.Code != tc.status || env.Error.Status != tc.want {
+			t.Errorf("status=%d got code=%d status=%q, want %q", tc.status, env.Error.Code, env.Error.Status, tc.want)
+		}
+	}
+}
+
+func TestParseRetryAfterAndOpenPreservesRetryAfter(t *testing.T) {
+	t.Run("parse_retry_after_matrix", func(t *testing.T) {
+		future15 := time.Now().Add(15 * time.Second).UTC().Format(http.TimeFormat)
+		future600 := time.Now().Add(600 * time.Second).UTC().Format(http.TimeFormat)
+		past := time.Now().Add(-10 * time.Second).UTC().Format(http.TimeFormat)
+
+		cases := []struct {
+			name   string
+			status int
+			val    string
+			wantLo int
+			wantHi int
+		}{
+			{"429_int", 429, "12", 12, 12},
+			{"503_clamp_high", 503, "999", 300, 300},
+			{"429_zero", 429, "0", 0, 0},
+			{"429_negative", 429, "-5", 0, 0},
+			{"429_invalid", 429, "not-a-date", 0, 0},
+			{"429_http_date", 429, future15, 1, 20},
+			{"503_http_date_clamp", 503, future600, 300, 300},
+			{"429_http_date_past", 429, past, 0, 0},
+			{"500_ignored", 500, "15", 0, 0},
+		}
+		for _, tc := range cases {
+			h := http.Header{}
+			if tc.val != "" {
+				h.Set("Retry-After", tc.val)
+			}
+			got := parseRetryAfter(tc.status, h)
+			if got < tc.wantLo || got > tc.wantHi {
+				t.Errorf("%s: got %d, want [%d, %d]", tc.name, got, tc.wantLo, tc.wantHi)
+			}
+		}
+	})
+
+	t.Run("open_single_attempt_and_redact_preserve_retry_after", func(t *testing.T) {
+		s, _, _ := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "42")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota for secret-key"}}`)
+		})
+		req := managedRequest(t, "a", "generateContent")
+		req.SingleAttempt = true
+		_, _, err := s.Open(context.Background(), req)
+		var up *UpstreamError
+		if !errors.As(err, &up) || up.Status != 429 || up.RetryAfter != 42 {
+			t.Fatalf("expected UpstreamError with RetryAfter=42, got %#v (%v)", up, err)
+		}
+		redacted := RedactPublicFailure(&PublicTerminalError{up}, func(s string) string {
+			return strings.ReplaceAll(s, "secret-key", "[REDACTED]")
+		})
+		var upRedacted *UpstreamError
+		if !errors.As(redacted, &upRedacted) || !IsPublicTerminal(redacted) || upRedacted.RetryAfter != 42 || strings.Contains(string(upRedacted.Body), "secret-key") {
+			t.Fatalf("RedactPublicFailure lost RetryAfter or failed redact: %#v", upRedacted)
+		}
+	})
 }

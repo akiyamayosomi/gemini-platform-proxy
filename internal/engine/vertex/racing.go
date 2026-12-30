@@ -2,8 +2,10 @@ package vertex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/transform"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
@@ -44,7 +46,22 @@ func StreamParallel(ctx context.Context, pool NodePool, cfg config.ConfigProvide
 			var ok bool
 			select {
 			case <-candCtx.Done():
-				return candidateStream{}, context.Cause(candCtx)
+				drainTimer := time.NewTimer(50 * time.Millisecond)
+				for {
+					select {
+					case chunk, ok = <-ch:
+						if !ok {
+							drainTimer.Stop()
+							return candidateStream{}, context.Cause(candCtx)
+						}
+						if chunk.Err != nil {
+							drainTimer.Stop()
+							return candidateStream{}, chunk.Err
+						}
+					case <-drainTimer.C:
+						return candidateStream{}, context.Cause(candCtx)
+					}
+				}
 			case chunk, ok = <-ch:
 			}
 			if !ok {
@@ -104,11 +121,16 @@ func StreamParallel(ctx context.Context, pool NodePool, cfg config.ConfigProvide
 	log.Printf("[Vertex] [Dispatch] 发起 Vertex Express 流式请求, 模型=%s, 请求ID=%s", model, RequestIDFromContext(ctx))
 	winner, err := RunRace(streamCtx, pool, cfg, candidateURI, wrappedOp, WithPreserveRaceCtxOnWin[candidateStream]())
 	if err != nil {
-		// 客户端取消静默早退，不产错误帧
+		ve := NormalizeError(err)
+		// 客户端主动取消静默早退，不产错误帧；持续重试撞超时则交付携带重试记录的超时错误帧。
 		if streamCtx.Err() != nil {
+			if ve.RetryCount > 0 && errors.Is(ve, context.DeadlineExceeded) {
+				yield(StreamChunk{Err: ve})
+				log.Printf("[Vertex] [Dispatch] Vertex Express 流式请求重试超时, 模型=%s, 请求ID=%s, 重试次数=%d", model, RequestIDFromContext(ctx), ve.RetryCount)
+			}
 			return
 		}
-		yield(StreamChunk{Err: NormalizeError(err)})
+		yield(StreamChunk{Err: ve})
 		log.Printf("[Vertex] [Dispatch] Vertex Express 流式请求失败, 模型=%s, 请求ID=%s", model, RequestIDFromContext(ctx))
 		return
 	}

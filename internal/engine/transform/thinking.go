@@ -34,6 +34,9 @@ func thinkingCapabilityFor(model string) (thinkingCapability, bool) {
 	if model == "unknown-model-12345" {
 		return thinkingCapability{}, false
 	}
+	if FamilyFor(model) == FamilyAudio {
+		return thinkingCapability{mechanism: ThinkingUnsupported}, true
+	}
 	if IsImageModel(model) {
 		spec := ImageSpecFor(model)
 		if !spec.SupportsThinking {
@@ -51,6 +54,8 @@ func thinkingCapabilityFor(model string) (thinkingCapability, bool) {
 				levelsMap["中"] = true
 			case "HIGH":
 				levelsMap["高"] = true
+			case "XHIGH":
+				levelsMap["超高"] = true
 			}
 		}
 		return thinkingCapability{

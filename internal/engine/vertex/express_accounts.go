@@ -12,7 +12,7 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 )
 
-var errNoExpressRaceAccounts = errors.New("个人项目池暂无已启用的项目组，请在「个人服务 -> 个人项目池」中添加并启用")
+var errNoExpressRaceAccounts = errors.New("服务端暂无可用的上游配置")
 
 type personalAccountSelectorKey struct{}
 
@@ -77,6 +77,31 @@ func (c *VertexAIClient) selectExpressRaceAccount(ctx context.Context) (config.E
 	}
 	if sel == nil {
 		sel = &personalAccountSelector{}
+	}
+
+	if rot == config.ProjectRotationContinue {
+		n := len(accounts)
+		c.expressAccountMu.Lock()
+		seq := c.expressSeqCursor.Add(1) - 1
+		index := int(seq % uint64(n))
+		if c.expressLastAccount != "" {
+			for i, a := range accounts {
+				if a.ID == c.expressLastAccount {
+					index = (i + 1) % n
+					break
+				}
+			}
+		}
+		selected := accounts[index]
+		c.expressLastAccount = selected.ID
+		c.expressAccountMu.Unlock()
+
+		sel.mu.Lock()
+		sel.started = true
+		sel.nextIdx = (index + 1) % n
+		sel.lastID = selected.ID
+		sel.mu.Unlock()
+		return selected, nil
 	}
 
 	sel.mu.Lock()

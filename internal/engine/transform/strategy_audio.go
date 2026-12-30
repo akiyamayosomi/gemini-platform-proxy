@@ -18,8 +18,14 @@ func (s *AudioStrategy) Family() ModelFamily { return FamilyAudio }
 // FamilyStreamMode 音频 TTS 家族禁用流式通道。
 func (s *AudioStrategy) FamilyStreamMode() StreamMode { return StreamModeForbidden }
 
-// Enhance 默认注入 AUDIO 响应模态并清理音频模型不支持的参数。
+// Enhance 默认注入 AUDIO 响应模态，清理音频不支持的工具，并按 unsupported_thinking_policy 处理思考配置。
 func (s *AudioStrategy) Enhance(req *GeminiRequest, cfg config.ConfigProvider) {
+	if req == nil || req.Unadjusted {
+		return
+	}
+	if config.RequestPolicyFrom(cfg).StripExplicitCache {
+		req.CachedContent = ""
+	}
 	gc := req.GenerationConfig
 	if gc == nil {
 		gc = &GenerationConfig{}
@@ -29,22 +35,21 @@ func (s *AudioStrategy) Enhance(req *GeminiRequest, cfg config.ConfigProvider) {
 		gc.ResponseModalities = []string{"AUDIO"}
 	}
 	req.Tools = nil
-	switch {
-	case isXHighThinking(gc.ThinkingConfig):
-		gc.ThinkingConfig = NormalizeThinkingConfig(gc.ThinkingConfig, s.model)
-	case gc.ThinkingConfig == nil && normalizeThinkingLevelEnum(cfg.DefaultThinkingLevel()) == "XHIGH":
-		gc.ThinkingConfig = &ThinkingConfig{ThinkingLevel: "XHIGH"}
-	default:
-		gc.ThinkingConfig = nil
-	}
+	ApplyThinkingPolicy(req, s.model, cfg)
 }
 
-// Validate 过滤语音工具调用及其余思考档位。
+// Validate 过滤语音工具调用及所有思考配置（含 XHIGH）。
 func (s *AudioStrategy) Validate(req *GeminiRequest) error {
+	if req == nil {
+		return nil
+	}
 	if len(req.Tools) > 0 {
 		return fmt.Errorf("音频模型不支持工具调用")
 	}
-	if req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil && !isXHighThinking(req.GenerationConfig.ThinkingConfig) {
+	if req.ThinkingValidationErr != "" {
+		return fmt.Errorf("%s", req.ThinkingValidationErr)
+	}
+	if req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
 		return fmt.Errorf("音频模型不支持设置 thinkingConfig")
 	}
 	return nil
@@ -54,9 +59,7 @@ func (s *AudioStrategy) Validate(req *GeminiRequest) error {
 func (s *AudioStrategy) Prepare(req *GeminiRequest) {
 	req.Tools = nil
 	if req.GenerationConfig != nil {
-		if !isXHighThinking(req.GenerationConfig.ThinkingConfig) {
-			req.GenerationConfig.ThinkingConfig = nil
-		}
+		req.GenerationConfig.ThinkingConfig = nil
 		if len(req.GenerationConfig.ResponseModalities) == 0 {
 			req.GenerationConfig.ResponseModalities = []string{"AUDIO"}
 		}
@@ -64,25 +67,28 @@ func (s *AudioStrategy) Prepare(req *GeminiRequest) {
 }
 
 // BuildRESTRequest 实现语音家族独占的上行 Vertex REST 请求载荷构建：
-// 过滤 Tools、ToolConfig 及除 XHIGH 外的思考配置。
+// 过滤 Tools、ToolConfig 及所有思考配置。
 func (s *AudioStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg config.ConfigProvider) *GeminiRequest {
 	if req == nil {
 		req = &GeminiRequest{}
 	}
+	policy := config.RequestPolicyFrom(cfg)
 
 	contents := sanitizeContentRolesTyped(req.Contents)
 	contents = filterEmptyContentsTyped(contents)
 
 	gc := prepareNativeGenerationConfig(req.GenerationConfig)
 	if gc != nil {
-		if !isXHighThinking(gc.ThinkingConfig) {
-			gc.ThinkingConfig = nil
-		}
+		gc.ThinkingConfig = nil
 		if len(gc.ResponseModalities) == 0 {
 			gc.ResponseModalities = []string{"AUDIO"}
 		}
 	}
 
+	cachedContent := req.CachedContent
+	if policy.StripExplicitCache {
+		cachedContent = ""
+	}
 	return &GeminiRequest{
 		Contents:          contents,
 		SystemInstruction: req.SystemInstruction,
@@ -90,7 +96,7 @@ func (s *AudioStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 		ToolConfig:        nil, // 语音硬性过滤 ToolConfig
 		SafetySettings:    ResolveSafetySettings(req.SafetySettings, cfg),
 		GenerationConfig:  gc,
-		CachedContent:     req.CachedContent,
+		CachedContent:     cachedContent,
 		ServiceTier:       req.ServiceTier,
 		Store:             req.Store,
 	}

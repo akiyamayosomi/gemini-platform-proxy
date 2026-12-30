@@ -16,9 +16,9 @@ import (
 var (
 	reHTMLScriptStyle       = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
 	reHTMLTag               = regexp.MustCompile(`<[^>]*>`)
-	reQuerySecret           = regexp.MustCompile(`(?i)([?&](?:key|access_token|api_key|continuation_?token)=)[^&\s"']+`)
+	reQuerySecret           = regexp.MustCompile(`(?i)([?&](?:key|access_token|api[-_]?key|continuation_?token)=)[^&\s"']+`)
 	reBearerSecret          = regexp.MustCompile(`(?i)Bearer\s+[^\s"']+`)
-	reTokenPrefix           = regexp.MustCompile(`(?:AQ\.|sk-|vx1\.)[A-Za-z0-9_.-]+`)
+	reTokenPrefix           = regexp.MustCompile(`(?:AQ\.|sk-|vx1\.|vxe1\.|dp1\.|ya29\.|AIza)[A-Za-z0-9_.-]+`)
 	reURLAuth               = regexp.MustCompile(`(https?://)[^/@\s]+@`)
 	reContinuationTokenJSON = regexp.MustCompile(`(?i)("continuation_?token"\s*:\s*")((?:\\.|[^"\\])+)(")`)
 )

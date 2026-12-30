@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
@@ -181,6 +182,143 @@ func TestPublicAccountsSequentialAndRandomModes(t *testing.T) {
 		}
 		if len(starts) < 2 {
 			t.Fatalf("random mode always picked same initial key: %v", starts)
+		}
+	})
+}
+
+func TestPublicAccountsContinueMode(t *testing.T) {
+	pool := express.NewPublicPool(express.Options{}, "")
+
+	t.Run("continues_from_next_after_last_attempt_across_retries_and_requests", func(t *testing.T) {
+		userA := []PublicAccount{
+			{ProjectID: "user-a-cont-p1", Key: "cont-k1"},
+			{ProjectID: "user-a-cont-p2", Key: "cont-k2"},
+			{ProjectID: "user-a-cont-p3", Key: "cont-k3"},
+		}
+		userB := []PublicAccount{
+			{ProjectID: "user-b-cont-p1", Key: "cont-b1"},
+			{ProjectID: "user-b-cont-p2", Key: "cont-b2"},
+		}
+		baseCtx := WithPublicProjectRotation(context.Background(), config.ProjectRotationContinue)
+
+		// 请求 1：首发 cont-k1，429 重试 cont-k2
+		ctx1, close1 := WithPublicAccounts(baseCtx, userA, false, pool)
+		r1a1, _, _, err := PublicRaceFrom(ctx1).nextAccount()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1a2, _, _, err := PublicRaceFrom(ctx1).nextAccount()
+		if err != nil {
+			t.Fatal(err)
+		}
+		close1()
+		if r1a1.APIKey != "cont-k1" || r1a2.APIKey != "cont-k2" {
+			t.Fatalf("req1 attempts=%s,%s want cont-k1,cont-k2", r1a1.APIKey, r1a2.APIKey)
+		}
+
+		// 另一用户独立桶不打乱 userA
+		ctxB, closeB := WithPublicAccounts(baseCtx, userB, false, pool)
+		bAcc, _, _, err := PublicRaceFrom(ctxB).nextAccount()
+		closeB()
+		if err != nil || bAcc.APIKey != "cont-b1" {
+			t.Fatalf("userB first continue key=%s err=%v, want cont-b1", bAcc.APIKey, err)
+		}
+
+		// 创建一个从未调用 nextAccount 的请求，不得白白消耗游标
+		_, closeUnused := WithPublicAccounts(baseCtx, userA, false, pool)
+		closeUnused()
+
+		// 请求 2：首发必须紧接 cont-k2 的下一个 cont-k3，重试 cont-k1
+		ctx2, close2 := WithPublicAccounts(baseCtx, userA, false, pool)
+		r2a1, _, _, err := PublicRaceFrom(ctx2).nextAccount()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2a2, _, _, err := PublicRaceFrom(ctx2).nextAccount()
+		if err != nil {
+			t.Fatal(err)
+		}
+		close2()
+		if r2a1.APIKey != "cont-k3" || r2a2.APIKey != "cont-k1" {
+			t.Fatalf("req2 attempts=%s,%s want cont-k3,cont-k1", r2a1.APIKey, r2a2.APIKey)
+		}
+
+		// 请求 3：采用先 WithPublicAccounts 再 WithPublicProjectRotation(continue) 顺序，首发应接 cont-k2
+		ctx3, close3 := WithPublicAccounts(context.Background(), userA, false, pool)
+		ctx3 = WithPublicProjectRotation(ctx3, config.ProjectRotationContinue)
+		r3a1, _, _, err := PublicRaceFrom(ctx3).nextAccount()
+		close3()
+		if err != nil || r3a1.APIKey != "cont-k2" {
+			t.Fatalf("req3 late-rotation first key=%s err=%v, want cont-k2", r3a1.APIKey, err)
+		}
+	})
+
+	t.Run("concurrent_requests_do_not_stampede_first_key", func(t *testing.T) {
+		accounts := []PublicAccount{
+			{ProjectID: "user-conc-cont-p1", Key: "ck-1"},
+			{ProjectID: "user-conc-cont-p2", Key: "ck-2"},
+			{ProjectID: "user-conc-cont-p3", Key: "ck-3"},
+		}
+		baseCtx := WithPublicProjectRotation(context.Background(), config.ProjectRotationContinue)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		counts := map[string]int{}
+		for range 150 {
+			wg.Go(func() {
+				ctx, closeReq := WithPublicAccounts(baseCtx, accounts, false, pool)
+				defer closeReq()
+				race := PublicRaceFrom(ctx)
+				for range 2 {
+					acc, _, _, err := race.nextAccount()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					mu.Lock()
+					counts[acc.APIKey]++
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		if counts["ck-1"] != 100 || counts["ck-2"] != 100 || counts["ck-3"] != 100 {
+			t.Fatalf("concurrent continue distribution uneven: %v", counts)
+		}
+	})
+
+	t.Run("account_count_changes_safely_modulo", func(t *testing.T) {
+		baseCtx := WithPublicProjectRotation(context.Background(), config.ProjectRotationContinue)
+		three := []PublicAccount{
+			{ProjectID: "user-resize-p1", Key: "rk-1"},
+			{ProjectID: "user-resize-p2", Key: "rk-2"},
+			{ProjectID: "user-resize-p3", Key: "rk-3"},
+		}
+		two := three[:2]
+		one := three[:1]
+		four := append(append([]PublicAccount(nil), three...), PublicAccount{ProjectID: "user-resize-p4", Key: "rk-4"})
+
+		for _, group := range [][]PublicAccount{three, two, four, one, three} {
+			ctx, closeReq := WithPublicAccounts(baseCtx, group, false, pool)
+			race := PublicRaceFrom(ctx)
+			for range len(group) + 2 {
+				acc, _, _, err := race.nextAccount()
+				if err != nil {
+					closeReq()
+					t.Fatalf("resize group len=%d failed: %v", len(group), err)
+				}
+				found := false
+				for _, g := range group {
+					if g.Key == acc.APIKey && g.ProjectID == acc.ProjectID {
+						found = true
+						break
+					}
+				}
+				if !found {
+					closeReq()
+					t.Fatalf("selected account %+v not in active group %+v", acc, group)
+				}
+			}
+			closeReq()
 		}
 	})
 }

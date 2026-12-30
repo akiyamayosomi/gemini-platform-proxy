@@ -112,12 +112,11 @@ func RunRace[T any](ctx context.Context, pool NodePool, cfg config.ConfigProvide
 				err = NewInternalError(fmt.Sprintf("Express race panic: %v", recovered), nil)
 			}
 			if cause := context.Cause(lifetime.ctx); cause != nil {
-				err = cause
+				if ve := asVertexError(err); ve == nil || ve.RetryCount == 0 {
+					err = cause
+				}
 			}
-			select {
-			case resCh <- raceResult[T]{val: value, err: err}:
-			case <-ctxRace.Done():
-			}
+			resCh <- raceResult[T]{val: value, err: err}
 		}()
 		value, err = run(candCtx)
 	}()
@@ -126,6 +125,15 @@ func RunRace[T any](ctx context.Context, pool NodePool, cfg config.ConfigProvide
 	case <-ctx.Done():
 		lifetime.close()
 		cancel()
+		waitTimer := time.NewTimer(100 * time.Millisecond)
+		defer waitTimer.Stop()
+		select {
+		case res := <-resCh:
+			if ve := asVertexError(res.err); ve != nil && ve.RetryCount > 0 {
+				return zero, ve
+			}
+		case <-waitTimer.C:
+		}
 		return zero, NormalizeError(ctx.Err())
 	case res := <-resCh:
 		reqID := RequestIDFromContext(ctx)
@@ -158,6 +166,9 @@ func RunRace[T any](ctx context.Context, pool NodePool, cfg config.ConfigProvide
 
 		lifetime.close()
 		if isContextClass(res.err) {
+			if ve := asVertexError(res.err); ve != nil && ve.RetryCount > 0 {
+				return zero, ve
+			}
 			if ctx.Err() != nil {
 				return zero, NormalizeError(ctx.Err())
 			}

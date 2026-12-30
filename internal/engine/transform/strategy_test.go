@@ -8,14 +8,20 @@ import (
 
 type mockConfigProvider struct {
 	config.ConfigProvider
-	defaultThinkingLevel      string
-	defaultImageSize          string
-	defaultResponseModalities string
-	forceMax                  bool
-	forceReturnThoughts       bool
-	stripTrailingThoughts     bool
-	safetyMode                string
-	safetySettings            map[string]string
+	defaultThinkingLevel         string
+	defaultImageSize             string
+	defaultResponseModalities    string
+	forceMax                     bool
+	forceReturnThoughts          bool
+	stripTrailingThoughts        bool
+	nonStreamMode                string
+	unsupportedThinkingPolicy    string
+	mixedToolsPolicy             string
+	antiTruncateOtherToolsPolicy string
+	injectStreamToolArgs         bool
+	safetyMode                   string
+	safetySettings               map[string]string
+	policyOverride               *config.EffectiveRequestPolicy
 }
 
 func (m *mockConfigProvider) DefaultThinkingLevel() string      { return m.defaultThinkingLevel }
@@ -24,6 +30,30 @@ func (m *mockConfigProvider) DefaultResponseModalities() string { return m.defau
 func (m *mockConfigProvider) ForceMaxOutputTokens() bool        { return m.forceMax }
 func (m *mockConfigProvider) ForceReturnThoughts() bool         { return m.forceReturnThoughts }
 func (m *mockConfigProvider) StripTrailingThoughts() bool       { return m.stripTrailingThoughts }
+func (m *mockConfigProvider) NonStreamMode() string {
+	return config.NormalizeNonStreamMode(m.nonStreamMode)
+}
+func (m *mockConfigProvider) UnsupportedThinkingPolicy() string {
+	return config.NormalizeUnsupportedThinkingPolicy(m.unsupportedThinkingPolicy)
+}
+func (m *mockConfigProvider) MixedToolsPolicy() string {
+	return config.NormalizeMixedToolsPolicy(m.mixedToolsPolicy)
+}
+func (m *mockConfigProvider) AntiTruncateOtherToolsPolicy() string {
+	return config.NormalizeAntiTruncateOtherToolsPolicy(m.antiTruncateOtherToolsPolicy)
+}
+func (m *mockConfigProvider) InjectStreamToolArgs() bool       { return m.injectStreamToolArgs }
+func (m *mockConfigProvider) ForceConvertTrailingSystem() bool { return false }
+func (m *mockConfigProvider) ErrorResponseMode() string        { return config.DefaultErrorResponseMode }
+func (m *mockConfigProvider) TakeoverModeSettings() config.TakeoverModeSettings {
+	return config.DefaultTakeoverModeSettings()
+}
+func (m *mockConfigProvider) RequestPolicy() config.EffectiveRequestPolicy {
+	if m.policyOverride != nil {
+		return config.NormalizeEffectiveRequestPolicy(*m.policyOverride)
+	}
+	return config.RegularRequestPolicy(m)
+}
 func (m *mockConfigProvider) SafetySettingsMode() string {
 	if m.safetyMode == "" {
 		return config.SafetyModeReplace
@@ -125,10 +155,10 @@ func TestStrategies_IsValidChunk(t *testing.T) {
 		t.Error("imageChunk should be valid for ImageStrategy")
 	}
 
-	// 5. 纯生图模型 (gemini-3-pro-image / imagen) 的纯文本 Chunk -> 拦截
-	pureImageSt := &ImageStrategy{model: "gemini-3-pro-image"}
+	// 5. 纯生图模型 (imagen) 的纯文本 Chunk -> 拦截
+	pureImageSt := &ImageStrategy{model: "imagen-3.0-generate-002"}
 	if pureImageSt.IsValidChunk(textChunk) {
-		t.Error("textChunk should NOT be valid for pure image strategy (gemini-3-pro-image)")
+		t.Error("textChunk should NOT be valid for pure image strategy (imagen-3.0-generate-002)")
 	}
 }
 

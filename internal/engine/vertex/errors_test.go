@@ -1,10 +1,13 @@
 package vertex
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
 )
 
 // ── NormalizeError 内核兼容性 ──
@@ -161,5 +164,71 @@ func TestParseErrorResponse_DetailsExtraction(t *testing.T) {
 				t.Errorf("details.reason=%q, want %q", got, c.wantDetail)
 			}
 		})
+	}
+}
+
+func TestParseErrorResponse_PreservesFullDetailsList(t *testing.T) {
+	payload := `{"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"},{"@type":"type.googleapis.com/google.rpc.Help","links":[{"url":"https://example.com"}]}]}}`
+	ve := parseErrorResponse(payload)
+	if ve == nil {
+		t.Fatal("expected *VertexError")
+	}
+	if len(ve.DetailsList) != 2 {
+		t.Fatalf("DetailsList len=%d, want 2: %#v", len(ve.DetailsList), ve.DetailsList)
+	}
+	if got, _ := ve.Details["reason"].(string); got != "API_KEY_INVALID" {
+		t.Errorf("Details first item mismatch: %#v", ve.Details)
+	}
+	second, ok := ve.DetailsList[1].(map[string]any)
+	if !ok || second["@type"] != "type.googleapis.com/google.rpc.Help" {
+		t.Errorf("DetailsList[1] mismatch: %#v", ve.DetailsList[1])
+	}
+}
+
+func TestRaiseForStatus_GRPCNotFoundAndPayloadTooLarge(t *testing.T) {
+	nf := raiseForStatus(5, "", "not found", nil, "")
+	if nf.Code != 404 || nf.Status != StatusNotFound || nf.Kind != "notfound" {
+		t.Fatalf("gRPC code 5 should map to 404 notfound, got %#v", nf)
+	}
+	unavail := raiseForStatus(14, "", "unavailable", nil, "")
+	if unavail.Code != 503 || unavail.Status != StatusUnavailable || unavail.Kind != "unavailable" {
+		t.Fatalf("gRPC code 14 should map to 503 unavailable, got %#v", unavail)
+	}
+	ptl := NewPayloadTooLargeError("too large", errors.New("limit"))
+	if ptl.Code != 413 || ptl.Status != StatusInvalidArgument || ptl.Kind != "payload_too_large" || ptl.Unwrap() == nil {
+		t.Fatalf("NewPayloadTooLargeError mismatch: %#v", ptl)
+	}
+	ptlParsed := raiseForStatus(413, StatusInvalidArgument, "payload too large", nil, "")
+	if ptlParsed.Code != 413 || ptlParsed.Kind != "payload_too_large" {
+		t.Fatalf("raiseForStatus(413) mismatch: %#v", ptlParsed)
+	}
+}
+
+func TestPublicRaceError_PropagatesRetryAfterAndDetailsList(t *testing.T) {
+	body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota","details":[{"reason":"RATE_LIMIT_EXCEEDED"},{"reason":"EXTRA"}]}}`)
+	ve := publicRaceError(&express.UpstreamError{Status: 429, Body: body, RetryAfter: 25})
+	if ve.Code != 429 || ve.RetryAfter != 25 || len(ve.DetailsList) != 2 {
+		t.Fatalf("publicRaceError mismatch: code=%d retryAfter=%d detailsList=%d", ve.Code, ve.RetryAfter, len(ve.DetailsList))
+	}
+}
+
+func TestNormalizeError_ErrNoNodesAndRetryContextError(t *testing.T) {
+	noNodes := NormalizeError(express.ErrNoNodes)
+	if noNodes.Code != 503 || noNodes.Kind != "unavailable" || noNodes.Message != "当前无可用出口线路" || !errors.Is(noNodes, express.ErrNoNodes) {
+		t.Fatalf("NormalizeError(ErrNoNodes) mismatch: %#v", noNodes)
+	}
+
+	retryVE := (&VertexError{
+		Code:               504,
+		Status:             "DEADLINE_EXCEEDED",
+		Kind:               "timeout",
+		Message:            context.DeadlineExceeded.Error(),
+		RetryCount:         3,
+		LastUpstreamStatus: 429,
+		LastUpstreamError:  "RESOURCE_EXHAUSTED: quota",
+	}).WithCause(context.DeadlineExceeded)
+	got := NormalizeError(retryVE)
+	if got != retryVE || got.RetryCount != 3 || got.LastUpstreamStatus != 429 || got.LastUpstreamError != "RESOURCE_EXHAUSTED: quota" || !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("NormalizeError swallowed retry context VertexError: %#v", got)
 	}
 }

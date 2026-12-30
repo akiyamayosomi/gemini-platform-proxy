@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,12 +20,146 @@ import (
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/transform"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/diagnostics"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/spool"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/stats"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/transport"
 )
 
 var expressFinishGraceTimeout = 3 * time.Second
+
+var (
+	rePersonalProjectResource  = regexp.MustCompile(`(?i)\bprojects/[A-Za-z0-9_.-]+`)
+	reRetrySummaryURL          = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|socks5|socks4a?|socks4|vless|vmess|trojan|ssr?|hy2|hysteria2|tuic|express-race)://[^\s"'<>]+`)
+	reRetrySummaryQuerySecret  = regexp.MustCompile(`(?i)([?&](?:key|access_token|api[-_]?key|continuation_?token)=)[^&\s"']+`)
+	reRetrySummaryHeaderSecret = regexp.MustCompile(`(?i)(\b(?:x-goog-api-key|api[-_]?key)\s*[:=]\s*)[^\s"',;]+`)
+	reRetrySummaryBearer       = regexp.MustCompile(`(?i)Bearer\s+[^\s"']+`)
+	reRetrySummaryTokenPrefix  = regexp.MustCompile(`(?:AQ\.|sk-|vx1\.|vxe1\.|dp1\.|ya29\.|AIza)[A-Za-z0-9_.-]+`)
+	reRetrySummaryTCPAddr      = regexp.MustCompile(`(?i)\b(?:dial|read|write|connect|proxyconnect)\s+(?:tcp[46]?|udp[46]?|unix)\s+(?:\[[^\s\]]+\](?::\d+)?|[0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F](?::\d+)?|[^\s:]+(?::\d+)?|:\d+)(?:\s*->\s*(?:\[[^\s\]]+\](?::\d+)?|[0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F](?::\d+)?|[^\s:]+(?::\d+)?|:\d+))?:?`)
+)
+
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+func redactPersonalString(value, projectID, apiKey string) string {
+	if value == "" {
+		return value
+	}
+	value = rePersonalProjectResource.ReplaceAllString(value, "projects/[REDACTED]")
+	value = redactContinuationString(value, projectID, apiKey)
+	return value
+}
+
+func sanitizeRetryErrorSummary(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = redactContinuationTokenFields(s)
+	s = reRetrySummaryURL.ReplaceAllString(s, "[REDACTED]")
+	s = reRetrySummaryQuerySecret.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reRetrySummaryHeaderSecret.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reRetrySummaryBearer.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = reRetrySummaryTokenPrefix.ReplaceAllString(s, "[REDACTED]")
+	s = reRetrySummaryTCPAddr.ReplaceAllString(s, "network connection")
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > 300 {
+		s = string(runes[:300]) + "…"
+	}
+	return s
+}
+
+func isUpstreamRetryableError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	var upstream *express.UpstreamError
+	if errors.As(err, &upstream) {
+		return true
+	}
+	if ve := asVertexError(err); ve != nil {
+		return !errors.Is(ve, context.Canceled) && !errors.Is(ve, context.DeadlineExceeded)
+	}
+	return ctx.Err() == nil
+}
+
+func recordExpressRetryFailure(err error, retryCount *int, lastStatus *int, lastSummary *string) {
+	if err == nil {
+		return
+	}
+	*retryCount++
+	var upstream *express.UpstreamError
+	if errors.As(err, &upstream) {
+		*lastStatus = upstream.Status
+		if ve := parseErrorResponse(string(upstream.Body)); ve != nil && (ve.Message != "" || ve.Status != "") {
+			summary := ve.Message
+			if ve.Status != "" && summary != "" && !strings.HasPrefix(strings.ToUpper(summary), strings.ToUpper(ve.Status)) {
+				summary = ve.Status + ": " + summary
+			} else if summary == "" {
+				summary = ve.Status
+			}
+			*lastSummary = sanitizeRetryErrorSummary(summary)
+			return
+		}
+		*lastSummary = sanitizeRetryErrorSummary(upstream.Error())
+		return
+	}
+	if ve := asVertexError(err); ve != nil {
+		*lastStatus = ve.Code
+		summary := ve.Message
+		if ve.Status != "" && summary != "" && !strings.HasPrefix(strings.ToUpper(summary), strings.ToUpper(ve.Status)) {
+			summary = ve.Status + ": " + summary
+		} else if summary == "" {
+			summary = ve.Status
+		}
+		*lastSummary = sanitizeRetryErrorSummary(summary)
+		return
+	}
+	switch {
+	case errors.Is(err, express.ErrAttemptWaitTimeout), errors.Is(err, errCandidateRaceTimeout):
+		*lastStatus = http.StatusGatewayTimeout
+		*lastSummary = "上游首包等待超时"
+	case errors.Is(err, express.ErrIdleTimeout):
+		*lastStatus = http.StatusGatewayTimeout
+		*lastSummary = "上游响应空闲超时"
+	default:
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			*lastStatus = http.StatusBadGateway
+			if netErr.Timeout() {
+				*lastSummary = "上游网络连接超时"
+			} else {
+				*lastSummary = sanitizeRetryErrorSummary(err.Error())
+			}
+			return
+		}
+		*lastStatus = NormalizeError(err).Code
+		*lastSummary = sanitizeRetryErrorSummary(err.Error())
+	}
+}
+
+func newRetryContextError(ctx context.Context, retryCount, lastStatus int, lastErr string) *VertexError {
+	cause := context.Cause(ctx)
+	if cause == nil {
+		cause = ctx.Err()
+	}
+	ve := NewContextError(cause)
+	if errors.Is(cause, context.DeadlineExceeded) {
+		ve.Code = http.StatusGatewayTimeout
+		ve.Status = "DEADLINE_EXCEEDED"
+		ve.Kind = "timeout"
+	}
+	ve.RetryCount = retryCount
+	ve.LastUpstreamStatus = lastStatus
+	ve.LastUpstreamError = lastErr
+	return ve
+}
 
 const expressRaceDirectURI = "express-race://direct"
 const expressRaceProxyURI = "express-race://proxy"
@@ -131,14 +267,26 @@ func (c *VertexAIClient) expressRaceBodyWithOptions(ctx context.Context, model s
 	stats.UpdateReq(RequestIDFromContext(ctx), func(a *stats.ActiveRequest) {
 		a.ThoughtKeepalive = stripThoughts
 	})
-	payload := strategy.BuildRESTRequest(model, effectiveReq, c.cfg)
-	// 按实际发往上游的流式或非流式动作决定是否保留 streamFunctionCallArguments。
-	if len(argumentStream) > 0 && !argumentStream[0] && effectiveReq.ForcedToolName != "" && payload.ToolConfig != nil && payload.ToolConfig.FunctionCallingConfig != nil {
+	effCfg := config.ProviderForContext(ctx, c.cfg)
+	payload := strategy.BuildRESTRequest(model, effectiveReq, effCfg)
+	// 按实际发往上游的流式或非流式动作决定是否保留 streamFunctionCallArguments，绝不在非流式请求中误注入。
+	if len(argumentStream) > 0 && !argumentStream[0] && payload.ToolConfig != nil && payload.ToolConfig.FunctionCallingConfig != nil {
 		toolCopy := *payload.ToolConfig
 		functionCopy := *payload.ToolConfig.FunctionCallingConfig
 		functionCopy.StreamFunctionCallArguments = false
-		toolCopy.FunctionCallingConfig = &functionCopy
-		payload.ToolConfig = &toolCopy
+		if effectiveReq.ForcedToolName == "" &&
+			(effectiveReq.ToolConfig == nil || effectiveReq.ToolConfig.FunctionCallingConfig == nil) &&
+			functionCopy.Mode == "" && len(functionCopy.AllowedFunctionNames) == 0 {
+			toolCopy.FunctionCallingConfig = nil
+			if toolCopy.RetrievalConfig == nil {
+				payload.ToolConfig = nil
+			} else {
+				payload.ToolConfig = &toolCopy
+			}
+		} else {
+			toolCopy.FunctionCallingConfig = &functionCopy
+			payload.ToolConfig = &toolCopy
+		}
 	}
 
 	if err := json.NewEncoder(body).Encode(payload); err != nil {
@@ -234,6 +382,47 @@ func (c *VertexAIClient) expressRaceWait(ctx context.Context, attempt int, err e
 	return sleepCtx(ctx, delay)
 }
 
+// retryWithToolSignaturesForPolicy 在默认缺签补齐基础上支持接管模式的 force_thought_signature_fallback 强制开关。
+func (c *VertexAIClient) retryWithToolSignaturesForPolicy(ctx context.Context, model string, req *transform.GeminiRequest, body *spool.Buffer, err error) (context.Context, *spool.Buffer) {
+	if expressSignatureFallbackApplied(ctx) || !missingExpressToolSignature(err) {
+		return ctx, nil
+	}
+	policy := config.RequestPolicyFromContext(ctx, c.cfg)
+	if req == nil || req.Unadjusted || !policy.ForceThoughtSignatureFallback {
+		return c.retryWithToolSignatures(ctx, model, req, body, err)
+	}
+	var trailer string
+	if req.ForcedToolName != "" && !req.Unadjusted {
+		settings := req.ForcedToolSettings
+		if settings == nil {
+			effCfg := config.ProviderForContext(ctx, c.cfg)
+			configured := config.DefaultForcedToolSettings()
+			if effCfg != nil {
+				configured = effCfg.ForcedToolSettings()
+			}
+			settings = &configured
+		}
+		if instruction, ok := transform.BuildConfiguredControlMessage(req.ForcedToolName, req.Continuation, *settings); ok {
+			trailer = instruction.Parts[0].Text
+		}
+	}
+	replacement, count, patchErr := patchExpressToolSignatures(body, trailer)
+	if patchErr != nil {
+		log.Printf("[ExpressRace] request=%s thought_signature_fallback=build_failed", RequestIDFromContext(ctx))
+		return ctx, nil
+	}
+	if count == 0 {
+		return ctx, nil
+	}
+	diagnostics.RecordThoughtSignatureFallback(ctx, transform.SkipThoughtSentinel, count)
+	stats.UpdateReq(RequestIDFromContext(ctx), func(a *stats.ActiveRequest) {
+		a.SignatureFallback = true
+	})
+	log.Printf("[ExpressRace] request=%s thought_signature_fallback=%s patched_calls=%d forced=true",
+		RequestIDFromContext(ctx), transform.SkipThoughtSentinel, count)
+	return context.WithValue(ctx, expressSignatureFallbackKey{}, &signatureFallbackState{}), replacement
+}
+
 func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, req *transform.GeminiRequest, strategy transform.ModelStrategy) <-chan StreamChunk {
 	ch := make(chan StreamChunk, 64)
 	go func() {
@@ -247,12 +436,25 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 			return
 		}
 		defer func() { _ = body.Close() }()
-		argumentStreaming := transform.RequestsNativeToolArguments(model, req)
+		argumentStreaming := transform.ShouldStreamToolArguments(model, req, config.ProviderForContext(ctx, c.cfg))
 		if argumentStreaming {
 			log.Printf("[ToolTransport] request=%s model=%s streamFunctionCallArguments=requested", RequestIDFromContext(ctx), model)
 		}
 		if PublicRaceFrom(ctx) == nil {
 			ctx = c.withPersonalAccountRotation(ctx)
+		}
+		var (
+			retryCount         int
+			lastUpstreamStatus int
+			lastUpstreamError  string
+		)
+		emitRetryContextErr := func() {
+			if retryCount > 0 && ctx.Err() != nil {
+				select {
+				case ch <- StreamChunk{Err: newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)}:
+				default:
+				}
+			}
 		}
 		for attempt := 1; ctx.Err() == nil; attempt++ {
 			if PublicRaceFrom(ctx) == nil && !c.cfg.PersonalGatewayEnabled() {
@@ -271,6 +473,12 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 				}
 			}, req.ForcedToolName)
 			if ctx.Err() != nil {
+				if !committed {
+					if isUpstreamRetryableError(ctx, err) {
+						recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+					}
+					emitRetryContextErr()
+				}
 				return
 			}
 			if !committed {
@@ -283,7 +491,7 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 					}
 					return
 				}
-				if nextCtx, replacement := c.retryWithToolSignatures(ctx, model, req, body, err); replacement != nil {
+				if nextCtx, replacement := c.retryWithToolSignaturesForPolicy(ctx, model, req, body, err); replacement != nil {
 					_ = body.Close()
 					ctx, body = nextCtx, replacement
 					continue
@@ -316,6 +524,7 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 				continue
 			}
 			if express.IsPublicImmediateRetry(err) {
+				recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
 				continue
 			}
 			if committed {
@@ -339,17 +548,20 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 				}
 				return
 			}
-			if errors.Is(err, errNoExpressRaceAccounts) {
+			if errors.Is(err, errNoExpressRaceAccounts) || errors.Is(err, express.ErrNoNodes) {
 				select {
 				case ch <- StreamChunk{Err: NormalizeError(err)}:
 				case <-ctx.Done():
 				}
 				return
 			}
+			recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
 			if c.expressRaceWait(ctx, attempt, err) != nil {
+				emitRetryContextErr()
 				return
 			}
 		}
+		emitRetryContextErr()
 	}()
 	return ch
 }
@@ -363,6 +575,11 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 	if PublicRaceFrom(ctx) == nil {
 		ctx = c.withPersonalAccountRotation(ctx)
 	}
+	var (
+		retryCount         int
+		lastUpstreamStatus int
+		lastUpstreamError  string
+	)
 	for attempt := 1; ctx.Err() == nil; attempt++ {
 		if PublicRaceFrom(ctx) == nil && !c.cfg.PersonalGatewayEnabled() {
 			return nil, context.Canceled
@@ -373,12 +590,18 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 			return true
 		})
 		if ctx.Err() != nil {
+			if isUpstreamRetryableError(ctx, err) {
+				recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+			}
+			if retryCount > 0 {
+				return nil, newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)
+			}
 			return nil, context.Cause(ctx)
 		}
 		if ve := asVertexError(err); ve != nil && ve.Kind == "safety" {
 			return nil, ve
 		}
-		if nextCtx, replacement := c.retryWithToolSignatures(ctx, model, req, body, err); replacement != nil {
+		if nextCtx, replacement := c.retryWithToolSignaturesForPolicy(ctx, model, req, body, err); replacement != nil {
 			_ = body.Close()
 			ctx, body = nextCtx, replacement
 			continue
@@ -387,13 +610,14 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 			return nil, terminal
 		}
 		if express.IsPublicImmediateRetry(err) {
+			recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
 			continue
 		}
 		if terminal := expressRaceTerminalError(err); terminal != nil {
 			return nil, terminal
 		}
-		if errors.Is(err, errNoExpressRaceAccounts) {
-			return nil, err
+		if errors.Is(err, errNoExpressRaceAccounts) || errors.Is(err, express.ErrNoNodes) {
+			return nil, NormalizeError(err)
 		}
 		hadAttemptErr := err != nil
 		var response *transform.GeminiResponse
@@ -415,9 +639,16 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 				return nil, terminal
 			}
 		}
+		recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
 		if err = c.expressRaceWait(ctx, attempt, err); err != nil {
+			if ctx.Err() != nil && retryCount > 0 {
+				return nil, newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)
+			}
 			return nil, err
 		}
+	}
+	if ctx.Err() != nil && retryCount > 0 {
+		return nil, newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)
 	}
 	return nil, context.Cause(ctx)
 }
@@ -431,6 +662,7 @@ func (c *VertexAIClient) expressRaceAttempt(ctx context.Context, model string, b
 	}
 	exSettings := c.cfg.ExpressSettings()
 	public := PublicRaceFrom(ctx)
+	var account config.ExpressRaceAccount
 	if public != nil {
 		defer func() {
 			if resultErr == nil {
@@ -445,6 +677,9 @@ func (c *VertexAIClient) expressRaceAttempt(ctx context.Context, model string, b
 				if copy.Details != nil {
 					copy.Details = redactDetailsMap(copy.Details, public.redact)
 				}
+				if len(copy.DetailsList) > 0 {
+					copy.DetailsList = redactDetailsList(copy.DetailsList, public.redact)
+				}
 				resultErr = &copy
 			}
 		}()
@@ -452,11 +687,40 @@ func (c *VertexAIClient) expressRaceAttempt(ctx context.Context, model string, b
 		if public.IsDirect() {
 			mode = "direct"
 		}
+	} else {
+		defer func() {
+			if resultErr == nil {
+				return
+			}
+			redact := func(s string) string {
+				return redactPersonalString(s, account.ProjectID, account.APIKey)
+			}
+			resultErr = express.RedactPublicFailure(resultErr, redact)
+			var ve *VertexError
+			if errors.As(resultErr, &ve) {
+				copied := *ve
+				copied.Message = redact(copied.Message)
+				copied.UpstreamResponse = redact(copied.UpstreamResponse)
+				if copied.Details != nil {
+					copied.Details = redactDetailsMap(copied.Details, redact)
+				}
+				if len(copied.DetailsList) > 0 {
+					copied.DetailsList = redactDetailsList(copied.DetailsList, redact)
+				}
+				resultErr = &copied
+				return
+			}
+			var up *express.UpstreamError
+			if !errors.As(resultErr, &up) {
+				if msg := redact(resultErr.Error()); msg != resultErr.Error() {
+					resultErr = &redactedError{msg: msg, cause: resultErr}
+				}
+			}
+		}()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var account config.ExpressRaceAccount
 	location := exSettings.Location
 	var err error
 	if public != nil {
@@ -814,9 +1078,13 @@ func (c *VertexAIClient) expressRaceAttempt(ctx context.Context, model string, b
 				if err := toolStream.Rewrite(chunk); err != nil {
 					return false, newToolTransportError(err)
 				}
-				if chunk.PromptFeedback != nil && chunk.PromptFeedback.BlockReason != "" && chunk.PromptFeedback.BlockReason != "BLOCK_REASON_UNSPECIFIED" {
+				if chunk.PromptFeedback != nil && chunk.PromptFeedback.BlockReason != "" && chunk.PromptFeedback.BlockReason != "BLOCK_REASON_UNSPECIFIED" && chunk.PromptFeedback.BlockReason != "BLOCKED_REASON_UNSPECIFIED" {
 					checkpoint = ""
-					return false, NewSafetyError("Express prompt blocked", chunk.PromptFeedback.BlockReason, nil)
+					msg := strings.TrimSpace(chunk.PromptFeedback.BlockReasonMessage)
+					if msg == "" {
+						msg = "Express prompt blocked"
+					}
+					return false, NewSafetyError(msg, chunk.PromptFeedback.BlockReason, nil)
 				}
 				if transform.IsSafetyFinishReason(finish) {
 					checkpoint = ""

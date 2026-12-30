@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 )
 
 // ---- 请求转换 ----
@@ -251,24 +253,50 @@ func TestOpenAIChatToGemini_ResponseFormatJSON(t *testing.T) {
 
 func TestOpenAIChatToGemini_ThinkingLevelRespectsWhitelist(t *testing.T) {
 	// gemini-3.7-flash 的 AllowedLevels 为 LOW/MEDIUM/HIGH（无 MINIMAL）：
-	// 请求 minimal 必须降级到白名单内档位，否则下游 Validate 会返 400。
+	// 按 unsupported_thinking_policy 分别执行报错 / 回退默认 / 移除。
 	in := &OpenAIChatRequest{
 		Model:           "gemini-3.7-flash",
 		Messages:        []OpenAIMessage{{Role: "user", Content: "hi"}},
 		ReasoningEffort: "minimal",
 	}
-	out, _, err := OpenAIChatToGemini(in, "gemini-3.7-flash", nil)
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	tc := out.GenerationConfig.ThinkingConfig
-	if tc == nil {
-		t.Fatal("ThinkingConfig 未生成")
-	}
-	spec := TextSpecFor("gemini-3.7-flash")
-	if !spec.AllowedLevels[tc.ThinkingLevel] {
-		t.Errorf("档位 %q 不在白名单 %v 内", tc.ThinkingLevel, spec.AllowedLevels)
-	}
+
+	t.Run("error policy rejects unsupported minimal", func(t *testing.T) {
+		if _, _, err := OpenAIChatToGemini(in, "gemini-3.7-flash", nil); err == nil {
+			t.Fatal("默认 error 策略应对不支持的 minimal 报错")
+		}
+	})
+
+	t.Run("default policy falls back to configured default level", func(t *testing.T) {
+		cfg := &mockConfigProvider{
+			defaultThinkingLevel:      "高",
+			unsupportedThinkingPolicy: config.UnsupportedThinkingDefault,
+		}
+		out, _, err := OpenAIChatToGemini(in, "gemini-3.7-flash", cfg)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		tc := out.GenerationConfig.ThinkingConfig
+		if tc == nil || tc.ThinkingLevel != "HIGH" {
+			t.Fatalf("default 策略应回退至 HIGH，实得 %+v", tc)
+		}
+	})
+
+	t.Run("remove policy strips strength and skips default injection", func(t *testing.T) {
+		cfg := &mockConfigProvider{
+			defaultThinkingLevel:      "高",
+			unsupportedThinkingPolicy: config.UnsupportedThinkingRemove,
+		}
+		out, _, err := OpenAIChatToGemini(in, "gemini-3.7-flash", cfg)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if out.GenerationConfig != nil && out.GenerationConfig.ThinkingConfig != nil {
+			t.Fatalf("remove 策略无 include_thoughts 时应移除整个 thinkingConfig，实得 %+v", out.GenerationConfig.ThinkingConfig)
+		}
+		if !out.SkipDefaultThinking {
+			t.Fatal("remove 策略应标记 SkipDefaultThinking 防止 Enhance 回填默认强度")
+		}
+	})
 }
 
 func TestOpenAIChatToGemini_ThinkingLevelHigh(t *testing.T) {
@@ -630,12 +658,25 @@ func TestOpenAIUsageChunk(t *testing.T) {
 }
 
 func TestOpenAIErrorOf(t *testing.T) {
+	if OpenAIErrTypeAuth != "authentication_error" {
+		t.Fatalf("OpenAIErrTypeAuth=%q, want authentication_error", OpenAIErrTypeAuth)
+	}
+	if OpenAIErrTypePermission != "permission_error" {
+		t.Fatalf("OpenAIErrTypePermission=%q, want permission_error", OpenAIErrTypePermission)
+	}
+	if OpenAIErrKindAuth != "auth" {
+		t.Fatalf("OpenAIErrKindAuth=%q, want auth", OpenAIErrKindAuth)
+	}
 	cases := []struct {
 		code int
 		kind string
 		want OpenAIErrorKind
 	}{
 		{400, "invalid", OpenAIErrKindInvalid},
+		{413, "payload_too_large", OpenAIErrKindInvalid},
+		{401, "auth", OpenAIErrKindAuth},
+		{401, "", OpenAIErrKindAuth},
+		{0, "auth", OpenAIErrKindAuth},
 		{404, "notfound", OpenAIErrKindNotFound},
 		{403, "permission", OpenAIErrKindPermission},
 		{429, "ratelimit", OpenAIErrKindRateLimit},

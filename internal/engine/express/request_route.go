@@ -103,10 +103,7 @@ func (r *RequestRoute) acquire(ctx context.Context) (Node, int, error) {
 		if wait == nil {
 			return Node{}, 0, &PublicTerminalError{upstreamFailure(503, []byte(`{"error":{"code":503,"message":"没有可用的出口代理节点"}}`), "")}
 		}
-		interval := exitRefresh
-		if remoteContended {
-			interval = coordAcquirePollInterval
-		}
+		interval := r.pool.nextDispatchWaitInterval(time.Now(), remoteContended)
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():

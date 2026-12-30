@@ -24,13 +24,17 @@ func (s *ImageStrategy) FamilyStreamMode() StreamMode { return StreamModeAggrega
 // Enhance 唯一注入 imageConfig / responseModalities / thinkingConfig：
 //   - imageSize：客户端未设置时用默认档位（按能力回退 1K）；
 //   - responseModalities：客户端未设置时按默认配置（["TEXT","IMAGE"] 或 ["IMAGE"]）；
-//   - thinkingConfig：客户端显式传入时归一化并按白名单平滑降级（越界档位降级、
-//     OFF/NONE 按不发送处理）；未传入时按 (DefaultThinkingLevel, model) 解析注入控制台默认
-//     （自动=不发送，对齐文本家族）。
+//   - thinkingConfig：统一经 ApplyThinkingPolicy 按模型规格与 unsupported_thinking_policy 处理。
 //
-// 本方法只做"默认值填充 + 归一/降级"，白名单清洗（Tools/SafetySettings）统一由 BuildRESTRequest 唯一处理。
+// 本方法只做"默认值填充 + 思考策略判定"，白名单清洗（Tools/SafetySettings）统一由 BuildRESTRequest 唯一处理。
 func (s *ImageStrategy) Enhance(req *GeminiRequest, cfg config.ConfigProvider) {
-	spec := ImageSpecFor(s.model)
+	if req == nil || req.Unadjusted {
+		return
+	}
+	policy := config.RequestPolicyFrom(cfg)
+	if policy.StripExplicitCache {
+		req.CachedContent = ""
+	}
 
 	gc := req.GenerationConfig
 	if gc == nil {
@@ -43,52 +47,17 @@ func (s *ImageStrategy) Enhance(req *GeminiRequest, cfg config.ConfigProvider) {
 		ic = &ImageConfig{}
 		gc.ImageConfig = ic
 	}
-	if ic.ImageSize == "" {
+	if ic.ImageSize == "" && cfg != nil {
 		ic.ImageSize = ResolveImageSize(cfg.DefaultImageSize(), s.model)
 	}
 
-	if len(gc.ResponseModalities) == 0 {
+	if len(gc.ResponseModalities) == 0 && cfg != nil {
 		if mods := ResolveResponseModalities(cfg.DefaultResponseModalities(), s.model); mods != nil {
 			gc.ResponseModalities = mods
 		}
 	}
 
-	gc.ThinkingConfig = smoothImageThinkingConfig(fillDefaultThinkingStrength(gc.ThinkingConfig, cfg.DefaultThinkingLevel(), s.model), spec)
-}
-
-// smoothImageThinkingConfig 将已归一化的 ThinkingConfig 对齐当前图像模型白名单：
-//   - 白名单内的档位（MINIMAL/HIGH 等）原样保留；
-//   - 白名单外的档位（LOW/MEDIUM 等）按升序 ["MINIMAL","LOW","MEDIUM","HIGH"]
-//     降级为第一个受支持的档位（图模型当前均为 MINIMAL）；
-//   - OFF/NONE（关闭思考）图模型不支持，按"不发送"处理返回 nil；
-//   - 白名单为空或无可降级档位时返回 nil。
-//
-// 前提：仅适用于 ThinkingLevel 机制模型（当前 4 个图模型均为 Level 机制），
-// 返回的 ThinkingConfig 仅携带 ThinkingLevel、丢弃 ThinkingBudget。
-// 纯函数、幂等，供 Enhance 与 BuildRESTRequest 共用；仅图像家族策略调用，不影响文本/语音家族。
-func smoothImageThinkingConfig(tc *ThinkingConfig, spec ImageModelSpec) *ThinkingConfig {
-	if isXHighThinking(tc) {
-		return tc
-	}
-	if tc == nil || !spec.SupportsThinking {
-		return nil
-	}
-	if !hasExplicitThinkingStrength(tc) {
-		return tc
-	}
-	lvl := strings.ToUpper(strings.TrimSpace(tc.ThinkingLevel))
-	if spec.ThinkingLevels[lvl] {
-		return &ThinkingConfig{ThinkingLevel: lvl, IncludeThoughts: tc.IncludeThoughts}
-	}
-	if lvl == "OFF" || lvl == "NONE" {
-		return nil
-	}
-	for _, cand := range []string{"MINIMAL", "LOW", "MEDIUM", "HIGH"} {
-		if spec.ThinkingLevels[cand] {
-			return &ThinkingConfig{ThinkingLevel: cand, IncludeThoughts: tc.IncludeThoughts}
-		}
-	}
-	return nil
+	ApplyThinkingPolicy(req, s.model, cfg)
 }
 
 // filterAllowedSearchTools 过滤出合法的 GoogleSearch 工具定义（生图仅支持纯搜索）：
@@ -105,23 +74,20 @@ func filterAllowedSearchTools(tools []Tool) []Tool {
 	return nil
 }
 
-// Validate 校验图载荷的 thinkingConfig 合法性。
+// Validate 校验图载荷的 thinkingConfig 合法性（严格按模型规格表，含 XHIGH）。
 func (s *ImageStrategy) Validate(req *GeminiRequest) error {
-	gc := req.GenerationConfig
-	if gc == nil || gc.ThinkingConfig == nil || isXHighThinking(gc.ThinkingConfig) {
+	if req == nil {
 		return nil
 	}
-	mech, allowed, known := ThinkingCapInfo(s.model)
-	if !known || mech == ThinkingUnsupported {
-		return fmt.Errorf("模型 %s 不支持设置 thinkingConfig", s.model)
+	if req.ThinkingValidationErr != "" {
+		return fmt.Errorf("%s", req.ThinkingValidationErr)
 	}
-	if lvl := gc.ThinkingConfig.ThinkingLevel; lvl != "" {
-		for _, a := range allowed {
-			if a == lvl {
-				return nil
-			}
-		}
-		return fmt.Errorf("模型 %s 仅允许 thinkingLevel 为 %v，收到 %q", s.model, allowed, lvl)
+	gc := req.GenerationConfig
+	if gc == nil || gc.ThinkingConfig == nil {
+		return nil
+	}
+	if _, errMsg := checkThinkingStrengthSupport(gc.ThinkingConfig, s.model); errMsg != "" {
+		return fmt.Errorf("%s", errMsg)
 	}
 	return nil
 }
@@ -137,6 +103,7 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 	}
 
 	spec := ImageSpecFor(model)
+	policy := config.RequestPolicyFrom(cfg)
 
 	// 2. 内容部分：清理角色并过滤空内容
 	contents := sanitizeContentRolesTyped(req.Contents)
@@ -146,14 +113,13 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 	gc := &GenerationConfig{}
 	orig := req.GenerationConfig
 
-	// 3.1 基础超参限制：缺省注入 + 采样参数 clamp
-	//     temperature (lite-image 上限 1.0，其余 2.0), topP (0~1.0), maxOutputTokens (强制最大时设为 spec.MaxOutputTokens，未带时注入默认值，自带时原样保留)
+	// 3.1 基础超参限制：缺省注入 + 采样参数 clamp（若开启 ignore_client_sampling_params 则忽略客户端值，统一用规格默认值）
 	if spec.AllowTemperature {
 		maxTemp := spec.MaxTemperature
 		if maxTemp <= 0 {
 			maxTemp = 2.0
 		}
-		if orig != nil && orig.Temperature != nil {
+		if !policy.IgnoreClientSamplingParams && orig != nil && orig.Temperature != nil {
 			t := min(max(*orig.Temperature, 0), maxTemp)
 			gc.Temperature = &t
 		} else if spec.DefaultTemperature != nil {
@@ -166,7 +132,7 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 		if maxTopP <= 0 {
 			maxTopP = 1.0
 		}
-		if orig != nil && orig.TopP != nil {
+		if !policy.IgnoreClientSamplingParams && orig != nil && orig.TopP != nil {
 			p := min(max(*orig.TopP, 0), maxTopP)
 			gc.TopP = &p
 		} else if spec.DefaultTopP != nil {
@@ -241,9 +207,20 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 			}
 		}
 
-		// 3.4 思考配置 (ThinkingConfig)：仅支持模型正向保留（归一化 + 白名单平滑降级）
-		if orig.ThinkingConfig != nil && (spec.SupportsThinking || isXHighThinking(orig.ThinkingConfig)) {
-			gc.ThinkingConfig = smoothImageThinkingConfig(NormalizeThinkingConfig(orig.ThinkingConfig, model), spec)
+		// 3.4 思考配置 (ThinkingConfig)：仅支持模型按规格校验保留，不再静默降级或绕过 XHIGH。
+		if orig.ThinkingConfig != nil && spec.SupportsThinking {
+			if norm, errMsg := checkThinkingStrengthSupport(orig.ThinkingConfig, model); errMsg == "" {
+				if hasExplicitThinkingStrength(norm) || (norm != nil && norm.IncludeThoughts != nil) {
+					gc.ThinkingConfig = norm
+				}
+			} else {
+				switch policy.UnsupportedThinkingPolicy {
+				case config.UnsupportedThinkingDefault:
+					gc.ThinkingConfig = resolveFallbackThinkingForDefault(policy.DefaultThinkingLevel, model, orig.ThinkingConfig.IncludeThoughts, true)
+				case config.UnsupportedThinkingRemove:
+					gc.ThinkingConfig = resolveRemovedThinkingStrength(orig.ThinkingConfig.IncludeThoughts, true)
+				}
+			}
 		}
 	}
 
@@ -255,6 +232,10 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 		tools = filterAllowedSearchTools(req.Tools)
 	}
 
+	cachedContent := req.CachedContent
+	if policy.StripExplicitCache {
+		cachedContent = ""
+	}
 	return &GeminiRequest{
 		Contents:          contents,
 		SystemInstruction: req.SystemInstruction,
@@ -262,7 +243,7 @@ func (s *ImageStrategy) BuildRESTRequest(model string, req *GeminiRequest, cfg c
 		ToolConfig:        nil, // 生图不保留 FunctionCalling ToolConfig
 		SafetySettings:    ResolveSafetySettings(req.SafetySettings, cfg),
 		GenerationConfig:  gc,
-		CachedContent:     req.CachedContent,
+		CachedContent:     cachedContent,
 		ServiceTier:       req.ServiceTier,
 		Store:             req.Store,
 	}

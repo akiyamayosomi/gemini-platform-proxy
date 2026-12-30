@@ -104,12 +104,22 @@ func upstreamFailure(status int, body []byte, secret string, extraSecrets ...str
 	}
 	code := "UPSTREAM_ERROR"
 	switch status {
-	case 400:
+	case 400, 413:
 		code = "INVALID_ARGUMENT"
 	case 401:
 		code = "UNAUTHENTICATED"
 	case 403:
 		code = "PERMISSION_DENIED"
+	case 404:
+		code = "NOT_FOUND"
+	case 408, 504:
+		code = "DEADLINE_EXCEEDED"
+	case 429:
+		code = "RESOURCE_EXHAUSTED"
+	case 500:
+		code = "INTERNAL"
+	case 502, 503:
+		code = "UNAVAILABLE"
 	}
 	result, _ := json.Marshal(map[string]any{"error": map[string]any{"code": status, "status": code, "message": errorSummary(status, body, nil, secret, extraSecrets...)}})
 	return &UpstreamError{Status: status, Body: result}

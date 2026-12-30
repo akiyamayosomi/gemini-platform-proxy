@@ -272,6 +272,8 @@ type OpenAIErrorDetail struct {
 // OpenAIErrorType 是 OpenAI 的错误类型枚举。
 const (
 	OpenAIErrTypeInvalidRequest = "invalid_request_error"
+	OpenAIErrTypeAuth           = "authentication_error"
+	OpenAIErrTypePermission     = "permission_error"
 	OpenAIErrTypeRateLimit      = "rate_limit_error"
 	OpenAIErrTypeServer         = "server_error"
 )

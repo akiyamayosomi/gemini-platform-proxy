@@ -3,6 +3,7 @@ package vertex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -410,8 +411,10 @@ func TestClientReturnsUnavailableWhenNoExpressCredentialsConfigured(t *testing.T
 
 	_, completeErr := c.CompleteChat(context.Background(), "gemini-2.5-flash", req, nil)
 	ve := asVertexError(completeErr)
-	if ve == nil || ve.Code != http.StatusServiceUnavailable || ve.Kind != "unavailable" || !strings.Contains(ve.Message, "个人项目池") || !strings.Contains(ve.Message, "个人服务") {
-		t.Fatalf("CompleteChat without credentials = %#v, want 503 unavailable", completeErr)
+	if ve == nil || ve.Code != http.StatusServiceUnavailable || ve.Kind != "unavailable" ||
+		!strings.Contains(ve.Message, "服务端暂无可用的上游配置") ||
+		strings.Contains(ve.Message, "个人项目池") || strings.Contains(ve.Message, "管理控制台") || strings.Contains(ve.Message, "->") {
+		t.Fatalf("CompleteChat without credentials = %#v, want neutral 503 unavailable", completeErr)
 	}
 
 	var streamErr *VertexError
@@ -419,8 +422,10 @@ func TestClientReturnsUnavailableWhenNoExpressCredentialsConfigured(t *testing.T
 		streamErr = chunk.Err
 		return true
 	}, nil)
-	if streamErr == nil || streamErr.Code != http.StatusServiceUnavailable || streamErr.Kind != "unavailable" || !strings.Contains(streamErr.Message, "个人项目池") || !strings.Contains(streamErr.Message, "个人服务") {
-		t.Fatalf("StreamChat without credentials = %#v, want 503 unavailable", streamErr)
+	if streamErr == nil || streamErr.Code != http.StatusServiceUnavailable || streamErr.Kind != "unavailable" ||
+		!strings.Contains(streamErr.Message, "服务端暂无可用的上游配置") ||
+		strings.Contains(streamErr.Message, "个人项目池") || strings.Contains(streamErr.Message, "管理控制台") || strings.Contains(streamErr.Message, "->") {
+		t.Fatalf("StreamChat without credentials = %#v, want neutral 503 unavailable", streamErr)
 	}
 }
 
@@ -530,5 +535,246 @@ func TestExpressRaceFinishGraceClosesOpenStreamAfterSTOPWithoutUsageMetadata(t *
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("waited too long instead of finish grace timeout: %v", elapsed)
+	}
+}
+
+func TestExpressErrNoNodesTerminatesImmediatelyWithoutRetry(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.ExpressRaceMode = "proxy"
+			cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "personal-proj", APIKey: "personal-key"}}
+			c := NewVertexAIClient(config.StaticProvider(cfg), nil, nil)
+			calls := 0
+			c.expressRaceSleep = func(context.Context, time.Duration) error {
+				t.Fatal("ErrNoNodes must not retry or sleep")
+				return nil
+			}
+			c.SetExpressRaceOpeners(nil, raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+				calls++
+				return nil, express.Node{}, express.ErrNoNodes
+			}))
+			req := &transform.GeminiRequest{Contents: []transform.Content{{Role: "user", Parts: []transform.Part{{Text: "hi"}}}}}
+			var gotErr error
+			if stream {
+				c.StreamChat(context.Background(), "gemini-2.5-flash", req, func(chunk StreamChunk) bool {
+					if chunk.Err != nil {
+						gotErr = chunk.Err
+					}
+					return true
+				}, nil)
+			} else {
+				_, gotErr = c.CompleteChat(context.Background(), "gemini-2.5-flash", req, nil)
+			}
+			ve := asVertexError(gotErr)
+			if calls != 1 || ve == nil || ve.Code != 503 || ve.Kind != "unavailable" || ve.Message != "当前无可用出口线路" || !errors.Is(ve, express.ErrNoNodes) {
+				t.Fatalf("calls=%d err=%#v", calls, gotErr)
+			}
+		})
+	}
+}
+
+func TestExpressRetryTimeoutPreservesLastUpstreamFailure(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.ExpressRaceMode = "direct"
+			cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "personal-secret-proj", APIKey: "sk-personal-secret"}}
+			c := NewVertexAIClient(config.StaticProvider(cfg), nil, nil)
+			var ctxCancel context.CancelCauseFunc
+			ctx, cancel := context.WithCancelCause(context.Background())
+			ctxCancel = cancel
+			defer cancel(nil)
+
+			attempts := 0
+			c.SetExpressRaceOpeners(raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+				attempts++
+				if attempts == 1 {
+					return nil, express.Node{URI: "socks5://user:pass@10.0.0.2:1080", Name: "SecretNode-A"},
+						&express.UpstreamError{Status: 429, Body: []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota hit on projects/personal-secret-proj with sk-personal-secret"}}`)}
+				}
+				return nil, express.Node{URI: "socks5://user:pass@10.0.0.3:1080", Name: "SecretNode-B"},
+					&express.UpstreamError{Status: 503, Body: []byte(`{"error":{"code":503,"status":"UNAVAILABLE","message":"backend overloaded on projects/9988776655"}}`)}
+			}), nil)
+			c.expressRaceSleep = func(sleepCtx context.Context, _ time.Duration) error {
+				if attempts >= 2 {
+					ctxCancel(context.DeadlineExceeded)
+					return sleepCtx.Err()
+				}
+				return nil
+			}
+
+			req := &transform.GeminiRequest{Contents: []transform.Content{{Role: "user", Parts: []transform.Part{{Text: "hi"}}}}}
+			var gotErr error
+			if stream {
+				c.StreamChat(ctx, "gemini-2.5-flash", req, func(chunk StreamChunk) bool {
+					if chunk.Err != nil {
+						gotErr = chunk.Err
+					}
+					return true
+				}, nil)
+			} else {
+				_, gotErr = c.CompleteChat(ctx, "gemini-2.5-flash", req, nil)
+			}
+
+			ve := asVertexError(gotErr)
+			if ve == nil {
+				t.Fatalf("expected *VertexError, got %v", gotErr)
+			}
+			if !errors.Is(ve, context.DeadlineExceeded) {
+				t.Fatalf("expected DeadlineExceeded cause, got %#v", ve)
+			}
+			if ve.RetryCount != 2 || ve.LastUpstreamStatus != 503 {
+				t.Fatalf("expected RetryCount=2 LastUpstreamStatus=503, got RetryCount=%d LastUpstreamStatus=%d", ve.RetryCount, ve.LastUpstreamStatus)
+			}
+			if !strings.Contains(ve.LastUpstreamError, "backend overloaded") {
+				t.Fatalf("unexpected LastUpstreamError: %q", ve.LastUpstreamError)
+			}
+			for _, forbidden := range []string{"personal-secret-proj", "9988776655", "sk-personal-secret", "SecretNode", "socks5://", "10.0.0."} {
+				if strings.Contains(ve.LastUpstreamError, forbidden) {
+					t.Errorf("LastUpstreamError leaked %q: %q", forbidden, ve.LastUpstreamError)
+				}
+			}
+			if NormalizeError(ve) != ve {
+				t.Fatal("NormalizeError must preserve retry context *VertexError")
+			}
+		})
+	}
+}
+
+func TestPersonalProjectIDRedactedWhilePublicPreserved(t *testing.T) {
+	strategy := transform.SharedModelFamilyRouter().For("gemini-2.5-flash")
+	errBody := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad request for projects/my-proj-id and projects/123456789 with key secret-api-key","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","metadata":{"consumer":"projects/my-proj-id","num":"projects/123456789","token":"secret-api-key"}},{"@type":"type.googleapis.com/google.rpc.Help","description":"my-proj-id"}]}}`
+
+	t.Run("personal_redacts_project_id_and_details_list", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.ExpressRaceMode = "direct"
+		cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "my-proj-id", APIKey: "secret-api-key"}}
+		c := NewVertexAIClient(config.StaticProvider(cfg), nil, nil)
+		c.SetExpressRaceOpeners(raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+			return nil, express.Node{}, express.ResponseFailure(400, []byte(errBody), "")
+		}), nil)
+		_, err := c.CompleteChat(context.Background(), "gemini-2.5-flash", &transform.GeminiRequest{Contents: []transform.Content{{Role: "user", Parts: []transform.Part{{Text: "hi"}}}}}, strategy)
+		ve := asVertexError(err)
+		if ve == nil || len(ve.DetailsList) != 2 {
+			t.Fatalf("expected *VertexError with 2 details, got %#v", err)
+		}
+		for _, forbidden := range []string{"my-proj-id", "123456789", "secret-api-key"} {
+			if strings.Contains(ve.Message, forbidden) || strings.Contains(ve.UpstreamResponse, forbidden) {
+				t.Errorf("personal error leaked %q: msg=%q upstream=%q", forbidden, ve.Message, ve.UpstreamResponse)
+			}
+		}
+		if !strings.Contains(ve.Message, "projects/[REDACTED]") {
+			t.Errorf("expected projects/[REDACTED] in message, got %q", ve.Message)
+		}
+		detailsJSON := marshalStr(ve.DetailsList)
+		for _, forbidden := range []string{"my-proj-id", "123456789", "secret-api-key"} {
+			if strings.Contains(detailsJSON, forbidden) {
+				t.Errorf("personal DetailsList leaked %q: %s", forbidden, detailsJSON)
+			}
+		}
+	})
+
+	t.Run("public_preserves_user_project_id_and_redacts_key", func(t *testing.T) {
+		pool := express.NewPublicPool(express.Options{
+			Direct:   true,
+			Settings: func() config.ExpressSettings { return config.DefaultExpressSettings() },
+		}, "")
+		ctx, closePub := WithPublicAccounts(context.Background(), []PublicAccount{{ProjectID: "user-pub-proj", Key: "secret-pub-key"}}, false, pool)
+		defer closePub()
+
+		pub := PublicRaceFrom(ctx)
+		pubBody := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad request for projects/user-pub-proj with secret-pub-key","details":[{"reason":"BAD","metadata":{"consumer":"projects/user-pub-proj","continuationToken":"tok-xyz","key":"secret-pub-key"}}]}}`
+		ve := publicRaceError(express.RedactPublicFailure(express.ResponseFailure(400, []byte(pubBody), ""), pub.redact))
+		if !strings.Contains(ve.Message, "projects/user-pub-proj") {
+			t.Errorf("public error should keep user project_id, got %q", ve.Message)
+		}
+		if strings.Contains(ve.Message, "secret-pub-key") || strings.Contains(ve.UpstreamResponse, "secret-pub-key") || strings.Contains(ve.UpstreamResponse, "tok-xyz") {
+			t.Errorf("public error leaked secret or continuationToken: %q", ve.UpstreamResponse)
+		}
+	})
+}
+
+func TestExpressSafetyPreservesBlockReasonMessage(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.ExpressRaceMode = "direct"
+			cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "proj-a", APIKey: "key-a"}}
+			c := NewVertexAIClient(config.StaticProvider(cfg), nil, nil)
+			c.SetExpressRaceOpeners(raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+				payload := `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT","blockReasonMessage":"Custom policy reason from upstream"}}`
+				if stream {
+					return officialResponse("data: " + payload + "\n\n"), express.Node{}, nil
+				}
+				return officialResponse(payload), express.Node{}, nil
+			}), nil)
+			req := &transform.GeminiRequest{Contents: []transform.Content{{Role: "user", Parts: []transform.Part{{Text: "hi"}}}}}
+			var gotErr error
+			if stream {
+				c.StreamChat(context.Background(), "gemini-2.5-flash", req, func(chunk StreamChunk) bool {
+					if chunk.Err != nil {
+						gotErr = chunk.Err
+					}
+					return true
+				}, nil)
+			} else {
+				_, gotErr = c.CompleteChat(context.Background(), "gemini-2.5-flash", req, nil)
+			}
+			ve := asVertexError(gotErr)
+			if ve == nil || ve.Kind != "safety" || ve.Status != "PROHIBITED_CONTENT" || ve.Message != "Custom policy reason from upstream" {
+				t.Fatalf("expected safety error preserving BlockReasonMessage, got %#v", gotErr)
+			}
+		})
+	}
+}
+
+func TestSanitizeRetryErrorSummary_RedactsAllTokenPrefixesAndIPv6(t *testing.T) {
+	raw := "proxyconnect tcp: dial tcp [::1]:1080: read tcp [2001:db8::1]:54321->[2001:db8::2]:443: dial tcp 2001:db8::9: " +
+		"tokens AIzaSyD1234567890_abc-def ya29.a0AfH6SMC_999.xyz vxe1.payload_abc.sig123 dp1.pass_abc.sig456 " +
+		"AQ.Ab8RN6L_test.999 sk-secret-999 vx1.old.888 x-goog-api-key: hdr-secret-val ?api-key=query-secret-val"
+	got := sanitizeRetryErrorSummary(raw)
+
+	for _, forbidden := range []string{
+		"[::1]", "1080", "2001:db8::1", "54321", "2001:db8::2", "2001:db8::9",
+		"AIzaSyD1234567890_abc-def", "ya29.a0AfH6SMC_999.xyz",
+		"vxe1.payload_abc.sig123", "dp1.pass_abc.sig456",
+		"AQ.Ab8RN6L_test.999", "sk-secret-999", "vx1.old.888",
+		"hdr-secret-val", "query-secret-val",
+	} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("sanitizeRetryErrorSummary leaked %q in %q", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "network connection") || !strings.Contains(got, "[REDACTED]") {
+		t.Errorf("expected redacted summary markers, got %q", got)
+	}
+
+	// 端到端验证重试撞超时时 LastUpstreamError 自身不泄露 IPv6 与各类凭证前缀
+	cfg := config.DefaultConfig()
+	cfg.ExpressRaceMode = "direct"
+	cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "p-secret", APIKey: "AIzaSyPersonalSecret12345"}}
+	c := NewVertexAIClient(config.StaticProvider(cfg), nil, nil)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	c.SetExpressRaceOpeners(raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+		return nil, express.Node{URI: "socks5://[::1]:1080", Name: "IPv6Node"},
+			errors.New("dial tcp [::1]:1080: upstream rejected ya29.oauth-secret.123 vxe1.bundle.456 dp1.pass.789 AIzaSyLeakedKey98765")
+	}), nil)
+	c.expressRaceSleep = func(sleepCtx context.Context, _ time.Duration) error {
+		cancel(context.DeadlineExceeded)
+		return sleepCtx.Err()
+	}
+
+	_, err := c.CompleteChat(ctx, "gemini-2.5-flash", &transform.GeminiRequest{Contents: []transform.Content{{Role: "user", Parts: []transform.Part{{Text: "hi"}}}}}, nil)
+	ve := asVertexError(err)
+	if ve == nil || ve.RetryCount != 1 {
+		t.Fatalf("expected retry timeout *VertexError, got %#v", err)
+	}
+	for _, forbidden := range []string{"[::1]", "1080", "ya29.", "vxe1.", "dp1.", "AIzaSy", "IPv6Node"} {
+		if strings.Contains(ve.LastUpstreamError, forbidden) {
+			t.Errorf("LastUpstreamError leaked %q: %q", forbidden, ve.LastUpstreamError)
+		}
 	}
 }

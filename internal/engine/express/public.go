@@ -135,6 +135,8 @@ func newPublicPoolWithCoordTiming(opts Options, file string, leaseTTL, renewInte
 	}
 	p.dispatch.exits = make(map[string]*dispatchExit)
 	p.dispatch.cooldowns = make(map[string]int64)
+	pol := p.currentDispatchPolicy()
+	p.dispatch.policy = pol
 	if file != "" {
 		if saved, legacy, isFull, err := readPersistedState(file); err == nil {
 			if isFull {
@@ -146,8 +148,10 @@ func newPublicPoolWithCoordTiming(opts Options, file string, leaseTTL, renewInte
 				p.dispatch.cooldowns = saved.Cooldowns
 				p.dispatch.completions = saved.Completions
 				p.dispatch.explored = saved.Explored
-				if saved.ExplorationInterval != exitExplorationInterval {
-					p.dispatch.explored = p.dispatch.completions / exitExplorationInterval
+				if pol.explorationInterval <= 0 {
+					p.dispatch.explored = 0
+				} else if saved.ExplorationInterval != pol.explorationInterval {
+					p.dispatch.explored = p.dispatch.completions / uint64(pol.explorationInterval)
 				}
 				p.successes = saved.Successes
 			} else if legacy != nil {
@@ -233,6 +237,7 @@ func (p *PublicPool) ReloadPersistedState() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	pol := p.applyDispatchPolicyLocked(now)
 	if !isFull {
 		maps.Copy(p.bindings, legacy)
 		return nil
@@ -256,26 +261,31 @@ func (p *PublicPool) ReloadPersistedState() error {
 	if saved.Clock > p.clock {
 		p.clock = saved.Clock
 	}
-	savedExplored := saved.Explored
-	if saved.ExplorationInterval != exitExplorationInterval {
-		savedExplored = saved.Completions / exitExplorationInterval
-	}
 	if saved.Completions > p.dispatch.completions {
 		p.dispatch.completions = saved.Completions
 	}
-	if savedExplored > p.dispatch.explored {
-		p.dispatch.explored = savedExplored
-	}
-	if saved.ExplorationInterval != exitExplorationInterval {
-		if minExplored := p.dispatch.completions / exitExplorationInterval; p.dispatch.explored < minExplored {
-			p.dispatch.explored = minExplored
+	if pol.explorationInterval <= 0 {
+		p.dispatch.explored = 0
+	} else {
+		interval := uint64(pol.explorationInterval)
+		savedExplored := saved.Explored
+		if saved.ExplorationInterval != pol.explorationInterval {
+			savedExplored = saved.Completions / interval
+		}
+		if savedExplored > p.dispatch.explored {
+			p.dispatch.explored = savedExplored
+		}
+		if saved.ExplorationInterval != pol.explorationInterval {
+			if minExplored := p.dispatch.completions / interval; p.dispatch.explored < minExplored {
+				p.dispatch.explored = minExplored
+			}
 		}
 	}
 	if len(saved.Successes) > 0 {
 		p.mergeSuccessHistoryLocked(saved.Successes)
 		for uri := range saved.Successes {
 			if e := p.dispatch.exits[uri]; e != nil {
-				p.updateExitRankLocked(e, now)
+				p.updateExitRankWithPolicyLocked(e, now, pol)
 			}
 		}
 	}
@@ -294,7 +304,8 @@ func (p *PublicPool) AvailableCount() int {
 }
 
 func (p *PublicPool) stateLocked() publicPoolState {
-	return publicPoolState{ExplorationInterval: exitExplorationInterval, Bindings: p.bindings, Names: p.names, Used: p.used, Activity: p.activity,
+	interval := p.currentDispatchPolicy().explorationInterval
+	return publicPoolState{ExplorationInterval: interval, Bindings: p.bindings, Names: p.names, Used: p.used, Activity: p.activity,
 		Clock: p.clock, Cooldowns: p.dispatch.cooldowns, Completions: p.dispatch.completions, Explored: p.dispatch.explored, Successes: p.successes}
 }
 

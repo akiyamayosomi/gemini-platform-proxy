@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,12 +54,52 @@ func activeBrowserBundle() fingerprint.Bundle {
 }
 
 type UpstreamError struct {
-	Status int
-	Body   []byte
+	Status     int
+	Body       []byte
+	RetryAfter int
 }
 
 func (e *UpstreamError) Error() string {
 	return errorSummary(e.Status, e.Body, nil, "")
+}
+
+// parseRetryAfter 解析上游 429/503 HTTP 响应头 Retry-After（支持整数秒与 HTTP-date），钳位至 1..300 秒。
+func parseRetryAfter(status int, h http.Header) int {
+	if h == nil || (status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable) {
+		return 0
+	}
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return clampRetryAfter(secs)
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		secs := int(math.Ceil(d.Seconds()))
+		if secs <= 0 {
+			return 0
+		}
+		return clampRetryAfter(secs)
+	}
+	return 0
+}
+
+func clampRetryAfter(secs int) int {
+	if secs < 1 {
+		return 1
+	}
+	if secs > 300 {
+		return 300
+	}
+	return secs
 }
 
 var longStreamQuarantineGrace = 60 * time.Second
@@ -382,7 +424,14 @@ func (s *Service) Open(ctx context.Context, req Request) (*http.Response, Node, 
 			if attemptErr != nil {
 				return nil, node, attemptErr
 			}
-			return nil, node, ResponseFailure(status, failureBody, apiKey, req.RedactSecrets...)
+			failure := ResponseFailure(status, failureBody, apiKey, req.RedactSecrets...)
+			if response != nil {
+				var up *UpstreamError
+				if errors.As(failure, &up) {
+					up.RetryAfter = parseRetryAfter(status, response.Header)
+				}
+			}
+			return nil, node, failure
 		}
 		if status == 404 && attemptErr == nil {
 			if fallbackTried || project == "" {
@@ -394,7 +443,11 @@ func (s *Service) Open(ctx context.Context, req Request) (*http.Response, Node, 
 			continue
 		}
 		if attemptErr == nil && action == returnFailure {
-			return nil, node, upstreamFailure(status, failureBody, apiKey, req.RedactSecrets...)
+			up := upstreamFailure(status, failureBody, apiKey, req.RedactSecrets...)
+			if response != nil {
+				up.RetryAfter = parseRetryAfter(status, response.Header)
+			}
+			return nil, node, up
 		}
 		if project == "" && attemptErr != nil {
 			nodes := s.nodes()
@@ -408,6 +461,27 @@ func (s *Service) Open(ctx context.Context, req Request) (*http.Response, Node, 
 			return nil, Node{}, err
 		}
 	}
+}
+
+const minGzipRequestBytes = 2048
+
+type gzipCapableBody interface {
+	Gzip(minBytes int64) (*spool.Buffer, bool)
+}
+
+func hasNonIdentityContentEncoding(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	for _, raw := range h.Values("Content-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			enc := strings.ToLower(strings.TrimSpace(part))
+			if enc != "" && enc != "identity" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) send(ctx context.Context, r *route, req Request, target Target, settings config.ExpressSettings) (*http.Response, error) {
@@ -424,12 +498,22 @@ func (s *Service) send(ctx context.Context, r *route, req Request, target Target
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	replay := func() io.ReadCloser { return io.NopCloser(req.Body.Section(0, req.Body.Len())) }
+	outboundBody := req.Body
+	compressed := false
+	if req.Body != nil && req.Body.Len() >= minGzipRequestBytes && !hasNonIdentityContentEncoding(req.Headers) {
+		if gzCapable, ok := req.Body.(gzipCapableBody); ok {
+			if gzBuf, ok := gzCapable.Gzip(minGzipRequestBytes); ok {
+				outboundBody = gzBuf
+				compressed = true
+			}
+		}
+	}
+	replay := func() io.ReadCloser { return io.NopCloser(outboundBody.Section(0, outboundBody.Len())) }
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, u, replay())
 	if err != nil {
 		return nil, err
 	}
-	request.ContentLength = req.Body.Len()
+	request.ContentLength = outboundBody.Len()
 	request.GetBody = func() (io.ReadCloser, error) { return replay(), nil }
 	apiKey := s.resolveAPIKey(req)
 	request.Header.Set("X-Goog-Api-Key", apiKey)
@@ -492,7 +576,10 @@ func (s *Service) send(ctx context.Context, r *route, req Request, target Target
 				request.Header.Add(name, value)
 			}
 		}
-		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Set("Accept-Encoding", "gzip, deflate")
+	}
+	if compressed {
+		request.Header.Set("Content-Encoding", "gzip")
 	}
 	// 统一附加共享优先路由请求头，覆盖重试与续传分段。
 	if PriorityHeadersEnabled(ctx) {
@@ -500,21 +587,37 @@ func (s *Service) send(ctx context.Context, r *route, req Request, target Target
 		request.Header.Set("X-Vertex-AI-LLM-Shared-Request-Type", "priority")
 	}
 	request, diagnostic := diagnostics.StartAttempt(ctx, request, "express", r.node.URI, req.ContinuationSegment)
+	var httpCap *expressHTTPCapture
+	if stats.HTTPLogEnabled() {
+		httpCap = startExpressHTTPCapture(req, r.node, u, request, apiKey)
+		request = httpCap.wrapRequest(request)
+	}
 	if req.OnSend != nil {
 		req.OnSend(time.Now())
 	}
 	resp, err := r.client.Do(request)
 	diagnostic.Response(resp, err)
 	if err != nil {
+		if httpCap != nil {
+			httpCap.recordFailure(0, "", nil, err)
+		}
 		return nil, err
 	}
-	if mode == config.ExpressHeadersDeepSeek || mode == config.ExpressHeadersBrowser {
-		if err := decodeExpressResponse(resp); err != nil {
-			diagnostic.Body(0, time.Time{}, err)
-			return nil, err
+	var origRespHeaders http.Header
+	if httpCap != nil && resp.Header != nil {
+		origRespHeaders = resp.Header.Clone()
+	}
+	if err := decodeExpressResponse(resp); err != nil {
+		diagnostic.Body(0, time.Time{}, err)
+		if httpCap != nil {
+			httpCap.recordFailure(resp.StatusCode, expressHTTPVersionOf(resp), origRespHeaders, err)
 		}
+		return nil, err
 	}
 	resp.Body = diagnostic.WatchBody(request.Context(), resp.Body)
+	if httpCap != nil {
+		resp.Body = httpCap.wrapResponseBody(request.Context(), resp, origRespHeaders)
+	}
 	return resp, nil
 }
 

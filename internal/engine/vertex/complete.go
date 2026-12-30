@@ -16,7 +16,7 @@ func (c *VertexAIClient) CompleteChat(ctx context.Context, model string, req *tr
 		if c.cfg != nil && c.cfg.PersonalGatewayEnabled() && len(c.expressRaceAccounts()) == 0 {
 			return nil, NewUnavailableError(errNoExpressRaceAccounts.Error(), errNoExpressRaceAccounts)
 		}
-		return nil, NewUnavailableError("未配置可用的项目凭据，请在管理控制台添加项目 ID 与 API Key", nil)
+		return nil, NewUnavailableError("服务端暂无可用的上游配置", nil)
 	}
 	resp, err := RunRace(ctx, c.nodePool(), c.cfg, uri, func(runCtx context.Context) (*transform.GeminiResponse, error) {
 		return c.expressRaceComplete(runCtx, model, req, strategy)

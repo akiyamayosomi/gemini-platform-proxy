@@ -36,7 +36,7 @@ func (c *VertexAIClient) StreamChat(ctx context.Context, model string, req *tran
 			yield(StreamChunk{Err: NewUnavailableError(errNoExpressRaceAccounts.Error(), errNoExpressRaceAccounts)})
 			return
 		}
-		yield(StreamChunk{Err: NewUnavailableError("未配置可用的项目凭据，请在管理控制台添加项目 ID 与 API Key", nil)})
+		yield(StreamChunk{Err: NewUnavailableError("服务端暂无可用的上游配置", nil)})
 		return
 	}
 	StreamParallel(ctx, c.nodePool(), c.cfg, model, uri, func(runCtx context.Context) <-chan StreamChunk {

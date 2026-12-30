@@ -26,17 +26,21 @@ const (
 // 认证错误默认映射为 502（Express 上游凭据错误在 publicRaceError 中保留真实 HTTP 状态码），
 // 避免下游聚合网关误判客户端密钥失效。
 type VertexError struct { //nolint:govet
-	PublicTerminal   bool
-	Message          string
-	Code             int
-	Status           string
-	Kind             string
-	Param            string // 错误关联参数名，空值不输出
-	Details          map[string]any
-	UpstreamResponse string
-	RetryAfter       int   // 仅 ratelimit 用，0 表示未设
-	Truncated        bool  // 流式首帧已交付后断流标记：已向客户端输出内容，绝不重试
-	cause            error // 供 errors.Is 穿透底层 cause；所有构造器通过参数或 WithCause 设置
+	PublicTerminal     bool
+	Message            string
+	Code               int
+	Status             string
+	Kind               string
+	Param              string // 错误关联参数名，空值不输出
+	Details            map[string]any
+	DetailsList        []any
+	UpstreamResponse   string
+	RetryAfter         int    // 仅 ratelimit/503 用，0 表示未设
+	RetryCount         int    // 持续重试次数（>0 表示经历重试）
+	LastUpstreamStatus int    // 最近一次上游失败状态码
+	LastUpstreamError  string // 最近一次上游失败脱敏摘要
+	Truncated          bool   // 流式首帧已交付后断流标记：已向客户端输出内容，绝不重试
+	cause              error  // 供 errors.Is 穿透底层 cause；所有构造器通过参数或 WithCause 设置
 }
 
 // Error 实现 error 接口。
@@ -77,6 +81,11 @@ func NewInvalidArgumentError(msg string, cause error) *VertexError {
 // NewInvalidParamError 带参数字段名的参数错误（400）。
 func NewInvalidParamError(msg, param string, cause error) *VertexError {
 	return &VertexError{Message: msg, Code: 400, Status: StatusInvalidArgument, Kind: "invalid", Param: param, cause: cause}
+}
+
+// NewPayloadTooLargeError 请求体过大（413）。
+func NewPayloadTooLargeError(msg string, cause error) *VertexError {
+	return &VertexError{Message: msg, Code: 413, Status: StatusInvalidArgument, Kind: "payload_too_large", cause: cause} //nolint:exhaustruct
 }
 
 // NewNotFoundError 资源不存在（404）。
@@ -130,6 +139,8 @@ func NewUnavailableError(msg string, cause error) *VertexError {
 func raiseForStatus(code int, status, message string, details map[string]any, upstream string) *VertexError {
 	var e *VertexError
 	switch {
+	case code == 413:
+		e = NewPayloadTooLargeError(message, nil)
 	case status == StatusResourceExhausted || code == 8 || code == 429:
 		e = NewRateLimitError(message, 0, nil)
 	case status == StatusUnauthenticated || code == 16 || code == 401:
@@ -138,9 +149,9 @@ func raiseForStatus(code int, status, message string, details map[string]any, up
 		e = NewPermissionDeniedError(message, nil)
 	case status == StatusInvalidArgument || code == 3 || code == 400:
 		e = NewInvalidArgumentError(message, nil)
-	case status == StatusNotFound || code == 404:
+	case status == StatusNotFound || code == 5 || code == 404:
 		e = NewNotFoundError(message, nil)
-	case status == StatusUnavailable || code == 14 || code == 503 || code == 5:
+	case status == StatusUnavailable || code == 14 || code == 503:
 		e = NewUnavailableError(message, nil)
 	case code >= 400 && code < 500:
 		e = &VertexError{Message: message, Code: code, Status: status, Kind: "client"}
@@ -156,6 +167,14 @@ func raiseForStatus(code int, status, message string, details map[string]any, up
 	}
 	if upstream != "" {
 		e.UpstreamResponse = upstream
+	}
+	return e
+}
+
+func raiseForStatusWithDetails(code int, status, message string, rawDetails any, upstream string) *VertexError {
+	e := raiseForStatus(code, status, message, toMap(rawDetails), upstream)
+	if list := toDetailsList(rawDetails); len(list) > 0 {
+		e.DetailsList = list
 	}
 	return e
 }
@@ -190,9 +209,9 @@ func parseErrorResponse(data any) *VertexError {
 			if msg, _ := errObj["message"].(string); transform.IsSafetyFinishReason(msg) {
 				return NewSafetyError(msg, strings.ToUpper(strings.TrimSpace(msg)), nil)
 			}
-			return raiseForStatus(
+			return raiseForStatusWithDetails(
 				toInt(errObj["code"], 500), toStr(errObj["status"]),
-				toStrOr(errObj["message"], "Unknown error"), toMap(errObj["details"]), marshalStr(v),
+				toStrOr(errObj["message"], "Unknown error"), errObj["details"], marshalStr(v),
 			)
 		}
 		// 2. 扁平格式
@@ -210,17 +229,17 @@ func parseErrorResponse(data any) *VertexError {
 			}
 		}
 		if _, hasCode := v["code"]; hasCode {
-			return raiseForStatus(toInt(v["code"], 500), toStr(v["status"]), toStrOr(v["message"], "Unknown error"), toMap(v["details"]), marshalStr(v))
+			return raiseForStatusWithDetails(toInt(v["code"], 500), toStr(v["status"]), toStrOr(v["message"], "Unknown error"), v["details"], marshalStr(v))
 		}
 		if _, hasStatus := v["status"]; hasStatus {
-			return raiseForStatus(toInt(v["code"], 500), toStr(v["status"]), toStrOr(v["message"], "Unknown error"), toMap(v["details"]), marshalStr(v))
+			return raiseForStatusWithDetails(toInt(v["code"], 500), toStr(v["status"]), toStrOr(v["message"], "Unknown error"), v["details"], marshalStr(v))
 		}
 		if _, hasMsg := v["message"]; hasMsg {
 			msg := toStr(v["message"])
 			if transform.IsSafetyFinishReason(msg) {
 				return NewSafetyError(msg, strings.ToUpper(strings.TrimSpace(msg)), nil)
 			}
-			return raiseForStatus(toInt(v["code"], 500), toStr(v["status"]), msg, toMap(v["details"]), marshalStr(v))
+			return raiseForStatusWithDetails(toInt(v["code"], 500), toStr(v["status"]), msg, v["details"], marshalStr(v))
 		}
 		return nil
 	default:
@@ -247,11 +266,15 @@ func friendlyErrorMessageBase(e *VertexError) string {
 		return "权限不足，访问被拒绝"
 	case e.Kind == "notfound" || e.Code == 404:
 		return "模型不存在，请检查模型名称"
+	case e.Kind == "payload_too_large" || e.Code == 413:
+		return "请求内容过大，请精简后重试"
 	case e.Kind == "invalid" || e.Code == 400:
 		if strings.Contains(strings.ToLower(e.Message), "json") {
 			return "请求格式错误，JSON 解析失败"
 		}
 		return "请求参数无效，请检查请求内容"
+	case e.Kind == "timeout" || e.Code == 504:
+		return "请求处理超时，请稍后重试"
 	case e.Kind == "unavailable" || e.Code == 503:
 		return "服务暂时不可用，请稍后重试"
 	case e.Code == 502:
@@ -309,6 +332,26 @@ func toMap(v any) map[string]any {
 		}
 	}
 	return nil
+}
+
+// toDetailsList 完整保留上游 error.details 数组全部元素，同时兼容裸 map 形态。
+func toDetailsList(v any) []any {
+	switch t := v.(type) {
+	case []any:
+		if len(t) == 0 {
+			return nil
+		}
+		out := make([]any, len(t))
+		copy(out, t)
+		return out
+	case map[string]any:
+		if len(t) == 0 {
+			return nil
+		}
+		return []any{t}
+	default:
+		return nil
+	}
 }
 
 func marshalStr(v any) string {

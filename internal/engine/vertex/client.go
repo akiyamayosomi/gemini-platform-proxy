@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/express"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/engine/transform"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/config"
 	"github.com/akiyamayosomi/gemini-platform-proxy/internal/infra/jsonx"
@@ -167,35 +168,43 @@ func collectChunksToParseResultTyped(chunks []*transform.GeminiChunk) *ParseResu
 
 // fcSlot 是同一次工具调用的跨帧累积槽。
 type fcSlot struct {
-	name   string
-	id     string
-	buf    string // args 原文累积（快照覆盖 / 分片追加，同 forcedArgsAccumulator 判别）
-	native bool
-	out    int // 本槽在输出切片中的落点（开槽时占位，flush 原地覆写，保住原始位置）
+	name             string
+	id               string
+	thoughtSignature string
+	buf              string // args 原文累积（快照覆盖 / 分片追加，同 forcedArgsAccumulator 判别）
+	native           bool
+	partialAsm       *transform.PartialArgsAssembler
+	out              int // 本槽在输出切片中的落点（开槽时占位，flush 原地覆写，保住原始位置）
 }
 
 // mergeFunctionCallPartsTyped 将同一候选内分片下发的普通工具调用归并为单个 FunctionCall 分片：
-// 完整 JSON 对象按快照覆盖，未闭合字符串按序追加，并在原位置写出归并后的新实例。
+// 完整 JSON 对象按快照覆盖，未闭合字符串与 partialArgs 分片按序追加，并在原位置写出归并后的新实例。
 func mergeFunctionCallPartsTyped(parts []transform.Part) []transform.Part {
 	var cur *fcSlot
 	merged := make([]transform.Part, 0, len(parts))
 
 	// newSlot 在 merged 中先占位再累积：同一调用的分片可与正文交错，flush 必须
 	// 原地覆写占位 part，否则归并产物会被追加到末尾、打乱 part 顺序。
-	newSlot := func(name, id, buf string, native bool) {
-		cur = &fcSlot{name: name, id: id, buf: buf, native: native, out: len(merged)}
+	newSlot := func(name, id, sig, buf string, native bool, partialAsm *transform.PartialArgsAssembler) {
+		cur = &fcSlot{name: name, id: id, thoughtSignature: sig, buf: buf, native: native, partialAsm: partialAsm, out: len(merged)}
 		merged = append(merged, transform.Part{})
 	}
 	flushWith := func(args any, native bool) {
 		if cur == nil {
 			return
 		}
-		merged[cur.out] = transform.Part{FunctionCall: &transform.FunctionCall{Name: cur.name, ID: cur.id, Args: args, NativeTransport: native}} //nolint:exhaustruct
+		merged[cur.out] = transform.Part{
+			ThoughtSignature: cur.thoughtSignature,
+			FunctionCall:     &transform.FunctionCall{Name: cur.name, ID: cur.id, Args: args, NativeTransport: native}, //nolint:exhaustruct
+		}
 		cur = nil
 	}
 	flush := func() {
 		if cur == nil {
 			return
+		}
+		if cur.partialAsm != nil && !cur.partialAsm.Ended() {
+			cur.buf += cur.partialAsm.Close()
 		}
 		if obj, err := parseJSONObjectTyped(cur.buf); err == nil {
 			flushWith(obj, cur.native)
@@ -210,19 +219,74 @@ func mergeFunctionCallPartsTyped(parts []transform.Part) []transform.Part {
 			continue
 		}
 		fc := p.FunctionCall
+
+		// 处理 Vertex REST 流式工具参数（partialArgs / willContinue）及其续帧与结束空标记。
+		isPartialFrame := len(fc.PartialArgs) > 0 || fc.WillContinue != nil
+		isPartialContinuation := cur != nil && cur.partialAsm != nil &&
+			(fc.Name == "" || fc.Name == cur.name) &&
+			(fc.ID == "" || cur.id == "" || fc.ID == cur.id)
+		if isPartialFrame || isPartialContinuation {
+			// 纯结束空标记：闭合当前 partialArgs 槽。
+			if fc.Name == "" && fc.Args == nil && len(fc.PartialArgs) == 0 {
+				if cur != nil && cur.partialAsm != nil && (fc.WillContinue == nil || !*fc.WillContinue) {
+					flush()
+				}
+				continue
+			}
+			if !isPartialContinuation {
+				flush()
+				if fc.Name == "" {
+					continue
+				}
+				newSlot(fc.Name, fc.ID, p.ThoughtSignature, "", true, &transform.PartialArgsAssembler{})
+			} else {
+				if cur.id == "" && fc.ID != "" {
+					cur.id = fc.ID
+				}
+				if cur.thoughtSignature == "" && p.ThoughtSignature != "" {
+					cur.thoughtSignature = p.ThoughtSignature
+				}
+			}
+			cur.buf += cur.partialAsm.Feed(fc.PartialArgs)
+			if fc.Args != nil && !cur.partialAsm.HasEmitted() {
+				switch a := fc.Args.(type) {
+				case map[string]any:
+					if len(a) > 0 {
+						cur.partialAsm.MarkEnded()
+						flushWith(a, true)
+						continue
+					}
+				case string:
+					if a != "" {
+						cur.buf += a
+						if isCompleteJSONObjectText(cur.buf) {
+							cur.partialAsm.MarkEnded()
+						}
+					}
+				}
+			}
+			if fc.WillContinue != nil && !*fc.WillContinue {
+				flush()
+			}
+			continue
+		}
+
 		switch a := fc.Args.(type) {
 		case map[string]any:
 			// 已解析的完整对象：同身份快照覆盖当前槽，否则独立成 part。
 			if cur != nil && fc.Name == cur.name && fc.ID == cur.id {
+				if cur.thoughtSignature == "" && p.ThoughtSignature != "" {
+					cur.thoughtSignature = p.ThoughtSignature
+				}
 				flushWith(a, cur.native || fc.NativeTransport)
 				continue
 			}
 			flush()
-			merged = append(merged, transform.Part{FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: a, NativeTransport: fc.NativeTransport}}) //nolint:exhaustruct
+			merged = append(merged, transform.Part{ThoughtSignature: p.ThoughtSignature, FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: a, NativeTransport: fc.NativeTransport}}) //nolint:exhaustruct
 		case nil:
 			// 无 args：完整空调用。
 			flush()
-			merged = append(merged, transform.Part{FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: map[string]any{}, NativeTransport: fc.NativeTransport}}) //nolint:exhaustruct
+			merged = append(merged, transform.Part{ThoughtSignature: p.ThoughtSignature, FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: map[string]any{}, NativeTransport: fc.NativeTransport}}) //nolint:exhaustruct
 		case string:
 			if fc.NativeTransport {
 				if cur != nil && !isCompleteJSONObjectText(cur.buf) &&
@@ -236,7 +300,7 @@ func mergeFunctionCallPartsTyped(parts []transform.Part) []transform.Part {
 						continue
 					}
 					flush()
-					merged = append(merged, transform.Part{FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: map[string]any{}, NativeTransport: true}}) //nolint:exhaustruct
+					merged = append(merged, transform.Part{ThoughtSignature: p.ThoughtSignature, FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: map[string]any{}, NativeTransport: true}}) //nolint:exhaustruct
 					continue
 				}
 				if isCompleteJSONObjectText(a) {
@@ -245,11 +309,11 @@ func mergeFunctionCallPartsTyped(parts []transform.Part) []transform.Part {
 					if obj, err := parseJSONObjectTyped(a); err == nil {
 						args = obj
 					}
-					merged = append(merged, transform.Part{FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: args, NativeTransport: true}}) //nolint:exhaustruct
+					merged = append(merged, transform.Part{ThoughtSignature: p.ThoughtSignature, FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: args, NativeTransport: true}}) //nolint:exhaustruct
 					continue
 				}
 				flush()
-				newSlot(fc.Name, fc.ID, a, true)
+				newSlot(fc.Name, fc.ID, p.ThoughtSignature, a, true, nil)
 				continue
 			}
 			if isCompleteJSONObjectText(a) {
@@ -275,13 +339,13 @@ func mergeFunctionCallPartsTyped(parts []transform.Part) []transform.Part {
 				if obj, err := parseJSONObjectTyped(a); err == nil {
 					args = obj
 				}
-				merged = append(merged, transform.Part{FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: args}}) //nolint:exhaustruct
+				merged = append(merged, transform.Part{ThoughtSignature: p.ThoughtSignature, FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: args}}) //nolint:exhaustruct
 				continue
 			}
 			if a == "" {
 				// 空字符串按无参数空对象处理。
 				flush()
-				merged = append(merged, transform.Part{FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: map[string]any{}}}) //nolint:exhaustruct
+				merged = append(merged, transform.Part{ThoughtSignature: p.ThoughtSignature, FunctionCall: &transform.FunctionCall{Name: fc.Name, ID: fc.ID, Args: map[string]any{}}}) //nolint:exhaustruct
 				continue
 			}
 			// 不完整分片：判槽。
@@ -297,7 +361,7 @@ func mergeFunctionCallPartsTyped(parts []transform.Part) []transform.Part {
 			}
 			if !sameSlot {
 				flush()
-				newSlot(fc.Name, fc.ID, a, false)
+				newSlot(fc.Name, fc.ID, p.ThoughtSignature, a, false, nil)
 			} else {
 				// 与 forcedArgsAccumulator 同判别：分片一律追加（完整快照已在上方分流）。
 				cur.buf += a
@@ -415,6 +479,10 @@ func NormalizeError(err error) *VertexError {
 
 	if errors.Is(err, errNoExpressRaceAccounts) {
 		return NewUnavailableError(err.Error(), err)
+	}
+
+	if errors.Is(err, express.ErrNoNodes) {
+		return NewUnavailableError("当前无可用出口线路", err)
 	}
 
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
