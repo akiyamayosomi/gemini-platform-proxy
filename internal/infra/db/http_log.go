@@ -338,10 +338,87 @@ func (s *HTTPLogStore) ByID(id int64) (HTTPLogRecord, bool, error) {
 	return rec, true, nil
 }
 
+// ListByReqID 按 request_id 精确查询该次请求关联的全部上游 HTTP 日志与 request-diagnostic 诊断记录，
+// 按 ts ASC, id ASC 升序返回（遵循失败诊断保留窗口约束）。
+func (s *HTTPLogStore) ListByReqID(reqID string, limit int) ([]HTTPLogRecord, error) {
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return []HTTPLogRecord{}, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	q := `SELECT ` + httpLogColumns + ` FROM http_log WHERE request_id = ? AND (scope <> ? OR ts >= ?) ORDER BY ts ASC, id ASC LIMIT ?`
+	rows, err := s.readDB().Query(q, reqID, FailureDiagnosticScope, time.Now().Unix()-failureDiagnosticLifetimeSeconds(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []HTTPLogRecord{}
+	for rows.Next() {
+		var rec HTTPLogRecord
+		if err := httpLogScan(rows.Scan, &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *HTTPLogStore) PruneRetention(now, regularCutoff int64) error {
 	_, err := s.db.Exec("DELETE FROM http_log WHERE (scope = ? AND ts < ?) OR (scope <> ? AND ts < ?)",
 		FailureDiagnosticScope, now-failureDiagnosticLifetimeSeconds(), FailureDiagnosticScope, regularCutoff)
 	return err
+}
+
+const diagnosticPayloadBytesExpr = `length(CAST(final_url AS BLOB)) + length(CAST(request_headers AS BLOB)) + length(CAST(request_body AS BLOB)) + length(CAST(response_headers AS BLOB)) + length(CAST(response_body AS BLOB))`
+
+// PruneOversizedDiagnostics 删除体积超过 maxBytes 字节的失败诊断记录，
+// 返回删除条数与释放总字节数（按 UTF-8 字节长度计算）；maxBytes <= 0 时不执行任何删除。
+func (s *HTTPLogStore) PruneOversizedDiagnostics(maxBytes int) (deleted int64, freedBytes int64, err error) {
+	if maxBytes <= 0 {
+		return 0, 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	var count int64
+	if err := tx.QueryRow(
+		"SELECT COUNT(*), COALESCE(SUM("+diagnosticPayloadBytesExpr+"), 0) FROM http_log WHERE scope = ? AND ("+diagnosticPayloadBytesExpr+") > ?",
+		FailureDiagnosticScope, maxBytes,
+	).Scan(&count, &freedBytes); err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	if count == 0 {
+		_ = tx.Rollback()
+		return 0, 0, nil
+	}
+	res, err := tx.Exec(
+		"DELETE FROM http_log WHERE scope = ? AND ("+diagnosticPayloadBytesExpr+") > ?",
+		FailureDiagnosticScope, maxBytes,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	deleted, err = res.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return deleted, freedBytes, nil
 }
 
 // ExportAll 返回 ts >= from 且满足 filter 的全部 HTTP 日志（时间升序，供导出分析）。

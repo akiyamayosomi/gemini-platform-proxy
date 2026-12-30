@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // RaceRecord 记录单次出口节点尝试结果，对应 race_log 表的一行。
@@ -14,6 +15,17 @@ type RaceRecord struct {
 	NodeURI   string
 	Outcome   string
 	ElapsedMs int64
+}
+
+// RaceLogRecord 是 race_log 表的完整查询记录（包含自增主键 ID），供单次请求追踪回溯使用。
+type RaceLogRecord struct {
+	ID        int64  `json:"id"`
+	TS        int64  `json:"ts"`
+	ReqID     string `json:"req_id"`
+	NodeName  string `json:"node_name"`
+	NodeURI   string `json:"node_uri"`
+	Outcome   string `json:"outcome"`
+	ElapsedMs int64  `json:"elapsed_ms"`
 }
 
 // RaceNodeStat 是按节点聚合的尝试统计行。
@@ -162,6 +174,43 @@ func (s *UsageStore) RaceSeries(from, to int64, bucketSec int64) ([]RacePoint, e
 			return nil, err
 		}
 		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListByReqID 按 req_id 查询该次请求关联的全部竞速候选节点尝试记录，按 ts ASC, id ASC 升序返回。
+func (s *UsageStore) ListByReqID(reqID string, limit int) ([]RaceLogRecord, error) {
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return []RaceLogRecord{}, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.readDB().Query(`
+		SELECT id, ts, req_id, node_name, node_uri, outcome, elapsed_ms
+		FROM race_log
+		WHERE req_id = ?
+		ORDER BY ts ASC, id ASC
+		LIMIT ?`, reqID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []RaceLogRecord{}
+	for rows.Next() {
+		var rec RaceLogRecord
+		if err := rows.Scan(&rec.ID, &rec.TS, &rec.ReqID, &rec.NodeName, &rec.NodeURI, &rec.Outcome, &rec.ElapsedMs); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

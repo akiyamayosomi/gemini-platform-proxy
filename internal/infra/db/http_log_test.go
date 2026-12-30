@@ -464,3 +464,92 @@ func TestHTTPLogWithReaderAndExistingRequestIDsFor(t *testing.T) {
 		t.Fatalf("ExistingRequestIDsFor membership mismatch")
 	}
 }
+
+func TestHTTPLogListByReqID(t *testing.T) {
+	SetFailureDiagnosticRetentionDays(DefaultFailureDiagnosticRetentionDays)
+	t.Cleanup(func() { SetFailureDiagnosticRetentionDays(DefaultFailureDiagnosticRetentionDays) })
+	s := memHTTPLogStore(t)
+	now := time.Now().Unix()
+
+	recs := []HTTPLogRecord{
+		{TS: now - 10, RequestID: "trace-req-1", Scope: "express", NodeName: "n1", StatusCode: 500, Success: false, Error: "upstream 500", ElapsedMs: 120},
+		{TS: now - 5, RequestID: "trace-req-1", Scope: FailureDiagnosticScope, StatusCode: 500, Success: false, ResponseBody: `{"outcome":{"status":500}}`, ElapsedMs: 250},
+		{TS: now - 20, RequestID: "trace-req-1", Scope: "express", NodeName: "n0", StatusCode: 429, Success: false, Error: "rate limited", ElapsedMs: 80},
+		{TS: now - failureDiagnosticLifetimeSeconds() - 60, RequestID: "trace-req-1", Scope: FailureDiagnosticScope, StatusCode: 502, Success: false},
+		{TS: now - 1, RequestID: "trace-req-other", Scope: "express", StatusCode: 200, Success: true},
+	}
+	if err := s.InsertBatch(recs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	got, err := s.ListByReqID("trace-req-1", 50)
+	if err != nil {
+		t.Fatalf("ListByReqID: %v", err)
+	}
+	// 应返回 3 条（排除其他 req_id 与超过保留窗口的过期诊断），且按 ts ASC, id ASC 升序。
+	if len(got) != 3 {
+		t.Fatalf("len=%d, want 3: %+v", len(got), got)
+	}
+	if got[0].TS != now-20 || got[0].StatusCode != 429 {
+		t.Fatalf("got[0]=%+v, want earliest ts=%d status=429", got[0], now-20)
+	}
+	if got[1].TS != now-10 || got[1].Scope != "express" {
+		t.Fatalf("got[1]=%+v, want middle express log", got[1])
+	}
+	if got[2].TS != now-5 || got[2].Scope != FailureDiagnosticScope {
+		t.Fatalf("got[2]=%+v, want diagnostic log last", got[2])
+	}
+
+	// limit 与空参数验证。
+	limited, err := s.ListByReqID("trace-req-1", 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("limited len=%d err=%v, want 2", len(limited), err)
+	}
+	empty, err := s.ListByReqID("   ", 10)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("blank req_id len=%d err=%v", len(empty), err)
+	}
+}
+
+func TestHTTPLogPruneOversizedDiagnostics(t *testing.T) {
+	s := memHTTPLogStore(t)
+	now := time.Now().Unix()
+
+	// 200 个中文字符 = 600 UTF-8 字节（证明按字节而非字符数判定）。
+	cnHeavy := string(make([]byte, 0))
+	for range 200 {
+		cnHeavy += "中"
+	}
+	recs := []HTTPLogRecord{
+		{TS: now, RequestID: "diag-small", Scope: FailureDiagnosticScope, ResponseBody: "small-payload"},
+		{TS: now, RequestID: "diag-oversized-cn", Scope: FailureDiagnosticScope, FinalURL: "/api", ResponseBody: cnHeavy},
+		{TS: now, RequestID: "express-huge", Scope: "express", ResponseBody: cnHeavy + cnHeavy},
+	}
+	if err := s.InsertBatch(recs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// maxBytes <= 0 不删除任何记录。
+	if del, freed, err := s.PruneOversizedDiagnostics(0); err != nil || del != 0 || freed != 0 {
+		t.Fatalf("maxBytes=0 got del=%d freed=%d err=%v", del, freed, err)
+	}
+
+	// 阈值 500 字节：仅命中 diag-oversized-cn (4 + 600 = 604 字节)，不删 diag-small 与 express-huge。
+	del, freed, err := s.PruneOversizedDiagnostics(500)
+	if err != nil {
+		t.Fatalf("PruneOversizedDiagnostics: %v", err)
+	}
+	if del != 1 || freed != 604 {
+		t.Fatalf("got del=%d freed=%d, want 1/604", del, freed)
+	}
+
+	pg, err := s.History(1, 20, HTTPLogFilter{})
+	if err != nil || pg.Total != 2 {
+		t.Fatalf("remaining total=%d err=%v, want 2", pg.Total, err)
+	}
+	for _, item := range pg.Items {
+		if item.RequestID == "diag-oversized-cn" {
+			t.Fatal("oversized diagnostic record should have been deleted")
+		}
+	}
+}

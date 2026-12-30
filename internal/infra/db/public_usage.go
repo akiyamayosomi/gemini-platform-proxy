@@ -25,10 +25,12 @@ var publicAllowedHistoryFields = map[string]string{
 	"record_id":  "id",
 	"model":      "model",
 	"channel":    "channel",
-	"result":     "CASE WHEN status_code=499 THEN '\u5df2\u53d6\u6d88' WHEN success<>0 THEN '\u6210\u529f' ELSE '\u5931\u8d25' END",
-	"raw_status": `CASE WHEN success=0 AND CASE WHEN json_valid(tool_transport_audit)
+	"result": "CASE WHEN local_intercept<>0 THEN '请求非法' WHEN status_code=499 THEN '\u5df2\u53d6\u6d88' WHEN success<>0 THEN '\u6210\u529f' ELSE '\u5931\u8d25' END",
+	"raw_status": `CASE WHEN local_intercept<>0 THEN '请求非法'
+		WHEN success=0 AND CASE WHEN json_valid(tool_transport_audit)
 		THEN json_type(tool_transport_audit,'$.canceled_after_output')='true' ELSE 0 END THEN '取消出字'
 		WHEN status_code=499 THEN '已取消' WHEN success<>0 THEN '成功' ELSE '失败' END`,
+	"local_intercept": "local_intercept<>0",
 	"status":                 "status_code",
 	"first_ms":               "upstream_ttfb_ms",
 	"attempt_first_ms":       "attempt_ttfb_ms",
@@ -60,7 +62,7 @@ var publicAllowedHistoryFields = map[string]string{
 	"cost_details":           "cost_details",
 	"response_mode":          "response_mode",
 	"output_ms":              "output_ms",
-	"tps": `CASE WHEN success<>0 AND candidates_tokens>0 THEN CASE
+	"tps": `CASE WHEN local_intercept=0 AND success<>0 AND candidates_tokens>0 THEN CASE
 		WHEN response_mode='增量' AND output_ms>0 THEN 1000.0*candidates_tokens/output_ms
 		WHEN response_mode IN ('单次','聚合') AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms
 			THEN 1000.0*candidates_tokens/(total_ms-upstream_ttfb_ms)
@@ -126,7 +128,7 @@ func scanPublicHistoryRows(rows *sql.Rows, fields []string) ([]map[string]any, e
 			if b, ok := v.([]byte); ok {
 				v = string(b)
 			}
-			if id == "success" || id == "streaming" || id == "anti_truncate" || id == "continuation_triggered" {
+			if id == "success" || id == "streaming" || id == "anti_truncate" || id == "continuation_triggered" || id == "local_intercept" {
 				if n, ok := v.(int64); ok {
 					v = n != 0
 				}
@@ -198,6 +200,7 @@ type PublicWindowSummary struct {
 	Success      int64    `json:"success"`
 	Errors       int64    `json:"errors"`
 	Canceled     int64    `json:"canceled"`
+	Intercepted  int64    `json:"intercepted"`
 	Tokens       int64    `json:"tokens"`
 	PromptTokens int64    `json:"prompt_tokens"`
 	OutputTokens int64    `json:"output_tokens"`
@@ -239,7 +242,7 @@ func (s *UsageStore) PublicHourlySuccessWindow(startHour int64, hours int) ([]Pu
 			COALESCE(SUM(CASE WHEN success=1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN success=0 AND status_code=499 THEN 1 ELSE 0 END), 0)
 		FROM usage_log
-		WHERE is_personal = 0 AND ts >= ? AND ts < ?
+		WHERE is_personal = 0 AND local_intercept = 0 AND ts >= ? AND ts < ?
 		GROUP BY bucket
 		ORDER BY bucket ASC`, startHour, endExclusive)
 	if err != nil {
@@ -276,22 +279,24 @@ func (s *UsageStore) PublicSummaryBetween(fromTS, toTS int64) (PublicSummary, er
 	sum := PublicWindowSummary{Since: fromTS * 1000}
 	var tpsTok, tpsMs int64
 	q := `
-	SELECT COUNT(*),
-		COALESCE(SUM(CASE WHEN success=1 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success=0 AND status_code=499 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(prompt_tokens), 0),
-		COALESCE(SUM(candidates_tokens), 0),
-		COALESCE(SUM(total_tokens), 0),
-		COALESCE(SUM(cached_tokens), 0),
-		SUM(cost_usd),
-		SUM(cost_cny),
-		COALESCE(AVG(total_ms), 0),
-		COALESCE(AVG(CASE WHEN upstream_ttfb_ms > 0 THEN upstream_ttfb_ms END), 0),
-		COALESCE(AVG(CASE WHEN attempt_ttfb_ms > 0 THEN attempt_ttfb_ms END), 0),
-		COALESCE(SUM(CASE WHEN success=1 AND candidates_tokens>0 AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success=1 AND candidates_tokens>0 AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms THEN candidates_tokens ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success=1 AND candidates_tokens>0 AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms THEN total_ms - upstream_ttfb_ms ELSE 0 END), 0)
+	SELECT
+		COALESCE(SUM(CASE WHEN local_intercept=0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 AND success=1 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 AND success=0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 AND success=0 AND status_code=499 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept<>0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 THEN prompt_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 THEN candidates_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 THEN total_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 THEN cached_tokens ELSE 0 END), 0),
+		SUM(CASE WHEN local_intercept=0 THEN cost_usd END),
+		SUM(CASE WHEN local_intercept=0 THEN cost_cny END),
+		COALESCE(AVG(CASE WHEN local_intercept=0 THEN total_ms END), 0),
+		COALESCE(AVG(CASE WHEN local_intercept=0 AND upstream_ttfb_ms > 0 THEN upstream_ttfb_ms END), 0),
+		COALESCE(AVG(CASE WHEN local_intercept=0 AND attempt_ttfb_ms > 0 THEN attempt_ttfb_ms END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 AND success=1 AND candidates_tokens>0 AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 AND success=1 AND candidates_tokens>0 AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms THEN candidates_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept=0 AND success=1 AND candidates_tokens>0 AND upstream_ttfb_ms>0 AND total_ms>upstream_ttfb_ms THEN total_ms - upstream_ttfb_ms ELSE 0 END), 0)
 	FROM usage_log WHERE is_personal = 0 AND ts >= ?`
 	args := make([]any, 0, 2)
 	args = append(args, fromTS)
@@ -300,7 +305,7 @@ func (s *UsageStore) PublicSummaryBetween(fromTS, toTS int64) (PublicSummary, er
 		args = append(args, toTS)
 	}
 	err := s.readDB().QueryRowContext(ctx, q, args...).Scan(
-		&sum.Requests, &sum.Success, &sum.Errors, &sum.Canceled,
+		&sum.Requests, &sum.Success, &sum.Errors, &sum.Canceled, &sum.Intercepted,
 		&sum.PromptTokens, &sum.OutputTokens, &sum.Tokens, &sum.CachedTokens,
 		&sum.CostUSD, &sum.CostCNY,
 		&sum.AvgTotalMs, &sum.AvgFirstMs, &sum.AvgAttemptMs,
@@ -349,7 +354,7 @@ func (s *UsageStore) PublicPlayerStatsSince(since int64) ([]PublicPlayerStats, e
 				ELSE 0
 			END AS eff_429
 		FROM usage_log
-		WHERE is_personal = 0 AND ts >= ?
+		WHERE is_personal = 0 AND local_intercept = 0 AND ts >= ?
 	),
 	user_agg AS (
 		SELECT
@@ -472,6 +477,7 @@ type PublicPersonalModelStat struct {
 	Success       int64    `json:"success"`
 	Errors        int64    `json:"errors"`
 	Canceled      int64    `json:"canceled"`
+	Intercepted   int64    `json:"intercepted"`
 	PromptTokens  int64    `json:"prompt_tokens"`
 	OutputTokens  int64    `json:"output_tokens"`
 	CachedTokens  int64    `json:"cached_tokens"`
@@ -572,6 +578,7 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 	WITH scoped AS (
 		SELECT
 			model,
+			local_intercept,
 			success,
 			status_code,
 			prompt_tokens,
@@ -588,12 +595,13 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 			cost_usd,
 			cost_cny,
 			CASE
+				WHEN local_intercept <> 0 THEN 0
 				WHEN status_code = 429 AND rate_limits < 1 THEN 1
 				WHEN rate_limits > 0 THEN rate_limits
 				ELSE 0
 			END AS eff_429,
 			CASE
-				WHEN success <> 0 AND candidates_tokens > 0 THEN
+				WHEN local_intercept = 0 AND success <> 0 AND candidates_tokens > 0 THEN
 					CASE
 						WHEN response_mode = '增量' AND output_ms > 0 THEN output_ms
 						WHEN upstream_ttfb_ms > 0 AND total_ms > upstream_ttfb_ms THEN total_ms - upstream_ttfb_ms
@@ -606,33 +614,34 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 	)
 	SELECT
 		model,
-		COUNT(*),
-		COALESCE(SUM(CASE WHEN success <> 0 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success = 0 AND status_code = 499 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN prompt_tokens > 0 THEN prompt_tokens ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN candidates_tokens > 0 THEN candidates_tokens ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN cached_tokens > 0 THEN cached_tokens ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN thought_tokens > 0 THEN thought_tokens ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN anti_truncate <> 0 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN continuation_triggered <> 0 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN continuation_segments > 0 THEN continuation_segments ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN total_ms > 0 THEN total_ms ELSE 0 END), 0),
-		COALESCE(MAX(CASE WHEN upstream_ttfb_ms > 0 THEN upstream_ttfb_ms WHEN total_ms > 0 THEN total_ms ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN upstream_ttfb_ms > 0 THEN upstream_ttfb_ms ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN upstream_ttfb_ms > 0 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN attempt_ttfb_ms > 0 THEN attempt_ttfb_ms ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN attempt_ttfb_ms > 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND success <> 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND success = 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND success = 0 AND status_code = 499 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept <> 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND prompt_tokens > 0 THEN prompt_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND candidates_tokens > 0 THEN candidates_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND total_tokens > 0 THEN total_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND cached_tokens > 0 THEN cached_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND thought_tokens > 0 THEN thought_tokens ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND anti_truncate <> 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND continuation_triggered <> 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND continuation_segments > 0 THEN continuation_segments ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND total_ms > 0 THEN total_ms ELSE 0 END), 0),
+		COALESCE(MAX(CASE WHEN local_intercept = 0 THEN CASE WHEN upstream_ttfb_ms > 0 THEN upstream_ttfb_ms WHEN total_ms > 0 THEN total_ms ELSE 0 END ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND upstream_ttfb_ms > 0 THEN upstream_ttfb_ms ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND upstream_ttfb_ms > 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND attempt_ttfb_ms > 0 THEN attempt_ttfb_ms ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND attempt_ttfb_ms > 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(eff_429), 0),
 		COALESCE(MAX(eff_429), 0),
-		COALESCE(SUM(cost_usd), 0),
-		COUNT(cost_usd),
-		COALESCE(SUM(cost_cny), 0),
-		COUNT(cost_cny),
-		COALESCE(MAX(CASE WHEN success <> 0 AND total_ms > 0 THEN total_ms ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN success <> 0 AND total_ms > 0 THEN total_ms ELSE 0 END), 0),
-		COALESCE(MIN(CASE WHEN success <> 0 AND upstream_ttfb_ms > 0 THEN upstream_ttfb_ms END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 THEN cost_usd END), 0),
+		COUNT(CASE WHEN local_intercept = 0 THEN cost_usd END),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 THEN cost_cny END), 0),
+		COUNT(CASE WHEN local_intercept = 0 THEN cost_cny END),
+		COALESCE(MAX(CASE WHEN local_intercept = 0 AND success <> 0 AND total_ms > 0 THEN total_ms ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN local_intercept = 0 AND success <> 0 AND total_ms > 0 THEN total_ms ELSE 0 END), 0),
+		COALESCE(MIN(CASE WHEN local_intercept = 0 AND success <> 0 AND upstream_ttfb_ms > 0 THEN upstream_ttfb_ms END), 0),
 		COALESCE(SUM(CASE WHEN tps_dur_ms > 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN tps_dur_ms > 0 THEN candidates_tokens ELSE 0 END), 0),
 		COALESCE(SUM(tps_dur_ms), 0)
@@ -668,7 +677,7 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 
 	for rows.Next() {
 		var model string
-		var reqs, succ, errs, canceled int64
+		var reqs, succ, errs, canceled, intercepted int64
 		var promptTok, candTok, totalTok, cachedTok, thoughtTok int64
 		var antiTrunc, contTrig, contSegs int64
 		var mTotalMs, mMaxWaitMs, mFirstMs, mFirstSamples, mAttemptMs, mAttemptSamples int64
@@ -679,7 +688,7 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 		var mTPSSamples, mTPSTok, mTPSMs int64
 		if err := rows.Scan(
 			&model,
-			&reqs, &succ, &errs, &canceled,
+			&reqs, &succ, &errs, &canceled, &intercepted,
 			&promptTok, &candTok, &totalTok, &cachedTok, &thoughtTok,
 			&antiTrunc, &contTrig, &contSegs,
 			&mTotalMs, &mMaxWaitMs, &mFirstMs, &mFirstSamples, &mAttemptMs, &mAttemptSamples,
@@ -695,6 +704,7 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 		out.Success += succ
 		out.Errors += errs
 		out.Canceled += canceled
+		out.Intercepted += intercepted
 		out.PromptTokens += promptTok
 		out.OutputTokens += candTok
 		out.Tokens += totalTok
@@ -732,7 +742,7 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 			out.MinFirstMs = mMinFirstMs
 			out.FastestModel = model
 		}
-		if model != "" && (reqs > mostUsedCount || (reqs == mostUsedCount && model < out.MostUsedModel)) {
+		if model != "" && reqs > 0 && (reqs > mostUsedCount || (reqs == mostUsedCount && model < out.MostUsedModel)) {
 			mostUsedCount = reqs
 			out.MostUsedModel = model
 		}
@@ -750,6 +760,7 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 		m.stat.Success += succ
 		m.stat.Errors += errs
 		m.stat.Canceled += canceled
+		m.stat.Intercepted += intercepted
 		m.stat.PromptTokens += promptTok
 		m.stat.OutputTokens += candTok
 		m.stat.Tokens += totalTok
@@ -827,6 +838,9 @@ func (s *UsageStore) PublicPersonalStatsBetween(useIDs []string, fromTS, toTS in
 	}
 	slices.SortFunc(models, func(a, b PublicPersonalModelStat) int {
 		if c := cmp.Compare(b.Requests, a.Requests); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.Intercepted, a.Intercepted); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Model, b.Model)

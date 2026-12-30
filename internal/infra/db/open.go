@@ -179,12 +179,60 @@ func createTables(database *sql.DB) error {
 
  CREATE TABLE IF NOT EXISTS project_nicknames (
   project_id TEXT PRIMARY KEY,
-  nickname TEXT NOT NULL
+  nickname TEXT NOT NULL,
+  discord_user_id TEXT NOT NULL DEFAULT ''
  );
  CREATE TABLE IF NOT EXISTS run_summary (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
   payload TEXT NOT NULL
  );
+
+	CREATE TABLE IF NOT EXISTS discord_users (
+		discord_user_id TEXT PRIMARY KEY,
+		username TEXT NOT NULL DEFAULT '',
+		global_name TEXT NOT NULL DEFAULT '',
+		guild_nick TEXT NOT NULL DEFAULT '',
+		avatar_hash TEXT NOT NULL DEFAULT '',
+		roles_json TEXT NOT NULL DEFAULT '[]',
+		status TEXT NOT NULL DEFAULT 'active',
+		token_version INTEGER NOT NULL DEFAULT 1,
+		pass_issued_at INTEGER NOT NULL DEFAULT 0,
+		deny_reason TEXT NOT NULL DEFAULT '',
+		verified_at INTEGER NOT NULL DEFAULT 0,
+		expires_at INTEGER NOT NULL DEFAULT 0,
+		last_seen_at INTEGER NOT NULL DEFAULT 0,
+		note TEXT NOT NULL DEFAULT '',
+		oauth_access_token_enc TEXT NOT NULL DEFAULT '',
+		oauth_refresh_token_enc TEXT NOT NULL DEFAULT '',
+		oauth_token_expires_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_discord_users_status_seen ON discord_users(status, last_seen_at DESC);
+
+	CREATE TABLE IF NOT EXISTS discord_user_projects (
+		discord_user_id TEXT NOT NULL,
+		project_id TEXT NOT NULL,
+		first_seen_at INTEGER NOT NULL DEFAULT 0,
+		last_seen_at INTEGER NOT NULL DEFAULT 0,
+		request_count INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (discord_user_id, project_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_discord_user_projects_uid ON discord_user_projects(discord_user_id);
+	CREATE INDEX IF NOT EXISTS idx_discord_user_projects_pid ON discord_user_projects(project_id);
+
+	CREATE TABLE IF NOT EXISTS discord_auth_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts INTEGER NOT NULL,
+		discord_user_id TEXT NOT NULL DEFAULT '',
+		username TEXT NOT NULL DEFAULT '',
+		event_type TEXT NOT NULL DEFAULT '',
+		success INTEGER NOT NULL DEFAULT 0,
+		reason_code TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '',
+		ip TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_discord_auth_events_ts ON discord_auth_events(ts DESC);
 
 	CREATE TABLE IF NOT EXISTS usage_log (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -228,9 +276,41 @@ func createTables(database *sql.DB) error {
  continuation_triggered INTEGER NOT NULL DEFAULT 0,
  continuation_segments INTEGER NOT NULL DEFAULT 0,
  rate_limits INTEGER NOT NULL DEFAULT 0,
- is_personal INTEGER NOT NULL DEFAULT 0
+ is_personal INTEGER NOT NULL DEFAULT 0,
+ discord_user_id TEXT NOT NULL DEFAULT '',
+ client_ip TEXT NOT NULL DEFAULT '',
+ local_intercept INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_usage_log_ts ON usage_log(ts);
+
+	CREATE TABLE IF NOT EXISTS gateway_block_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts INTEGER NOT NULL,
+		last_ts INTEGER NOT NULL,
+		category TEXT NOT NULL,
+		error_code TEXT NOT NULL DEFAULT '',
+		status_code INTEGER NOT NULL,
+		method TEXT NOT NULL DEFAULT '',
+		path TEXT NOT NULL DEFAULT '',
+		client_ip TEXT NOT NULL DEFAULT '',
+		summary TEXT NOT NULL DEFAULT '',
+		hit_count INTEGER NOT NULL DEFAULT 1
+	);
+	CREATE INDEX IF NOT EXISTS idx_gateway_blocks_ts ON gateway_block_events(last_ts DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_gateway_blocks_cat_ts ON gateway_block_events(category, last_ts DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_gateway_blocks_ip_ts ON gateway_block_events(client_ip, last_ts DESC, id DESC);
+
+	CREATE TABLE IF NOT EXISTS ip_blacklist (
+		target TEXT PRIMARY KEY,
+		is_cidr INTEGER NOT NULL DEFAULT 0,
+		note TEXT NOT NULL DEFAULT '',
+		expires_at INTEGER NOT NULL DEFAULT 0,
+		hit_count INTEGER NOT NULL DEFAULT 0,
+		last_hit_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_ip_blacklist_expires ON ip_blacklist(expires_at);
 
 	CREATE TABLE IF NOT EXISTS http_log (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -269,6 +349,7 @@ func createTables(database *sql.DB) error {
 		elapsed_ms INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_race_log_ts ON race_log(ts);
+	CREATE INDEX IF NOT EXISTS idx_race_log_req_id ON race_log(req_id);
 	CREATE INDEX IF NOT EXISTS idx_race_log_node ON race_log(node_uri, node_name);
 
 	CREATE TABLE IF NOT EXISTS exit_leases (
@@ -301,6 +382,12 @@ func createTables(database *sql.DB) error {
 	if err := migrateNodesDisabledByHealth(database); err != nil {
 		return err
 	}
+	if err := migrateProjectNicknames(database); err != nil {
+		return err
+	}
+	if err := migrateDiscordUsers(database); err != nil {
+		return err
+	}
 	// 在补列完成后创建依赖列的索引。
 	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_usage_log_req_id ON usage_log(req_id)"); err != nil {
 		return err
@@ -318,6 +405,21 @@ func createTables(database *sql.DB) error {
 		return err
 	}
 	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_usage_log_public_ts ON usage_log(is_personal, ts DESC, id DESC)"); err != nil {
+		return err
+	}
+	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_usage_log_discord_ts ON usage_log(discord_user_id, ts DESC)"); err != nil {
+		return err
+	}
+	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_project_nicknames_discord_uid ON project_nicknames(discord_user_id)"); err != nil {
+		return err
+	}
+	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_usage_log_client_ip_ts ON usage_log(client_ip, ts DESC)"); err != nil {
+		return err
+	}
+	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_discord_auth_events_ip_ts ON discord_auth_events(ip, ts DESC)"); err != nil {
+		return err
+	}
+	if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_discord_auth_events_uid_ts ON discord_auth_events(discord_user_id, ts DESC)"); err != nil {
 		return err
 	}
 	return nil
@@ -355,10 +457,30 @@ func migrateUsageLog(database *sql.DB) error {
 		"ALTER TABLE usage_log ADD COLUMN continuation_segments INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE usage_log ADD COLUMN rate_limits INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE usage_log ADD COLUMN is_personal INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE usage_log ADD COLUMN discord_user_id TEXT NOT NULL DEFAULT ''",
 	}
 	for _, cmd := range alterCmds {
 		if _, err := database.Exec(cmd); err != nil {
 			continue
+		}
+	}
+	// 通过 PRAGMA table_info(usage_log) 显式检查并平滑迁移新增 client_ip 与 local_intercept 列。
+	hasClientIP, err := tableHasColumn(database, "usage_log", "client_ip")
+	if err != nil {
+		return fmt.Errorf("inspect usage_log columns: %w", err)
+	}
+	if !hasClientIP {
+		if _, err := database.Exec("ALTER TABLE usage_log ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add usage_log.client_ip: %w", err)
+		}
+	}
+	hasLocalIntercept, err := tableHasColumn(database, "usage_log", "local_intercept")
+	if err != nil {
+		return fmt.Errorf("inspect usage_log columns: %w", err)
+	}
+	if !hasLocalIntercept {
+		if _, err := database.Exec("ALTER TABLE usage_log ADD COLUMN local_intercept INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add usage_log.local_intercept: %w", err)
 		}
 	}
 	// 从 tool_transport_audit JSON 与 status_code=429 回填 rate_limits 列。
@@ -427,4 +549,68 @@ func migrateNodesDisabledByHealth(database *sql.DB) error {
 	}
 	return nil
 
+}
+
+// migrateProjectNicknames 幂等补齐 project_nicknames 表的 discord_user_id 列。
+func migrateProjectNicknames(database *sql.DB) error {
+	alterCmds := []string{
+		"ALTER TABLE project_nicknames ADD COLUMN discord_user_id TEXT NOT NULL DEFAULT ''",
+	}
+	for _, cmd := range alterCmds {
+		if _, err := database.Exec(cmd); err != nil {
+			continue
+		}
+	}
+	return nil
+}
+
+// migrateDiscordUsers 幂等补齐 discord_users 表的 pass_issued_at、deny_reason 与 OAuth2 令牌密文列，并回填历史起效时间。
+func migrateDiscordUsers(database *sql.DB) error {
+	alterCmds := []string{
+		"ALTER TABLE discord_users ADD COLUMN pass_issued_at INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE discord_users ADD COLUMN deny_reason TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE discord_users ADD COLUMN oauth_access_token_enc TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE discord_users ADD COLUMN oauth_refresh_token_enc TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE discord_users ADD COLUMN oauth_token_expires_at INTEGER NOT NULL DEFAULT 0",
+	}
+	for _, cmd := range alterCmds {
+		if _, err := database.Exec(cmd); err != nil {
+			continue
+		}
+	}
+	if _, err := database.Exec(`
+		UPDATE discord_users
+		SET pass_issued_at = verified_at
+		WHERE pass_issued_at = 0 AND verified_at > 0 AND status = 'active'
+	`); err != nil {
+		return fmt.Errorf("backfill discord_users.pass_issued_at: %w", err)
+	}
+	return nil
+}
+
+// tableHasColumn 通过 PRAGMA table_info 检查指定表是否已存在目标列（大小写不敏感）。
+func tableHasColumn(database *sql.DB, tableName, colName string) (bool, error) {
+	rows, err := database.Query("PRAGMA table_info(" + tableName + ")")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, colName) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

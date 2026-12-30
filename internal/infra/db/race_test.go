@@ -139,3 +139,61 @@ func TestRaceAggregates_RateLimitOutcome(t *testing.T) {
 		t.Fatalf("RaceSeries RateLimits 应为 2, got %+v", pts)
 	}
 }
+
+func TestRaceListByReqIDAndIndex(t *testing.T) {
+	s, err := NewMemoryStore()
+	if err != nil {
+		t.Fatalf("NewMemoryStore: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// 验证 race_log(req_id) 索引已创建。
+	var idxName string
+	if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_race_log_req_id'`).Scan(&idxName); err != nil {
+		t.Fatalf("missing idx_race_log_req_id: %v", err)
+	}
+
+	recs := []RaceRecord{
+		{TS: 200, ReqID: "race-req-1", NodeName: "node-b", NodeURI: "vless://b", Outcome: "win", ElapsedMs: 180},
+		{TS: 199, ReqID: "race-req-1", NodeName: "node-a", NodeURI: "vless://a", Outcome: "ratelimit", ElapsedMs: 90},
+		{TS: 200, ReqID: "race-req-1", NodeName: "node-c", NodeURI: "vless://c", Outcome: "lost", ElapsedMs: 210},
+		{TS: 201, ReqID: "race-req-other", NodeName: "node-d", NodeURI: "vless://d", Outcome: "error", ElapsedMs: 50},
+	}
+	if err := s.InsertRaceBatch(recs); err != nil {
+		t.Fatalf("InsertRaceBatch: %v", err)
+	}
+
+	got, err := s.ListByReqID("race-req-1", 10)
+	if err != nil {
+		t.Fatalf("ListByReqID: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len=%d, want 3: %+v", len(got), got)
+	}
+	// 按 ts ASC, id ASC 升序返回：ts=199 在前，随后同为 ts=200 按插入 id 升序。
+	if got[0].NodeName != "node-a" || got[0].Outcome != "ratelimit" || got[0].ID <= 0 {
+		t.Fatalf("got[0]=%+v, want node-a ratelimit with positive id", got[0])
+	}
+	if got[1].NodeName != "node-b" || got[1].Outcome != "win" {
+		t.Fatalf("got[1]=%+v, want node-b win", got[1])
+	}
+	if got[2].NodeName != "node-c" || got[2].Outcome != "lost" || got[2].ID <= got[1].ID {
+		t.Fatalf("got[2]=%+v, want node-c lost after node-b", got[2])
+	}
+
+	// limit 截断验证。
+	limited, err := s.ListByReqID("race-req-1", 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("ListByReqID limited len=%d err=%v, want 2", len(limited), err)
+	}
+
+	// 空 req_id 或未命中返回空切片而非错误。
+	empty, err := s.ListByReqID("  ", 10)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("blank req_id: len=%d err=%v", len(empty), err)
+	}
+	notFound, err := s.ListByReqID("missing", 10)
+	if err != nil || len(notFound) != 0 {
+		t.Fatalf("missing req_id: len=%d err=%v", len(notFound), err)
+	}
+}

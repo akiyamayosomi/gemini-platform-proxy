@@ -545,3 +545,232 @@ func TestPublicHourlySuccessWindow(t *testing.T) {
 		t.Fatalf("bucket[71]=%+v, want req=1 ok=1 canceled=0", got[71])
 	}
 }
+
+func TestUsageStoreRecordGetByIDAndReqID(t *testing.T) {
+	s := memStore(t)
+	now := time.Now().Unix()
+
+	// 验证 usage_log(req_id) 索引已创建。
+	var idxName string
+	if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_usage_log_req_id'`).Scan(&idxName); err != nil {
+		t.Fatalf("missing idx_usage_log_req_id: %v", err)
+	}
+
+	costUSD := 0.0125
+	costCNY := 0.0900
+	rate := 7.2
+	want := UsageRecord{
+		ID:                    54321,
+		TS:                    now,
+		ReqID:                 "req-full-roundtrip-01",
+		Model:                 "gemini-2.5-pro",
+		RequestedModel:        "抗截断-gemini-2.5-pro",
+		Family:                "text",
+		APIKeyName:            "key-ops",
+		UseID:                 "gcp-proj-alpha",
+		NodeName:              "JP-01",
+		NodeURI:               "vless://jp-01",
+		Streaming:             true,
+		ResponseMode:          "增量",
+		AntiTruncate:          true,
+		AntiTruncateTransport: "tool-transport",
+		ToolTransportAudit:    `{"api_protocol":"Gemini","rate_limits":2,"outbound_mode":"代理池"}`,
+		Integrity:             "complete",
+		Success:               true,
+		StatusCode:            200,
+		ErrorReason:           "",
+		PromptTokens:          1000,
+		CandidatesTokens:      500,
+		TotalTokens:           1500,
+		TotalMs:               3200,
+		TTFBMs:                640,
+		UpstreamTTFBMs:        520,
+		AttemptTTFBMs:         480,
+		OutputMs:              2560,
+		FinishReason:          "STOP",
+		ContinuationTriggered: true,
+		ContinuationSegments:  2,
+		RateLimits:            2,
+		PersonalDirect:        true,
+		DiscordUserID:         "998877665544332211",
+		UsageAccounting: UsageAccounting{
+			Channel:         "express",
+			UsageSource:     "upstream",
+			CachedTokens:    200,
+			ThoughtTokens:   150,
+			ToolInputTokens: 30,
+			UsageMetadata:   `{"promptTokenCount":1000}`,
+			CostUSD:         &costUSD,
+			CostDetails:     `{"input_usd":0.005,"output_usd":0.0075}`,
+			CostCNY:         &costCNY,
+			ExchangeRate:    &rate,
+		},
+	}
+	if err := s.Insert(want); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	checkRecord := func(label string, got UsageRecord) {
+		t.Helper()
+		if got.ID != want.ID || got.TS != want.TS || got.ReqID != want.ReqID ||
+			got.Model != want.Model || got.RequestedModel != want.RequestedModel ||
+			got.Family != want.Family || got.APIKeyName != want.APIKeyName ||
+			got.UseID != want.UseID || got.NodeName != want.NodeName || got.NodeURI != want.NodeURI ||
+			!got.Streaming || got.ResponseMode != want.ResponseMode ||
+			!got.AntiTruncate || got.AntiTruncateTransport != want.AntiTruncateTransport ||
+			got.ToolTransportAudit != want.ToolTransportAudit || got.Integrity != want.Integrity ||
+			!got.Success || got.StatusCode != want.StatusCode ||
+			got.PromptTokens != want.PromptTokens || got.CandidatesTokens != want.CandidatesTokens || got.TotalTokens != want.TotalTokens ||
+			got.TotalMs != want.TotalMs || got.TTFBMs != want.TTFBMs || got.UpstreamTTFBMs != want.UpstreamTTFBMs ||
+			got.AttemptTTFBMs != want.AttemptTTFBMs || got.OutputMs != want.OutputMs || got.FinishReason != want.FinishReason ||
+			!got.ContinuationTriggered || got.ContinuationSegments != want.ContinuationSegments ||
+			got.RateLimits != want.RateLimits || !got.PersonalDirect || got.DiscordUserID != want.DiscordUserID ||
+			got.Channel != want.Channel || got.UsageSource != want.UsageSource ||
+			got.CachedTokens != want.CachedTokens || got.ThoughtTokens != want.ThoughtTokens || got.ToolInputTokens != want.ToolInputTokens ||
+			got.UsageMetadata != want.UsageMetadata || got.CostDetails != want.CostDetails {
+			t.Fatalf("%s mismatch:\ngot =%+v\nwant=%+v", label, got, want)
+		}
+		if got.CostUSD == nil || *got.CostUSD != costUSD || got.CostCNY == nil || *got.CostCNY != costCNY || got.ExchangeRate == nil || *got.ExchangeRate != rate {
+			t.Fatalf("%s cost mismatch: usd=%v cny=%v rate=%v", label, got.CostUSD, got.CostCNY, got.ExchangeRate)
+		}
+	}
+
+	byID, found, err := s.GetByID(54321)
+	if err != nil || !found {
+		t.Fatalf("GetByID(54321): found=%v err=%v", found, err)
+	}
+	checkRecord("GetByID", byID)
+
+	byReq, found, err := s.GetByReqID("req-full-roundtrip-01")
+	if err != nil || !found {
+		t.Fatalf("GetByReqID: found=%v err=%v", found, err)
+	}
+	checkRecord("GetByReqID", byReq)
+
+	// 边界输入与未命中场景。
+	if _, found, err := s.GetByID(0); err != nil || found {
+		t.Fatalf("GetByID(0) expected not found, got found=%v err=%v", found, err)
+	}
+	if _, found, err := s.GetByID(-5); err != nil || found {
+		t.Fatalf("GetByID(-5) expected not found, got found=%v err=%v", found, err)
+	}
+	if _, found, err := s.GetByID(999999); err != nil || found {
+		t.Fatalf("GetByID(999999) expected not found, got found=%v err=%v", found, err)
+	}
+	if _, found, err := s.GetByReqID("   "); err != nil || found {
+		t.Fatalf("GetByReqID(blank) expected not found, got found=%v err=%v", found, err)
+	}
+	if _, found, err := s.GetByReqID("missing-req-id"); err != nil || found {
+		t.Fatalf("GetByReqID(missing) expected not found, got found=%v err=%v", found, err)
+	}
+}
+
+// TestUsageLogClientIPMigrationAndRoundTrip 验证旧表自动平滑迁移新增 client_ip 列，以及写入/历史/单查往返一致。
+func TestUsageLogClientIPMigrationAndRoundTrip(t *testing.T) {
+	database, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	database.SetMaxOpenConns(1)
+	database.SetMaxIdleConns(1)
+
+	// 模拟缺少 client_ip 列的旧版 usage_log 表。
+	legacy := `
+	CREATE TABLE usage_log (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts INTEGER NOT NULL,
+		req_id TEXT NOT NULL DEFAULT '',
+		model TEXT NOT NULL DEFAULT '',
+		requested_model TEXT NOT NULL DEFAULT '',
+		family TEXT NOT NULL DEFAULT '',
+		api_key_name TEXT NOT NULL DEFAULT '',
+		useid TEXT NOT NULL DEFAULT '',
+		node_name TEXT NOT NULL DEFAULT '',
+		node_uri TEXT NOT NULL DEFAULT '',
+		streaming INTEGER NOT NULL DEFAULT 0,
+		response_mode TEXT NOT NULL DEFAULT '',
+		anti_truncate INTEGER NOT NULL DEFAULT 0,
+		anti_truncate_transport TEXT NOT NULL DEFAULT '',
+		tool_transport_audit TEXT NOT NULL DEFAULT '',
+		integrity TEXT NOT NULL DEFAULT '',
+		success INTEGER NOT NULL DEFAULT 0,
+		status_code INTEGER NOT NULL DEFAULT 0,
+		error_reason TEXT NOT NULL DEFAULT '',
+		prompt_tokens INTEGER NOT NULL DEFAULT 0,
+		candidates_tokens INTEGER NOT NULL DEFAULT 0,
+		total_tokens INTEGER NOT NULL DEFAULT 0,
+		total_ms INTEGER NOT NULL DEFAULT 0,
+		ttfb_ms INTEGER NOT NULL DEFAULT 0,
+		upstream_ttfb_ms INTEGER NOT NULL DEFAULT 0,
+		attempt_ttfb_ms INTEGER NOT NULL DEFAULT 0,
+		output_ms INTEGER NOT NULL DEFAULT 0,
+		finish_reason TEXT NOT NULL DEFAULT '',
+		channel TEXT NOT NULL DEFAULT '',
+		usage_source TEXT NOT NULL DEFAULT '',
+		cached_tokens INTEGER NOT NULL DEFAULT 0,
+		thought_tokens INTEGER NOT NULL DEFAULT 0,
+		tool_input_tokens INTEGER NOT NULL DEFAULT 0,
+		usage_metadata TEXT NOT NULL DEFAULT '',
+		cost_usd REAL,
+		cost_details TEXT NOT NULL DEFAULT '',
+		cost_cny REAL,
+		exchange_rate REAL,
+		continuation_triggered INTEGER NOT NULL DEFAULT 0,
+		continuation_segments INTEGER NOT NULL DEFAULT 0,
+		rate_limits INTEGER NOT NULL DEFAULT 0,
+		is_personal INTEGER NOT NULL DEFAULT 0,
+		discord_user_id TEXT NOT NULL DEFAULT ''
+	);`
+	if _, err := database.Exec(legacy); err != nil {
+		t.Fatalf("create legacy usage_log: %v", err)
+	}
+	now := time.Now().Unix()
+	if _, err := database.Exec(`INSERT INTO usage_log (ts, req_id, model, success) VALUES (?, 'legacy-no-ip', 'm-old', 1)`, now-5); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	hasBefore, err := tableHasColumn(database, "usage_log", "client_ip")
+	if err != nil || hasBefore {
+		t.Fatalf("before migration expected no client_ip column: has=%v err=%v", hasBefore, err)
+	}
+	if err := migrateUsageLog(database); err != nil {
+		t.Fatalf("migrateUsageLog first pass: %v", err)
+	}
+	// 第二次执行应幂等无报错。
+	if err := migrateUsageLog(database); err != nil {
+		t.Fatalf("migrateUsageLog second pass: %v", err)
+	}
+	hasAfter, err := tableHasColumn(database, "usage_log", "client_ip")
+	if err != nil || !hasAfter {
+		t.Fatalf("after migration expected client_ip column: has=%v err=%v", hasAfter, err)
+	}
+
+	store := NewUsageStore(database)
+	if err := store.Insert(UsageRecord{
+		ID:       77889,
+		TS:       now,
+		ReqID:    "req-with-ip",
+		Model:    "gemini-2.5-pro",
+		Success:  true,
+		ClientIP: "203.0.113.45",
+	}); err != nil {
+		t.Fatalf("Insert with client_ip: %v", err)
+	}
+
+	pg, err := store.History(1, 10)
+	if err != nil || len(pg.Items) != 2 {
+		t.Fatalf("History mismatch: len=%d err=%v", len(pg.Items), err)
+	}
+	if pg.Items[0].ClientIP != "203.0.113.45" || pg.Items[1].ClientIP != "" {
+		t.Fatalf("History client_ip mismatch: new=%q legacy=%q", pg.Items[0].ClientIP, pg.Items[1].ClientIP)
+	}
+	byID, found, err := store.GetByID(77889)
+	if err != nil || !found || byID.ClientIP != "203.0.113.45" {
+		t.Fatalf("GetByID client_ip mismatch: found=%v rec=%+v err=%v", found, byID, err)
+	}
+	byReq, found, err := store.GetByReqID("req-with-ip")
+	if err != nil || !found || byReq.ClientIP != "203.0.113.45" {
+		t.Fatalf("GetByReqID client_ip mismatch: found=%v rec=%+v err=%v", found, byReq, err)
+	}
+}
