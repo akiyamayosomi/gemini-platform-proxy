@@ -2,6 +2,8 @@ package spool
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/rand"
 	"io"
 	"os"
 	"sync"
@@ -119,5 +121,141 @@ func TestWrite_SpillFollowupWritesCounted(t *testing.T) {
 	}
 	if got := SpilledBytes() - before; got != 150 {
 		t.Fatalf("SpilledBytes 增量 = %d, want 150", got)
+	}
+}
+
+func TestBufferGzipThresholdLazyOnceAndConcurrentReplay(t *testing.T) {
+	// < 2048 字节不压缩，且不触发构建计数。
+	small := New()
+	defer small.Close()
+	if _, err := small.Write(bytes.Repeat([]byte("a"), 2047)); err != nil {
+		t.Fatal(err)
+	}
+	if gz, ok := small.Gzip(2048); ok || gz != nil {
+		t.Fatalf("2047 bytes should not be gzipped, got ok=%v gz=%v", ok, gz)
+	}
+	if small.gzCount != 0 {
+		t.Fatalf("small buffer gzCount = %d, want 0", small.gzCount)
+	}
+
+	// >= 2048 字节高可压缩 JSON：多协程并发读取仅压缩 1 次并复用同一缓冲，且原缓冲仍为明文。
+	raw := []byte(`{"contents":[{"role":"user","parts":[{"text":"` + string(bytes.Repeat([]byte("hello-gemini-"), 300)) + `"}]}]}`)
+	b := New()
+	defer b.Close()
+	if _, err := b.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	results := make([]*Buffer, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			gz, ok := b.Gzip(2048)
+			if !ok || gz == nil {
+				t.Errorf("worker %d: expected gzipped buffer", idx)
+				return
+			}
+			if gz.Len() >= b.Len() {
+				t.Errorf("worker %d: gzip len %d >= raw len %d", idx, gz.Len(), b.Len())
+			}
+			zr, err := gzip.NewReader(gz.Section(0, gz.Len()))
+			if err != nil {
+				t.Errorf("worker %d: gzip.NewReader: %v", idx, err)
+				return
+			}
+			decoded, err := io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil || !bytes.Equal(decoded, raw) {
+				t.Errorf("worker %d: decoded mismatch err=%v", idx, err)
+			}
+			results[idx] = gz
+		}(i)
+	}
+	wg.Wait()
+
+	if b.gzCount != 1 {
+		t.Fatalf("gzCount = %d, want 1", b.gzCount)
+	}
+	for i := 1; i < workers; i++ {
+		if results[i] != results[0] {
+			t.Fatalf("worker %d received distinct gzip buffer instance", i)
+		}
+	}
+	plain, err := io.ReadAll(b.Section(0, b.Len()))
+	if err != nil || !bytes.Equal(plain, raw) {
+		t.Fatalf("original buffer corrupted after Gzip: err=%v", err)
+	}
+}
+
+func TestBufferGzipIncompressibleSkipsAndCachesNegativeResult(t *testing.T) {
+	incompressible := make([]byte, 4096)
+	if _, err := io.ReadFull(rand.Reader, incompressible); err != nil {
+		t.Fatal(err)
+	}
+	b := New()
+	defer b.Close()
+	if _, err := b.Write(incompressible); err != nil {
+		t.Fatal(err)
+	}
+	if gz, ok := b.Gzip(2048); ok || gz != nil {
+		t.Fatalf("incompressible payload should not use gzip: ok=%v gzLen=%d rawLen=%d", ok, gz.Len(), b.Len())
+	}
+	if gz, ok := b.Gzip(2048); ok || gz != nil {
+		t.Fatalf("second Gzip call should also skip: ok=%v", ok)
+	}
+	if b.gzCount != 1 {
+		t.Fatalf("negative gzip result should be cached; gzCount = %d, want 1", b.gzCount)
+	}
+}
+
+func TestBufferGzipSpillAndCloseCleanup(t *testing.T) {
+	// 构造压缩后依然 > 512 字节但严格小于原体积的缓冲，验证 gz 缓冲也受 memoryLimit 保护并在 Close 时删除临时文件。
+	var payload bytes.Buffer
+	chunk := make([]byte, 1200)
+	if _, err := io.ReadFull(rand.Reader, chunk); err != nil {
+		t.Fatal(err)
+	}
+	payload.Write(chunk)
+	payload.Write(bytes.Repeat([]byte("A"), 4096))
+
+	b := NewLimited(512)
+	if _, err := b.Write(payload.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if !b.spilled || b.filePath == "" {
+		t.Fatal("expected original buffer to spill to temp file")
+	}
+	origPath := b.filePath
+
+	gz, ok := b.Gzip(2048)
+	if !ok || gz == nil {
+		t.Fatal("expected gzip to succeed")
+	}
+	if !gz.spilled || gz.filePath == "" {
+		t.Fatalf("expected gzip buffer (%d bytes) to spill under 512-byte limit", gz.Len())
+	}
+	gzPath := gz.filePath
+
+	zr, err := gzip.NewReader(gz.Section(0, gz.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || !bytes.Equal(got, payload.Bytes()) {
+		t.Fatalf("spilled gzip content mismatch: err=%v", err)
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(origPath); !os.IsNotExist(err) {
+		t.Fatalf("original temp file %q not removed on Close", origPath)
+	}
+	if _, err := os.Stat(gzPath); !os.IsNotExist(err) {
+		t.Fatalf("gzip temp file %q not removed on Close", gzPath)
 	}
 }

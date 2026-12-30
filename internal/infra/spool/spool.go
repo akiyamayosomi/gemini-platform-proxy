@@ -3,9 +3,11 @@ package spool
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 )
 
@@ -14,6 +16,12 @@ var (
 	maxMemSize atomic.Int64 // 0 = unlimited（永不落盘）
 	//nolint:gochecknoglobals // Internal spool state
 	spilledBytes atomic.Int64
+	//nolint:gochecknoglobals // Internal gzip writer pool
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			return gzip.NewWriter(io.Discard)
+		},
+	}
 )
 
 // SetMaxSpillBytes 原子更新全局内存缓冲溢出阈值（字节；<=0 表示不限制）。
@@ -32,6 +40,12 @@ type Buffer struct { //nolint:govet
 	totalWritten int64
 	spilled      bool
 	memoryLimit  int64
+
+	gzMu    sync.Mutex
+	gzBuf   *Buffer
+	gzDone  bool
+	gzReady atomic.Bool
+	gzCount int
 }
 
 // New 构造一个空 Buffer。
@@ -42,6 +56,9 @@ func NewLimited(limit int64) *Buffer { return &Buffer{memoryLimit: limit} }
 
 // Write 实现 io.Writer：优先写入内存，超出 maxMemSize 后溢出到临时文件。
 func (b *Buffer) Write(p []byte) (int, error) {
+	if b.gzReady.Load() {
+		b.invalidateGzip()
+	}
 	if b.spilled {
 		n, err := b.file.Write(p)
 		if n > 0 {
@@ -110,8 +127,63 @@ func (b *Buffer) Section(offset, length int64) io.Reader {
 	return bytes.NewReader(b.mem[offset : offset+length])
 }
 
-// Close 释放内存，关闭并删除临时文件（幂等）。
+// Gzip 懒加载并缓存当前内容的 Gzip 压缩缓冲（仅在首次满足条件时压缩一次，并发安全）。
+// 仅当原始内容长度 >= minBytes 且压缩后体积严格小于原始内容长度时返回缓存缓冲与 true；
+// 否则返回 (nil, false)。压缩缓冲继承当前 Buffer 的内存溢出阈值，并随 Close 一并释放。
+func (b *Buffer) Gzip(minBytes int64) (*Buffer, bool) {
+	if b == nil {
+		return nil, false
+	}
+	rawLen := b.Len()
+	if rawLen <= 0 || rawLen < minBytes {
+		return nil, false
+	}
+	b.gzMu.Lock()
+	defer b.gzMu.Unlock()
+	if b.gzDone {
+		if b.gzBuf != nil {
+			return b.gzBuf, true
+		}
+		return nil, false
+	}
+
+	gz := NewLimited(b.memoryLimit)
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(gz)
+	_, copyErr := io.Copy(zw, b.Section(0, rawLen))
+	closeErr := zw.Close()
+	zw.Reset(io.Discard)
+	gzipWriterPool.Put(zw)
+
+	b.gzCount++
+	b.gzDone = true
+	b.gzReady.Store(true)
+	if copyErr != nil || closeErr != nil || gz.Len() >= rawLen {
+		_ = gz.Close()
+		return nil, false
+	}
+	b.gzBuf = gz
+	return gz, true
+}
+
+func (b *Buffer) invalidateGzip() {
+	b.gzMu.Lock()
+	gz := b.gzBuf
+	b.gzBuf = nil
+	b.gzDone = false
+	b.gzReady.Store(false)
+	b.gzMu.Unlock()
+	if gz != nil {
+		_ = gz.Close()
+	}
+}
+
+// Close 释放内存，关闭并删除临时文件（幂等），同时释放懒加载的 Gzip 压缩缓冲。
 func (b *Buffer) Close() error {
+	if b == nil {
+		return nil
+	}
+	b.invalidateGzip()
 	b.mem = nil
 	if b.file != nil {
 		_ = b.file.Close()
@@ -122,5 +194,6 @@ func (b *Buffer) Close() error {
 		b.filePath = ""
 		b.spilled = false
 	}
+	b.totalWritten = 0
 	return nil
 }
