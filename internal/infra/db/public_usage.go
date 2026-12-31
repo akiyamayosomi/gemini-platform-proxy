@@ -27,6 +27,8 @@ var publicAllowedHistoryFields = map[string]string{
 	"channel":    "channel",
 	"result": "CASE WHEN local_intercept<>0 THEN '请求非法' WHEN status_code=499 THEN '\u5df2\u53d6\u6d88' WHEN success<>0 THEN '\u6210\u529f' ELSE '\u5931\u8d25' END",
 	"raw_status": `CASE WHEN local_intercept<>0 THEN '请求非法'
+		WHEN success<>0 AND (finish_reason='TIMEOUT_STOP' OR CASE WHEN json_valid(tool_transport_audit)
+		THEN json_type(tool_transport_audit,'$.graceful_timeout')='true' ELSE 0 END) THEN '超时收尾'
 		WHEN success=0 AND CASE WHEN json_valid(tool_transport_audit)
 		THEN json_type(tool_transport_audit,'$.canceled_after_output')='true' ELSE 0 END THEN '取消出字'
 		WHEN status_code=499 THEN '已取消' WHEN success<>0 THEN '成功' ELSE '失败' END`,
@@ -69,7 +71,9 @@ var publicAllowedHistoryFields = map[string]string{
 	END END`,
 	"finish_reason": `json_object('reason',finish_reason,'status',status_code,'error',error_reason,
 		'review_truncated',json(CASE WHEN integrity='content_filter' AND candidates_tokens>0 AND output_ms>0 THEN 'true' ELSE 'false' END),
-		'canceled_after_output',json(CASE WHEN success=0 AND CASE WHEN json_valid(tool_transport_audit) THEN json_type(tool_transport_audit,'$.canceled_after_output')='true' ELSE 0 END THEN 'true' ELSE 'false' END))`,
+		'canceled_after_output',json(CASE WHEN success=0 AND CASE WHEN json_valid(tool_transport_audit) THEN json_type(tool_transport_audit,'$.canceled_after_output')='true' ELSE 0 END THEN 'true' ELSE 'false' END),
+		'graceful_timeout',json(CASE WHEN success<>0 AND (finish_reason='TIMEOUT_STOP' OR CASE WHEN json_valid(tool_transport_audit) THEN json_type(tool_transport_audit,'$.graceful_timeout')='true' ELSE 0 END) THEN 'true' ELSE 'false' END),
+		'local_intercept',json(CASE WHEN local_intercept<>0 THEN 'true' ELSE 'false' END))`,
 	"integrity":               "integrity",
 	"error_reason":            "error_reason",
 	"anti_truncate_transport": "anti_truncate_transport",
