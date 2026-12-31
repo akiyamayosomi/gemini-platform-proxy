@@ -2,9 +2,12 @@ package config
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -211,5 +214,184 @@ func TestWithRequestPolicyAndContextIsolation(t *testing.T) {
 	if base.DefaultThinkingLevel() != "低" || base.ForceMaxOutputTokens() || base.NonStreamMode() != NonStreamModeOff ||
 		base.InjectStreamToolArgs() || base.ErrorResponseMode() != ErrorResponseModeAuthChatReply {
 		t.Fatal("原 base ConfigProvider 被意外污染")
+	}
+}
+
+func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testing.T) {
+	// 1. 辅助校验与归一化函数
+	if !ValidInterceptMode("standard") || !ValidInterceptMode(" CHAT_REPLY ") || ValidInterceptMode("other") {
+		t.Fatal("ValidInterceptMode 判定异常")
+	}
+	if NormalizeInterceptMode(" CHAT_REPLY ") != InterceptModeChatReply ||
+		NormalizeInterceptMode("standard") != InterceptModeStandard ||
+		NormalizeInterceptMode("bogus") != DefaultInterceptMode {
+		t.Fatal("NormalizeInterceptMode 结果异常")
+	}
+	if NormalizeNonNegativeInt(-5) != 0 || NormalizeNonNegativeInt(0) != 0 || NormalizeNonNegativeInt(42) != 42 {
+		t.Fatal("NormalizeNonNegativeInt 结果异常")
+	}
+	if !ValidMaxDurationSeconds(0) || ValidMaxDurationSeconds(-1) || ValidMaxDurationSeconds(9) ||
+		!ValidMaxDurationSeconds(10) || !ValidMaxDurationSeconds(3600) || ValidMaxDurationSeconds(3601) {
+		t.Fatal("ValidMaxDurationSeconds 边界判定异常")
+	}
+	if NormalizeMaxDurationSeconds(-10) != 0 || NormalizeMaxDurationSeconds(0) != 0 ||
+		NormalizeMaxDurationSeconds(3) != MinMaxDurationSeconds ||
+		NormalizeMaxDurationSeconds(120) != 120 ||
+		NormalizeMaxDurationSeconds(9999) != MaxMaxDurationSeconds {
+		t.Fatal("NormalizeMaxDurationSeconds 钳位异常")
+	}
+	if !ValidMaxDurationMode("chat_reply") || !ValidMaxDurationMode("STANDARD") || ValidMaxDurationMode("bad") {
+		t.Fatal("ValidMaxDurationMode 判定异常")
+	}
+	if NormalizeMaxDurationMode("") != DefaultMaxDurationMode ||
+		NormalizeMaxDurationMode("bogus") != DefaultMaxDurationMode ||
+		NormalizeMaxDurationMode(" STANDARD ") != InterceptModeStandard ||
+		NormalizeMaxDurationMode("chat_reply") != InterceptModeChatReply {
+		t.Fatal("NormalizeMaxDurationMode 结果异常")
+	}
+
+	rawRules := "  foo bar \r\n\r\n   \t \r\n baz\rqux  \n\n"
+	if got := NormalizeKeywordBlockRules(rawRules); got != "foo bar\nbaz\nqux" {
+		t.Fatalf("NormalizeKeywordBlockRules=%q, want %q", got, "foo bar\nbaz\nqux")
+	}
+	if got := ParseKeywordBlockRules(rawRules); !slices.Equal(got, []string{"foo bar", "baz", "qux"}) {
+		t.Fatalf("ParseKeywordBlockRules=%v, want [foo bar baz qux]", got)
+	}
+	if ParseKeywordBlockRules("  \r\n \t ") != nil || NormalizeKeywordBlockRules(" \n ") != "" {
+		t.Fatal("纯空白规则应归空")
+	}
+	// 超过 200 行时截断至 MaxKeywordBlockRuleLines
+	var manyLines strings.Builder
+	for i := 0; i < 250; i++ {
+		fmt.Fprintf(&manyLines, "rule-%d\n", i)
+	}
+	if got := ParseKeywordBlockRules(manyLines.String()); len(got) != MaxKeywordBlockRuleLines {
+		t.Fatalf("超长规则行数=%d, want %d", len(got), MaxKeywordBlockRuleLines)
+	}
+
+	// 2. 推荐预设与默认配置下全部关闭
+	rec := RecommendedTakeoverModeSettings()
+	if rec.KeywordBlockEnabled || rec.KeywordBlockRules != "" || rec.KeywordBlockMode != DefaultInterceptMode ||
+		rec.KeywordBlockMessage != "" || rec.MaxInputTokens != 0 || rec.MaxInputChars != 0 ||
+		rec.MaxInputMode != DefaultInterceptMode || rec.MaxInputMessage != "" ||
+		rec.MaxDurationSeconds != 0 || rec.MaxDurationMode != DefaultMaxDurationMode || rec.MaxDurationNotice != "" {
+		t.Fatalf("推荐接管预设应默认关闭全部拦截与最大时长: %+v", rec)
+	}
+
+	// 3. 磁盘配置加载归一化（非法值回退/钳位，常规与接管模式各自独立）
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	t.Setenv("GPP_CONFIG", path)
+	defer InvalidateCache()
+
+	raw := `{
+		"keyword_block_enabled": true,
+		"keyword_block_rules": " alpha \r\n\r\n beta ",
+		"keyword_block_mode": "invalid",
+		"keyword_block_message": "常规拦截文案",
+		"max_input_tokens": -100,
+		"max_input_chars": 5000,
+		"max_input_mode": "CHAT_REPLY",
+		"max_input_message": "常规超长文案",
+		"max_duration_seconds": 5,
+		"max_duration_mode": "STANDARD",
+		"max_duration_notice": "\n\n[常规超时]",
+		"takeover_mode": {
+			"keyword_block_enabled": true,
+			"keyword_block_rules": " gamma \r\n delta ",
+			"keyword_block_mode": "CHAT_REPLY",
+			"keyword_block_message": "接管拦截文案",
+			"max_input_tokens": 8192,
+			"max_input_chars": -20,
+			"max_input_mode": "bogus",
+			"max_input_message": "接管超长文案",
+			"max_duration_seconds": 9999,
+			"max_duration_mode": "invalid",
+			"max_duration_notice": "\n\n[接管超时]"
+		}
+	}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateCache()
+
+	p := GetProvider()
+	reg := RequestPolicyFrom(p)
+	if !reg.KeywordBlockEnabled || reg.KeywordBlockRules != "alpha\nbeta" || reg.KeywordBlockMode != InterceptModeStandard ||
+		reg.KeywordBlockMessage != "常规拦截文案" || reg.MaxInputTokens != 0 || reg.MaxInputChars != 5000 ||
+		reg.MaxInputMode != InterceptModeChatReply || reg.MaxInputMessage != "常规超长文案" ||
+		reg.MaxDurationSeconds != MinMaxDurationSeconds || reg.MaxDurationMode != InterceptModeStandard || reg.MaxDurationNotice != "\n\n[常规超时]" {
+		t.Fatalf("常规策略归一化异常: %+v", reg)
+	}
+
+	tk := TakeoverRequestPolicy(p)
+	if !tk.TakeoverMode || !tk.KeywordBlockEnabled || tk.KeywordBlockRules != "gamma\ndelta" ||
+		tk.KeywordBlockMode != InterceptModeChatReply || tk.KeywordBlockMessage != "接管拦截文案" ||
+		tk.MaxInputTokens != 8192 || tk.MaxInputChars != 0 || tk.MaxInputMode != InterceptModeStandard ||
+		tk.MaxInputMessage != "接管超长文案" || tk.MaxDurationSeconds != MaxMaxDurationSeconds ||
+		tk.MaxDurationMode != DefaultMaxDurationMode || tk.MaxDurationNotice != "\n\n[接管超时]" {
+		t.Fatalf("接管策略归一化异常: %+v", tk)
+	}
+
+	// 验证 WithTakeoverPolicy 覆写全部 11 个 getter 且不污染原 provider
+	tkProv := WithTakeoverPolicy(p)
+	if tkProv.KeywordBlockRules() != "gamma\ndelta" || tkProv.KeywordBlockMode() != InterceptModeChatReply ||
+		tkProv.KeywordBlockMessage() != "接管拦截文案" || tkProv.MaxInputTokens() != 8192 ||
+		tkProv.MaxInputChars() != 0 || tkProv.MaxInputMode() != InterceptModeStandard ||
+		tkProv.MaxInputMessage() != "接管超长文案" || tkProv.MaxDurationSeconds() != MaxMaxDurationSeconds ||
+		tkProv.MaxDurationMode() != DefaultMaxDurationMode || tkProv.MaxDurationNotice() != "\n\n[接管超时]" {
+		t.Fatalf("WithTakeoverPolicy getter 覆写异常: %+v", tkProv.RequestPolicy())
+	}
+	if p.KeywordBlockRules() != "alpha\nbeta" || p.MaxInputTokens() != 0 || p.MaxDurationSeconds() != MinMaxDurationSeconds || p.MaxDurationMode() != InterceptModeStandard {
+		t.Fatal("常规 ConfigProvider 被接管视图污染")
+	}
+
+	// 4. ParseTakeoverModeSettingsInput 增量合入与严格边界校验
+	merged, err := ParseTakeoverModeSettingsInput(map[string]any{
+		"keyword_block_enabled": true,
+		"keyword_block_rules":   "k1\r\n\r\nk2",
+		"keyword_block_mode":    "chat_reply",
+		"keyword_block_message": "已拦截",
+		"max_input_tokens":      float64(4096),
+		"max_input_chars":       float64(12000),
+		"max_input_mode":        "standard",
+		"max_input_message":     "超限",
+		"max_duration_seconds":  float64(540),
+		"max_duration_mode":     "standard",
+		"max_duration_notice":   "\n\n[已收尾]",
+	}, DefaultTakeoverModeSettings())
+	if err != nil {
+		t.Fatalf("合法新策略输入不应报错: %v", err)
+	}
+	if !merged.KeywordBlockEnabled || merged.KeywordBlockRules != "k1\nk2" || merged.KeywordBlockMode != InterceptModeChatReply ||
+		merged.KeywordBlockMessage != "已拦截" || merged.MaxInputTokens != 4096 || merged.MaxInputChars != 12000 ||
+		merged.MaxInputMode != InterceptModeStandard || merged.MaxInputMessage != "超限" ||
+		merged.MaxDurationSeconds != 540 || merged.MaxDurationMode != InterceptModeStandard || merged.MaxDurationNotice != "\n\n[已收尾]" {
+		t.Fatalf("ParseTakeoverModeSettingsInput 合入结果异常: %+v", merged)
+	}
+
+	badInputs := []map[string]any{
+		{"keyword_block_enabled": "yes"},
+		{"keyword_block_rules": 123},
+		{"keyword_block_mode": "drop"},
+		{"keyword_block_message": false},
+		{"max_input_tokens": float64(-1)},
+		{"max_input_tokens": float64(1.5)},
+		{"max_input_tokens": "100"},
+		{"max_input_chars": float64(-1)},
+		{"max_input_mode": "auth_chat_reply"},
+		{"max_input_message": 99},
+		{"max_duration_seconds": float64(-1)},
+		{"max_duration_seconds": float64(9)},
+		{"max_duration_seconds": float64(3601)},
+		{"max_duration_seconds": float64(60.5)},
+		{"max_duration_mode": "invalid"},
+		{"max_duration_mode": 123},
+		{"max_duration_notice": 42},
+	}
+	for _, payload := range badInputs {
+		if _, err := ParseTakeoverModeSettingsInput(payload, merged); err == nil {
+			t.Errorf("非法新策略输入 %v 应返回错误", payload)
+		}
 	}
 }

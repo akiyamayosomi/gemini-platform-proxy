@@ -372,9 +372,10 @@ func TestAdminSettings_BgFocusMobileAndDiscordHeaderRoundTrip(t *testing.T) {
 				settings["bg_size"], settings["bg_zoom"], settings["bg_offset_x"], settings["bg_offset_y"],
 				settings["bg_focus_x"], settings["bg_focus_y"])
 		}
-		if settings["mobile_bg_custom"] != true || settings["mobile_bg_size"] != "cover" ||
-			settings["mobile_bg_focus_x"] != float64(44) || settings["mobile_bg_focus_y"] != float64(44) ||
-			settings["mobile_bg_zoom"] != float64(167) || settings["mobile_bg_offset_x"] != float64(1) ||
+		if settings["veil_opacity"] != float64(60) ||
+			settings["mobile_bg_custom"] != true || settings["mobile_bg_size"] != "cover" ||
+			settings["mobile_bg_focus_x"] != float64(43.8) || settings["mobile_bg_focus_y"] != float64(44) ||
+			settings["mobile_bg_zoom"] != float64(167) || settings["mobile_bg_offset_x"] != float64(0) ||
 			settings["mobile_bg_offset_y"] != float64(0) {
 			t.Fatalf("默认窄屏背景参数应匹配线上精调配置: %+v", settings)
 		}

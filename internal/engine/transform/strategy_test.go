@@ -45,6 +45,17 @@ func (m *mockConfigProvider) AntiTruncateOtherToolsPolicy() string {
 func (m *mockConfigProvider) InjectStreamToolArgs() bool       { return m.injectStreamToolArgs }
 func (m *mockConfigProvider) ForceConvertTrailingSystem() bool { return false }
 func (m *mockConfigProvider) ErrorResponseMode() string        { return config.DefaultErrorResponseMode }
+func (m *mockConfigProvider) KeywordBlockEnabled() bool        { return false }
+func (m *mockConfigProvider) KeywordBlockRules() string        { return "" }
+func (m *mockConfigProvider) KeywordBlockMode() string         { return config.DefaultInterceptMode }
+func (m *mockConfigProvider) KeywordBlockMessage() string      { return "" }
+func (m *mockConfigProvider) MaxInputTokens() int              { return 0 }
+func (m *mockConfigProvider) MaxInputChars() int               { return 0 }
+func (m *mockConfigProvider) MaxInputMode() string             { return config.DefaultInterceptMode }
+func (m *mockConfigProvider) MaxInputMessage() string          { return "" }
+func (m *mockConfigProvider) MaxDurationSeconds() int          { return 0 }
+func (m *mockConfigProvider) MaxDurationMode() string          { return config.DefaultMaxDurationMode }
+func (m *mockConfigProvider) MaxDurationNotice() string        { return "" }
 func (m *mockConfigProvider) TakeoverModeSettings() config.TakeoverModeSettings {
 	return config.DefaultTakeoverModeSettings()
 }

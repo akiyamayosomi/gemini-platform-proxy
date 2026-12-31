@@ -97,13 +97,13 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 			pDef.BgFocusX(), pDef.BgFocusY(), pDef.BgPositionX(), pDef.BgPosition())
 	}
 	if !pDef.MobileBgCustom() || pDef.MobileBgSize() != "cover" ||
-		pDef.MobileBgFocusX() != 44 || pDef.MobileBgFocusY() != 44 ||
-		pDef.MobileBgZoom() != 167 || pDef.MobileBgOffsetX() != 1 || pDef.MobileBgOffsetY() != 0 {
+		pDef.MobileBgFocusX() != 43.8 || pDef.MobileBgFocusY() != 44 ||
+		pDef.MobileBgZoom() != 167 || pDef.MobileBgOffsetX() != 0 || pDef.MobileBgOffsetY() != 0 {
 		t.Fatalf("DefaultConfig 窄屏背景参数不匹配: custom=%v size=%q focus=(%g,%g) zoom=%d offset=(%g,%g)",
 			pDef.MobileBgCustom(), pDef.MobileBgSize(), pDef.MobileBgFocusX(), pDef.MobileBgFocusY(),
 			pDef.MobileBgZoom(), pDef.MobileBgOffsetX(), pDef.MobileBgOffsetY())
 	}
-	if pDef.VeilOpacity() != 67 || pDef.CardOpacity() != 67 || pDef.GlassBlur() != 0 || pDef.CardRadius() != 16 {
+	if pDef.VeilOpacity() != 60 || pDef.CardOpacity() != 67 || pDef.GlassBlur() != 0 || pDef.CardRadius() != 16 {
 		t.Fatalf("DefaultConfig 玻璃卡片样式不匹配: veil=%d card=%d blur=%d radius=%d",
 			pDef.VeilOpacity(), pDef.CardOpacity(), pDef.GlassBlur(), pDef.CardRadius())
 	}
@@ -183,10 +183,18 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		pDef.UnsupportedThinkingPolicy() != DefaultUnsupportedThinkingPolicy ||
 		pDef.MixedToolsPolicy() != DefaultMixedToolsPolicy ||
 		pDef.AntiTruncateOtherToolsPolicy() != DefaultAntiTruncateOtherToolsMode ||
-		pDef.InjectStreamToolArgs() != DefaultInjectStreamToolArgs {
-		t.Fatalf("新增常规请求策略默认值不匹配: non_stream=%q thinking=%q mixed=%q other=%q inject=%v",
+		pDef.InjectStreamToolArgs() != DefaultInjectStreamToolArgs ||
+		pDef.KeywordBlockEnabled() || pDef.KeywordBlockRules() != "" ||
+		pDef.KeywordBlockMode() != DefaultInterceptMode || pDef.KeywordBlockMessage() != "" ||
+		pDef.MaxInputTokens() != 0 || pDef.MaxInputChars() != 0 ||
+		pDef.MaxInputMode() != DefaultInterceptMode || pDef.MaxInputMessage() != "" ||
+		pDef.MaxDurationSeconds() != 0 || pDef.MaxDurationMode() != DefaultMaxDurationMode || pDef.MaxDurationNotice() != "" {
+		t.Fatalf("新增常规请求策略默认值不匹配: non_stream=%q thinking=%q mixed=%q other=%q inject=%v kw=(%v,%q,%q,%q) maxIn=(%d,%d,%q,%q) maxDur=(%d,%q,%q)",
 			pDef.NonStreamMode(), pDef.UnsupportedThinkingPolicy(), pDef.MixedToolsPolicy(),
-			pDef.AntiTruncateOtherToolsPolicy(), pDef.InjectStreamToolArgs())
+			pDef.AntiTruncateOtherToolsPolicy(), pDef.InjectStreamToolArgs(),
+			pDef.KeywordBlockEnabled(), pDef.KeywordBlockRules(), pDef.KeywordBlockMode(), pDef.KeywordBlockMessage(),
+			pDef.MaxInputTokens(), pDef.MaxInputChars(), pDef.MaxInputMode(), pDef.MaxInputMessage(),
+			pDef.MaxDurationSeconds(), pDef.MaxDurationMode(), pDef.MaxDurationNotice())
 	}
 	if !reflect.DeepEqual(pDef.TakeoverModeSettings(), DefaultTakeoverModeSettings()) {
 		t.Fatalf("TakeoverMode 默认值不匹配: got=%+v", pDef.TakeoverModeSettings())
@@ -218,7 +226,7 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		{"personal_gateway_enabled", true},
 		{"personal_send_priority_headers", false},
 		{"personal_project_rotation", DefaultProjectRotation},
-		{"veil_opacity", float64(DefaultVeilOpacity)},
+		{"veil_opacity", float64(60)},
 		{"card_opacity", float64(DefaultCardOpacity)},
 		{"glass_blur", float64(DefaultGlassBlur)},
 		{"card_radius", float64(DefaultCardRadius)},
@@ -232,10 +240,10 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		{"bg_focus_y", float64(50)},
 		{"mobile_bg_custom", true},
 		{"mobile_bg_size", "cover"},
-		{"mobile_bg_focus_x", float64(44)},
+		{"mobile_bg_focus_x", float64(43.8)},
 		{"mobile_bg_focus_y", float64(44)},
 		{"mobile_bg_zoom", float64(167)},
-		{"mobile_bg_offset_x", float64(1)},
+		{"mobile_bg_offset_x", float64(0)},
 		{"mobile_bg_offset_y", float64(0)},
 		{"browser_fingerprint_preset", def.BrowserFingerprintPreset},
 		{"non_stream_mode", DefaultNonStreamMode},
@@ -243,6 +251,17 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		{"mixed_tools_policy", DefaultMixedToolsPolicy},
 		{"anti_truncate_other_tools_policy", DefaultAntiTruncateOtherToolsMode},
 		{"inject_stream_tool_args", DefaultInjectStreamToolArgs},
+		{"keyword_block_enabled", false},
+		{"keyword_block_rules", ""},
+		{"keyword_block_mode", DefaultInterceptMode},
+		{"keyword_block_message", ""},
+		{"max_input_tokens", float64(0)},
+		{"max_input_chars", float64(0)},
+		{"max_input_mode", DefaultInterceptMode},
+		{"max_input_message", ""},
+		{"max_duration_seconds", float64(0)},
+		{"max_duration_mode", DefaultMaxDurationMode},
+		{"max_duration_notice", ""},
 	}
 	for _, c := range cases {
 		got, ok := example[c.key]

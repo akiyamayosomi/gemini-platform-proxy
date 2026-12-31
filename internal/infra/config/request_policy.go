@@ -41,6 +41,14 @@ const (
 	ErrorResponseModeChatReply     = "chat_reply"
 	DefaultErrorResponseMode       = ErrorResponseModeStandard
 
+	InterceptModeStandard    = "standard"
+	InterceptModeChatReply   = "chat_reply"
+	DefaultInterceptMode     = InterceptModeStandard
+	DefaultMaxDurationMode   = InterceptModeChatReply
+	MinMaxDurationSeconds    = 10
+	MaxMaxDurationSeconds    = 3600
+	MaxKeywordBlockRuleLines = 200
+
 	DefaultNonStreamMode              = NonStreamModeOff
 	DefaultUnsupportedThinkingPolicy  = UnsupportedThinkingError
 	DefaultMixedToolsPolicy           = MixedToolsDisableStreamArgs
@@ -87,6 +95,19 @@ type TakeoverModeSettings struct {
 	QueueTimeoutSeconds           int    `json:"queue_timeout_seconds"`
 	PriorityHeadersMode           string `json:"priority_headers_mode"`
 	ErrorResponseMode             string `json:"error_response_mode"`
+
+	// 组 6：输入拦截与最大处理时长
+	KeywordBlockEnabled bool   `json:"keyword_block_enabled"`
+	KeywordBlockRules   string `json:"keyword_block_rules"`
+	KeywordBlockMode    string `json:"keyword_block_mode"`
+	KeywordBlockMessage string `json:"keyword_block_message"`
+	MaxInputTokens      int    `json:"max_input_tokens"`
+	MaxInputChars       int    `json:"max_input_chars"`
+	MaxInputMode        string `json:"max_input_mode"`
+	MaxInputMessage     string `json:"max_input_message"`
+	MaxDurationSeconds  int    `json:"max_duration_seconds"`
+	MaxDurationMode     string `json:"max_duration_mode"`
+	MaxDurationNotice   string `json:"max_duration_notice"`
 }
 
 // EffectiveRequestPolicy 汇总单次请求实际生效的策略视图，常规模式与接管模式共用同一结构。
@@ -129,6 +150,19 @@ type EffectiveRequestPolicy struct {
 	QueueTimeoutSeconds           int
 	PriorityHeadersMode           string
 	ErrorResponseMode             string
+
+	// 组 6：输入拦截与最大处理时长
+	KeywordBlockEnabled bool
+	KeywordBlockRules   string
+	KeywordBlockMode    string
+	KeywordBlockMessage string
+	MaxInputTokens      int
+	MaxInputChars       int
+	MaxInputMode        string
+	MaxInputMessage     string
+	MaxDurationSeconds  int
+	MaxDurationMode     string
+	MaxDurationNotice   string
 }
 
 func ValidNonStreamMode(v string) bool {
@@ -277,6 +311,98 @@ func NormalizeErrorResponseMode(v string) string {
 	}
 }
 
+func ValidInterceptMode(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case InterceptModeStandard, InterceptModeChatReply:
+		return true
+	default:
+		return false
+	}
+}
+
+func NormalizeInterceptMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case InterceptModeChatReply:
+		return InterceptModeChatReply
+	default:
+		return DefaultInterceptMode
+	}
+}
+
+// ParseKeywordBlockRules 将多行关键词规则拆行、去首尾空白并忽略空行，最多保留 MaxKeywordBlockRuleLines 条。
+func ParseKeywordBlockRules(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, min(len(lines), MaxKeywordBlockRuleLines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, trimmed)
+		if len(out) >= MaxKeywordBlockRuleLines {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeKeywordBlockRules 统一换行符为 \n、过滤纯空行并限制最多保留 MaxKeywordBlockRuleLines 行。
+func NormalizeKeywordBlockRules(raw string) string {
+	rules := ParseKeywordBlockRules(raw)
+	if len(rules) == 0 {
+		return ""
+	}
+	return strings.Join(rules, "\n")
+}
+
+// ValidMaxDurationSeconds 校验最大处理时长秒数：仅允许 0（关闭）或 10..3600 秒。
+func ValidMaxDurationSeconds(sec int) bool {
+	return sec == 0 || (sec >= MinMaxDurationSeconds && sec <= MaxMaxDurationSeconds)
+}
+
+// ValidMaxDurationMode 校验最大处理时长超时返回形式：仅允许 chat_reply 或 standard。
+func ValidMaxDurationMode(v string) bool {
+	return ValidInterceptMode(v)
+}
+
+// NormalizeMaxDurationMode 归一化最大处理时长超时返回形式，默认 chat_reply（HTTP 200 正常收尾）。
+func NormalizeMaxDurationMode(v string) string {
+	if strings.ToLower(strings.TrimSpace(v)) == InterceptModeStandard {
+		return InterceptModeStandard
+	}
+	return DefaultMaxDurationMode
+}
+
+// NormalizeMaxDurationSeconds 归一化最大处理时长：<=0 视为关闭（0），正数钳位至 10..3600 秒。
+func NormalizeMaxDurationSeconds(sec int) int {
+	if sec <= 0 {
+		return 0
+	}
+	if sec < MinMaxDurationSeconds {
+		return MinMaxDurationSeconds
+	}
+	if sec > MaxMaxDurationSeconds {
+		return MaxMaxDurationSeconds
+	}
+	return sec
+}
+
+// NormalizeNonNegativeInt 将负数归零，非负数原样返回。
+func NormalizeNonNegativeInt(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 func ValidThinkingLevel(v string) bool {
 	return normalizeThinkingLevel(v) != ""
 }
@@ -341,6 +467,17 @@ func RecommendedTakeoverModeSettings() TakeoverModeSettings {
 		QueueTimeoutSeconds:           0,
 		PriorityHeadersMode:           PriorityHeadersKeep,
 		ErrorResponseMode:             ErrorResponseModeStandard,
+		KeywordBlockEnabled:           false,
+		KeywordBlockRules:             "",
+		KeywordBlockMode:              DefaultInterceptMode,
+		KeywordBlockMessage:           "",
+		MaxInputTokens:                0,
+		MaxInputChars:                 0,
+		MaxInputMode:                  DefaultInterceptMode,
+		MaxInputMessage:               "",
+		MaxDurationSeconds:            0,
+		MaxDurationMode:               DefaultMaxDurationMode,
+		MaxDurationNotice:             "",
 	}
 }
 
@@ -382,6 +519,13 @@ func NormalizeTakeoverModeSettings(s TakeoverModeSettings) TakeoverModeSettings 
 	}
 	out.PriorityHeadersMode = NormalizePriorityHeadersMode(out.PriorityHeadersMode)
 	out.ErrorResponseMode = NormalizeErrorResponseMode(out.ErrorResponseMode)
+	out.KeywordBlockRules = NormalizeKeywordBlockRules(out.KeywordBlockRules)
+	out.KeywordBlockMode = NormalizeInterceptMode(out.KeywordBlockMode)
+	out.MaxInputTokens = NormalizeNonNegativeInt(out.MaxInputTokens)
+	out.MaxInputChars = NormalizeNonNegativeInt(out.MaxInputChars)
+	out.MaxInputMode = NormalizeInterceptMode(out.MaxInputMode)
+	out.MaxDurationSeconds = NormalizeMaxDurationSeconds(out.MaxDurationSeconds)
+	out.MaxDurationMode = NormalizeMaxDurationMode(out.MaxDurationMode)
 	return out
 }
 
@@ -435,6 +579,7 @@ func ParseTakeoverModeSettingsInput(raw any, current TakeoverModeSettings) (Take
 		{"force_thought_signature_fallback", &next.ForceThoughtSignatureFallback},
 		{"force_convert_trailing_prefill", &next.ForceConvertTrailingPrefill},
 		{"force_convert_trailing_system", &next.ForceConvertTrailingSystem},
+		{"keyword_block_enabled", &next.KeywordBlockEnabled},
 	}
 	for _, bf := range boolFields {
 		if err := readBool(bf.key, bf.dst); err != nil {
@@ -551,6 +696,88 @@ func ParseTakeoverModeSettingsInput(raw any, current TakeoverModeSettings) (Take
 		}
 		next.ErrorResponseMode = NormalizeErrorResponseMode(s)
 	}
+	readInt := func(key string) (int, bool, error) {
+		val, exists := m[key]
+		if !exists {
+			return 0, false, nil
+		}
+		f, ok := val.(float64)
+		if !ok {
+			return 0, false, fmt.Errorf("takeover_mode.%s 必须是数字", key)
+		}
+		if math.Trunc(f) != f || math.IsInf(f, 0) || math.IsNaN(f) || f >= float64(int(^uint(0)>>1)) || f < float64(-int(^uint(0)>>1)-1) {
+			return 0, false, fmt.Errorf("takeover_mode.%s 必须是整数", key)
+		}
+		return int(f), true, nil
+	}
+	if s, ok, err := readStr("keyword_block_rules"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		next.KeywordBlockRules = NormalizeKeywordBlockRules(s)
+	}
+	if s, ok, err := readStr("keyword_block_mode"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		if !ValidInterceptMode(s) {
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.keyword_block_mode 仅支持 standard 或 chat_reply")
+		}
+		next.KeywordBlockMode = NormalizeInterceptMode(s)
+	}
+	if s, ok, err := readStr("keyword_block_message"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		next.KeywordBlockMessage = s
+	}
+	if n, ok, err := readInt("max_input_tokens"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		if n < 0 {
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_input_tokens 不能小于 0")
+		}
+		next.MaxInputTokens = n
+	}
+	if n, ok, err := readInt("max_input_chars"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		if n < 0 {
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_input_chars 不能小于 0")
+		}
+		next.MaxInputChars = n
+	}
+	if s, ok, err := readStr("max_input_mode"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		if !ValidInterceptMode(s) {
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_input_mode 仅支持 standard 或 chat_reply")
+		}
+		next.MaxInputMode = NormalizeInterceptMode(s)
+	}
+	if s, ok, err := readStr("max_input_message"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		next.MaxInputMessage = s
+	}
+	if n, ok, err := readInt("max_duration_seconds"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		if !ValidMaxDurationSeconds(n) {
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_duration_seconds 必须为 0 或在 %d 到 %d 秒之间", MinMaxDurationSeconds, MaxMaxDurationSeconds)
+		}
+		next.MaxDurationSeconds = n
+	}
+	if s, ok, err := readStr("max_duration_mode"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		if !ValidMaxDurationMode(s) {
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_duration_mode 仅支持 chat_reply 或 standard")
+		}
+		next.MaxDurationMode = NormalizeMaxDurationMode(s)
+	}
+	if s, ok, err := readStr("max_duration_notice"); err != nil {
+		return TakeoverModeSettings{}, err
+	} else if ok {
+		next.MaxDurationNotice = s
+	}
 
 	return NormalizeTakeoverModeSettings(next), nil
 }
@@ -585,6 +812,17 @@ func DefaultEffectiveRequestPolicy() EffectiveRequestPolicy {
 		QueueTimeoutSeconds:           0,
 		PriorityHeadersMode:           PriorityHeadersKeep,
 		ErrorResponseMode:             DefaultErrorResponseMode,
+		KeywordBlockEnabled:           false,
+		KeywordBlockRules:             "",
+		KeywordBlockMode:              DefaultInterceptMode,
+		KeywordBlockMessage:           "",
+		MaxInputTokens:                0,
+		MaxInputChars:                 0,
+		MaxInputMode:                  DefaultInterceptMode,
+		MaxInputMessage:               "",
+		MaxDurationSeconds:            0,
+		MaxDurationMode:               DefaultMaxDurationMode,
+		MaxDurationNotice:             "",
 	}
 }
 
@@ -625,6 +863,13 @@ func NormalizeEffectiveRequestPolicy(p EffectiveRequestPolicy) EffectiveRequestP
 	}
 	out.PriorityHeadersMode = NormalizePriorityHeadersMode(out.PriorityHeadersMode)
 	out.ErrorResponseMode = NormalizeErrorResponseMode(out.ErrorResponseMode)
+	out.KeywordBlockRules = NormalizeKeywordBlockRules(out.KeywordBlockRules)
+	out.KeywordBlockMode = NormalizeInterceptMode(out.KeywordBlockMode)
+	out.MaxInputTokens = NormalizeNonNegativeInt(out.MaxInputTokens)
+	out.MaxInputChars = NormalizeNonNegativeInt(out.MaxInputChars)
+	out.MaxInputMode = NormalizeInterceptMode(out.MaxInputMode)
+	out.MaxDurationSeconds = NormalizeMaxDurationSeconds(out.MaxDurationSeconds)
+	out.MaxDurationMode = NormalizeMaxDurationMode(out.MaxDurationMode)
 	return out
 }
 
@@ -661,6 +906,17 @@ func RegularRequestPolicyFromAppConfig(c *AppConfig) EffectiveRequestPolicy {
 		QueueTimeoutSeconds:           0,
 		PriorityHeadersMode:           PriorityHeadersKeep,
 		ErrorResponseMode:             c.ErrorResponseMode,
+		KeywordBlockEnabled:           c.KeywordBlockEnabled,
+		KeywordBlockRules:             c.KeywordBlockRules,
+		KeywordBlockMode:              c.KeywordBlockMode,
+		KeywordBlockMessage:           c.KeywordBlockMessage,
+		MaxInputTokens:                c.MaxInputTokens,
+		MaxInputChars:                 c.MaxInputChars,
+		MaxInputMode:                  c.MaxInputMode,
+		MaxInputMessage:               c.MaxInputMessage,
+		MaxDurationSeconds:            c.MaxDurationSeconds,
+		MaxDurationMode:               c.MaxDurationMode,
+		MaxDurationNotice:             c.MaxDurationNotice,
 	})
 }
 
@@ -695,6 +951,17 @@ func TakeoverRequestPolicyFromSettings(s TakeoverModeSettings) EffectiveRequestP
 		QueueTimeoutSeconds:           n.QueueTimeoutSeconds,
 		PriorityHeadersMode:           n.PriorityHeadersMode,
 		ErrorResponseMode:             n.ErrorResponseMode,
+		KeywordBlockEnabled:           n.KeywordBlockEnabled,
+		KeywordBlockRules:             n.KeywordBlockRules,
+		KeywordBlockMode:              n.KeywordBlockMode,
+		KeywordBlockMessage:           n.KeywordBlockMessage,
+		MaxInputTokens:                n.MaxInputTokens,
+		MaxInputChars:                 n.MaxInputChars,
+		MaxInputMode:                  n.MaxInputMode,
+		MaxInputMessage:               n.MaxInputMessage,
+		MaxDurationSeconds:            n.MaxDurationSeconds,
+		MaxDurationMode:               n.MaxDurationMode,
+		MaxDurationNotice:             n.MaxDurationNotice,
 	}
 }
 
@@ -731,6 +998,17 @@ func RegularRequestPolicy(cfg ConfigProvider) EffectiveRequestPolicy {
 		QueueTimeoutSeconds:           0,
 		PriorityHeadersMode:           PriorityHeadersKeep,
 		ErrorResponseMode:             cfg.ErrorResponseMode(),
+		KeywordBlockEnabled:           cfg.KeywordBlockEnabled(),
+		KeywordBlockRules:             cfg.KeywordBlockRules(),
+		KeywordBlockMode:              cfg.KeywordBlockMode(),
+		KeywordBlockMessage:           cfg.KeywordBlockMessage(),
+		MaxInputTokens:                cfg.MaxInputTokens(),
+		MaxInputChars:                 cfg.MaxInputChars(),
+		MaxInputMode:                  cfg.MaxInputMode(),
+		MaxInputMessage:               cfg.MaxInputMessage(),
+		MaxDurationSeconds:            cfg.MaxDurationSeconds(),
+		MaxDurationMode:               cfg.MaxDurationMode(),
+		MaxDurationNotice:             cfg.MaxDurationNotice(),
 	})
 }
 
@@ -788,7 +1066,20 @@ func (p policyConfigProvider) InjectStreamToolArgs() bool { return p.policy.Inje
 func (p policyConfigProvider) ForceConvertTrailingSystem() bool {
 	return p.policy.ForceConvertTrailingSystem
 }
-func (p policyConfigProvider) ErrorResponseMode() string { return p.policy.ErrorResponseMode }
+func (p policyConfigProvider) ErrorResponseMode() string  { return p.policy.ErrorResponseMode }
+func (p policyConfigProvider) KeywordBlockEnabled() bool  { return p.policy.KeywordBlockEnabled }
+func (p policyConfigProvider) KeywordBlockRules() string  { return p.policy.KeywordBlockRules }
+func (p policyConfigProvider) KeywordBlockMode() string   { return p.policy.KeywordBlockMode }
+func (p policyConfigProvider) KeywordBlockMessage() string {
+	return p.policy.KeywordBlockMessage
+}
+func (p policyConfigProvider) MaxInputTokens() int       { return p.policy.MaxInputTokens }
+func (p policyConfigProvider) MaxInputChars() int        { return p.policy.MaxInputChars }
+func (p policyConfigProvider) MaxInputMode() string      { return p.policy.MaxInputMode }
+func (p policyConfigProvider) MaxInputMessage() string   { return p.policy.MaxInputMessage }
+func (p policyConfigProvider) MaxDurationSeconds() int   { return p.policy.MaxDurationSeconds }
+func (p policyConfigProvider) MaxDurationMode() string   { return p.policy.MaxDurationMode }
+func (p policyConfigProvider) MaxDurationNotice() string { return p.policy.MaxDurationNotice }
 func (p policyConfigProvider) SafetySettingsMode() string { return p.policy.SafetySettingsMode }
 func (p policyConfigProvider) SafetySettings() map[string]string {
 	return cloneStringMap(p.policy.SafetySettings)

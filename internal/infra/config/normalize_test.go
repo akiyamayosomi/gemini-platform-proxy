@@ -51,9 +51,13 @@ func TestDefaultConfig_NewFields(t *testing.T) {
 		t.Errorf("StreamHeartbeatSeconds=%d, want 5", cfg.StreamHeartbeatSeconds)
 	}
 	p := StaticProvider(cfg)
-	if p.VeilOpacity() != 67 || p.CardOpacity() != 67 || p.GlassBlur() != 0 || p.CardRadius() != 16 {
+	if p.VeilOpacity() != 60 || p.CardOpacity() != 67 || p.GlassBlur() != 0 || p.CardRadius() != 16 {
 		t.Errorf("unexpected default appearance values: veil=%d card=%d blur=%d radius=%d",
 			p.VeilOpacity(), p.CardOpacity(), p.GlassBlur(), p.CardRadius())
+	}
+	if DefaultVeilOpacity != 67 || DefaultMobileBgFocusX != 50 || DefaultMobileBgOffsetX != 0 {
+		t.Errorf("Default* 基准常量被意外修改: veil=%d mobFocusX=%v mobOffsetX=%v",
+			DefaultVeilOpacity, DefaultMobileBgFocusX, DefaultMobileBgOffsetX)
 	}
 }
 

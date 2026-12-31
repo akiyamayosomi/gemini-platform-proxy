@@ -21,6 +21,17 @@ func (d *dummyConfig) AntiTruncateOtherToolsPolicy() string { return config.Defa
 func (d *dummyConfig) InjectStreamToolArgs() bool           { return config.DefaultInjectStreamToolArgs }
 func (d *dummyConfig) ForceConvertTrailingSystem() bool     { return config.DefaultForceConvertTrailingSystem }
 func (d *dummyConfig) ErrorResponseMode() string            { return config.DefaultErrorResponseMode }
+func (d *dummyConfig) KeywordBlockEnabled() bool            { return false }
+func (d *dummyConfig) KeywordBlockRules() string            { return "" }
+func (d *dummyConfig) KeywordBlockMode() string             { return config.DefaultInterceptMode }
+func (d *dummyConfig) KeywordBlockMessage() string          { return "" }
+func (d *dummyConfig) MaxInputTokens() int                  { return 0 }
+func (d *dummyConfig) MaxInputChars() int                   { return 0 }
+func (d *dummyConfig) MaxInputMode() string                 { return config.DefaultInterceptMode }
+func (d *dummyConfig) MaxInputMessage() string              { return "" }
+func (d *dummyConfig) MaxDurationSeconds() int              { return 0 }
+func (d *dummyConfig) MaxDurationMode() string              { return config.DefaultMaxDurationMode }
+func (d *dummyConfig) MaxDurationNotice() string            { return "" }
 func (d *dummyConfig) TakeoverModeSettings() config.TakeoverModeSettings {
 	return config.DefaultTakeoverModeSettings()
 }

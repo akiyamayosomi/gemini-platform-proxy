@@ -25,6 +25,17 @@ type ConfigProvider interface {
 	InjectStreamToolArgs() bool
 	ForceConvertTrailingSystem() bool
 	ErrorResponseMode() string
+	KeywordBlockEnabled() bool
+	KeywordBlockRules() string
+	KeywordBlockMode() string
+	KeywordBlockMessage() string
+	MaxInputTokens() int
+	MaxInputChars() int
+	MaxInputMode() string
+	MaxInputMessage() string
+	MaxDurationSeconds() int
+	MaxDurationMode() string
+	MaxDurationNotice() string
 	TakeoverModeSettings() TakeoverModeSettings
 	RequestPolicy() EffectiveRequestPolicy
 	SafetySettingsMode() string
@@ -161,6 +172,39 @@ func (a configAccessor) ForceConvertTrailingSystem() bool {
 }
 func (a configAccessor) ErrorResponseMode() string {
 	return NormalizeErrorResponseMode(a.load().ErrorResponseMode)
+}
+func (a configAccessor) KeywordBlockEnabled() bool {
+	return a.load().KeywordBlockEnabled
+}
+func (a configAccessor) KeywordBlockRules() string {
+	return NormalizeKeywordBlockRules(a.load().KeywordBlockRules)
+}
+func (a configAccessor) KeywordBlockMode() string {
+	return NormalizeInterceptMode(a.load().KeywordBlockMode)
+}
+func (a configAccessor) KeywordBlockMessage() string {
+	return a.load().KeywordBlockMessage
+}
+func (a configAccessor) MaxInputTokens() int {
+	return NormalizeNonNegativeInt(a.load().MaxInputTokens)
+}
+func (a configAccessor) MaxInputChars() int {
+	return NormalizeNonNegativeInt(a.load().MaxInputChars)
+}
+func (a configAccessor) MaxInputMode() string {
+	return NormalizeInterceptMode(a.load().MaxInputMode)
+}
+func (a configAccessor) MaxInputMessage() string {
+	return a.load().MaxInputMessage
+}
+func (a configAccessor) MaxDurationSeconds() int {
+	return NormalizeMaxDurationSeconds(a.load().MaxDurationSeconds)
+}
+func (a configAccessor) MaxDurationMode() string {
+	return NormalizeMaxDurationMode(a.load().MaxDurationMode)
+}
+func (a configAccessor) MaxDurationNotice() string {
+	return a.load().MaxDurationNotice
 }
 func (a configAccessor) TakeoverModeSettings() TakeoverModeSettings {
 	return NormalizeTakeoverModeSettings(a.load().TakeoverMode)

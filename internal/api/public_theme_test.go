@@ -154,7 +154,7 @@ func TestServerThemeBgFocusAndMobileOverrideSSR(t *testing.T) {
 		"--bg-pos-x:50%",
 		"--bg-pos-y:50%",
 		`<style id="gppMobileBgOverride">`,
-		"--bg-size:cover;--bg-pos-x:44%;--bg-pos-y:44%;--bg-pos:44% 44%;--bg-zoom:1.67;--bg-scale:1.6700;--bg-offset-x:1%;--bg-offset-y:0%",
+		"--bg-size:cover;--bg-pos-x:43.8%;--bg-pos-y:44%;--bg-pos:43.8% 44%;--bg-zoom:1.67;--bg-scale:1.6700;--bg-offset-x:0%;--bg-offset-y:0%",
 	} {
 		if !strings.Contains(defBody, want) {
 			t.Fatalf("/status 开箱默认配置缺少期望 SSR 片段 %q", want)

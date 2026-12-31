@@ -109,6 +109,17 @@ type AppConfig struct {
 	InjectStreamToolArgs           bool                      `json:"inject_stream_tool_args,omitempty"`
 	ForceConvertTrailingSystem     bool                      `json:"force_convert_trailing_system,omitempty"`
 	ErrorResponseMode              string                    `json:"error_response_mode,omitempty"`
+	KeywordBlockEnabled            bool                      `json:"keyword_block_enabled"`
+	KeywordBlockRules              string                    `json:"keyword_block_rules"`
+	KeywordBlockMode               string                    `json:"keyword_block_mode"`
+	KeywordBlockMessage            string                    `json:"keyword_block_message"`
+	MaxInputTokens                 int                       `json:"max_input_tokens"`
+	MaxInputChars                  int                       `json:"max_input_chars"`
+	MaxInputMode                   string                    `json:"max_input_mode"`
+	MaxInputMessage                string                    `json:"max_input_message"`
+	MaxDurationSeconds             int                       `json:"max_duration_seconds"`
+	MaxDurationMode                string                    `json:"max_duration_mode"`
+	MaxDurationNotice              string                    `json:"max_duration_notice"`
 	TakeoverMode                   TakeoverModeSettings      `json:"takeover_mode"`
 	SafetySettingsMode             string                    `json:"safety_settings_mode,omitempty"`
 	SafetySettings                 map[string]string         `json:"safety_settings"`
@@ -220,6 +231,17 @@ func DefaultConfig() AppConfig {
 		InjectStreamToolArgs:           DefaultInjectStreamToolArgs,
 		ForceConvertTrailingSystem:     DefaultForceConvertTrailingSystem,
 		ErrorResponseMode:              DefaultErrorResponseMode,
+		KeywordBlockEnabled:            false,
+		KeywordBlockRules:              "",
+		KeywordBlockMode:               DefaultInterceptMode,
+		KeywordBlockMessage:            "",
+		MaxInputTokens:                 0,
+		MaxInputChars:                  0,
+		MaxInputMode:                   DefaultInterceptMode,
+		MaxInputMessage:                "",
+		MaxDurationSeconds:             0,
+		MaxDurationMode:                DefaultMaxDurationMode,
+		MaxDurationNotice:              "",
 		TakeoverMode:                   DefaultTakeoverModeSettings(),
 		SafetySettingsMode:             SafetyModeReplace,
 		SafetySettings:                 DefaultSafetySettings(),
@@ -244,7 +266,7 @@ func DefaultConfig() AppConfig {
 		FontColorType:                  "adaptive",
 		FontColor:                      "#F0BD5C",
 		CustomBgPresets:                []string{},
-		VeilOpacity:                    IntPtr(DefaultVeilOpacity),
+		VeilOpacity:                    IntPtr(60),
 		CardOpacity:                    IntPtr(DefaultCardOpacity),
 		GlassBlur:                      IntPtr(DefaultGlassBlur),
 		BgBrightness:                   IntPtr(DefaultBgBrightness),
@@ -260,10 +282,10 @@ func DefaultConfig() AppConfig {
 		BgFocusY:                       Float64Ptr(50),
 		MobileBgCustom:                 BoolPtr(true),
 		MobileBgSize:                   DefaultMobileBgSize,
-		MobileBgFocusX:                 Float64Ptr(44),
+		MobileBgFocusX:                 Float64Ptr(43.8),
 		MobileBgFocusY:                 Float64Ptr(44),
 		MobileBgZoom:                   IntPtr(167),
-		MobileBgOffsetX:                Float64Ptr(1),
+		MobileBgOffsetX:                Float64Ptr(0),
 		MobileBgOffsetY:                Float64Ptr(0),
 		CardRadius:                     IntPtr(DefaultCardRadius),
 		DefaultImageSize:               "4K",
@@ -996,6 +1018,44 @@ func normalizeConfig(cfg *AppConfig) {
 	} else {
 		log.Printf("[Config] error_response_mode 无效 (%q)，使用默认值 %s", cfg.ErrorResponseMode, DefaultErrorResponseMode)
 		cfg.ErrorResponseMode = DefaultErrorResponseMode
+	}
+	cfg.KeywordBlockRules = NormalizeKeywordBlockRules(cfg.KeywordBlockRules)
+	if raw := strings.TrimSpace(cfg.KeywordBlockMode); raw == "" {
+		cfg.KeywordBlockMode = DefaultInterceptMode
+	} else if ValidInterceptMode(raw) {
+		cfg.KeywordBlockMode = NormalizeInterceptMode(raw)
+	} else {
+		log.Printf("[Config] keyword_block_mode 无效 (%q)，使用默认值 %s", cfg.KeywordBlockMode, DefaultInterceptMode)
+		cfg.KeywordBlockMode = DefaultInterceptMode
+	}
+	if cfg.MaxInputTokens < 0 {
+		log.Printf("[Config] max_input_tokens 无效 (%d)，已设为 0", cfg.MaxInputTokens)
+		cfg.MaxInputTokens = 0
+	}
+	if cfg.MaxInputChars < 0 {
+		log.Printf("[Config] max_input_chars 无效 (%d)，已设为 0", cfg.MaxInputChars)
+		cfg.MaxInputChars = 0
+	}
+	if raw := strings.TrimSpace(cfg.MaxInputMode); raw == "" {
+		cfg.MaxInputMode = DefaultInterceptMode
+	} else if ValidInterceptMode(raw) {
+		cfg.MaxInputMode = NormalizeInterceptMode(raw)
+	} else {
+		log.Printf("[Config] max_input_mode 无效 (%q)，使用默认值 %s", cfg.MaxInputMode, DefaultInterceptMode)
+		cfg.MaxInputMode = DefaultInterceptMode
+	}
+	if !ValidMaxDurationSeconds(cfg.MaxDurationSeconds) {
+		norm := NormalizeMaxDurationSeconds(cfg.MaxDurationSeconds)
+		log.Printf("[Config] max_duration_seconds 无效 (%d)，已调整为 %d", cfg.MaxDurationSeconds, norm)
+		cfg.MaxDurationSeconds = norm
+	}
+	if raw := strings.TrimSpace(cfg.MaxDurationMode); raw == "" {
+		cfg.MaxDurationMode = DefaultMaxDurationMode
+	} else if ValidMaxDurationMode(raw) {
+		cfg.MaxDurationMode = NormalizeMaxDurationMode(raw)
+	} else {
+		log.Printf("[Config] max_duration_mode 无效 (%q)，使用默认值 %s", cfg.MaxDurationMode, DefaultMaxDurationMode)
+		cfg.MaxDurationMode = DefaultMaxDurationMode
 	}
 	cfg.TakeoverMode = NormalizeTakeoverModeSettings(cfg.TakeoverMode)
 	ft := ForcedToolSettingsFromConfig(cfg)
