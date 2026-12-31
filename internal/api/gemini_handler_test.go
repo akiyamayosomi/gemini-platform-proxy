@@ -133,9 +133,9 @@ func TestHandleCountTokens_EndToEnd(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	// "hello" = 5 ASCII → 5/4 = 1
-	if total, ok := out["totalTokens"].(float64); !ok || total != 1 {
-		t.Errorf("totalTokens=%v, want 1", out["totalTokens"])
+	// "hello" = 5 ASCII 字母 (5*25=125 → 1 token) + 1 条 Content 轮次模板开销 (4) = 5
+	if total, ok := out["totalTokens"].(float64); !ok || total != 5 {
+		t.Errorf("totalTokens=%v, want 5", out["totalTokens"])
 	}
 }
 

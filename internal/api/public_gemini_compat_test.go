@@ -294,8 +294,8 @@ func TestPublicGeminiCompat_ModelInfoCountTokensAndCORS(t *testing.T) {
 	var ctOut struct {
 		TotalTokens int `json:"totalTokens"`
 	}
-	if err := json.Unmarshal(ctRaw, &ctOut); err != nil || ctOut.TotalTokens <= 1024 {
-		t.Fatalf("expected totalTokens > 1024 (with image in functionResponse.parts), got %s", string(ctRaw))
+	if err := json.Unmarshal(ctRaw, &ctOut); err != nil || ctOut.TotalTokens <= 258 {
+		t.Fatalf("expected totalTokens > 258 (with image in functionResponse.parts), got %s", string(ctRaw))
 	}
 	if upstreamCalls != 0 {
 		t.Fatalf("expected 0 upstream calls, got %d", upstreamCalls)
