@@ -603,6 +603,17 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
     queue_timeout_seconds: 0,
     priority_headers_mode: 'keep',
     error_response_mode: 'standard',
+    keyword_block_enabled: false,
+    keyword_block_rules: '',
+    keyword_block_mode: 'standard',
+    keyword_block_message: '',
+    max_input_tokens: 0,
+    max_input_chars: 0,
+    max_input_mode: 'standard',
+    max_input_message: '',
+    max_duration_seconds: 0,
+    max_duration_mode: 'chat_reply',
+    max_duration_notice: '',
   };
   assert.deepEqual(h.putSettingsCalls[0], {
     force_max_output_tokens: true,
@@ -631,6 +642,17 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
     forced_tool_prompt_enabled: true,
     forced_tool_description: '自定义工具描述',
     forced_tool_prompt: '请调用 {{tool_name}}',
+    keyword_block_enabled: false,
+    keyword_block_rules: '',
+    keyword_block_mode: 'standard',
+    keyword_block_message: '',
+    max_input_tokens: 0,
+    max_input_chars: 0,
+    max_input_mode: 'standard',
+    max_input_message: '',
+    max_duration_seconds: 0,
+    max_duration_mode: 'chat_reply',
+    max_duration_notice: '',
     takeover_mode: expectedDefaultTakeover,
   });
 
@@ -670,6 +692,17 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
     forced_tool_prompt_enabled: true,
     forced_tool_description: '把你要对用户说的全部内容原样、完整、逐字地放进 content 字段。不要总结、不要省略、不要改写、不要加任何前后缀或额外说明。content 字段的内容会直接展示给用户，调用之外不要输出任何内容。',
     forced_tool_prompt: '请只通过工具 {{tool_name}} 回复：把你需要对用户说的全部内容完整放进它的 content 参数，不要在工具调用之外输出任何文字。',
+    keyword_block_enabled: false,
+    keyword_block_rules: '',
+    keyword_block_mode: 'standard',
+    keyword_block_message: '',
+    max_input_tokens: 0,
+    max_input_chars: 0,
+    max_input_mode: 'standard',
+    max_input_message: '',
+    max_duration_seconds: 0,
+    max_duration_mode: 'chat_reply',
+    max_duration_notice: '',
     takeover_mode: expectedDefaultTakeover,
   });
 });
@@ -709,6 +742,17 @@ test('takeover_mode sub-tab switches cleanly, copies shared fields from normal p
     queue_timeout_seconds: 180,
     priority_headers_mode: 'force_off',
     error_response_mode: 'standard',
+    keyword_block_enabled: false,
+    keyword_block_rules: '',
+    keyword_block_mode: 'standard',
+    keyword_block_message: '',
+    max_input_tokens: 0,
+    max_input_chars: 0,
+    max_input_mode: 'standard',
+    max_input_message: '',
+    max_duration_seconds: 0,
+    max_duration_mode: 'chat_reply',
+    max_duration_notice: '',
   };
 
   const h = createHarness({
@@ -809,6 +853,157 @@ test('takeover_mode sub-tab switches cleanly, copies shared fields from normal p
   assert.equal(h.windowObj.hasUnsavedEngine, false);
   assert.equal(h.putSettingsCalls.length, 1);
   assert.deepEqual(h.putSettingsCalls[0].takeover_mode, serverRecommended);
+});
+
+test('input guard & max duration policy fields hydrate independently in normal and takeover modes, validate bounds, preserve off defaults on preset, and enforce copy/XSS safety', async () => {
+  const h = createHarness({
+    settings: {
+      keyword_block_enabled: true,
+      keyword_block_mode: 'chat_reply',
+      keyword_block_rules: '违禁词A\n<script>rule</script>',
+      keyword_block_message: '自定义拦截提示 <b>test</b>',
+      max_input_tokens: 120000,
+      max_input_chars: 300000,
+      max_input_mode: 'chat_reply',
+      max_input_message: '输入过长请精简',
+      max_duration_seconds: 595,
+      max_duration_mode: 'standard',
+      max_duration_notice: '[自定义超时收尾提示]',
+      takeover_mode: {
+        keyword_block_enabled: false,
+        keyword_block_mode: 'standard',
+        keyword_block_rules: '接管规则1',
+        keyword_block_message: '',
+        max_input_tokens: 64000,
+        max_input_chars: 0,
+        max_input_mode: 'standard',
+        max_input_message: '',
+        max_duration_seconds: 300,
+        max_duration_mode: 'chat_reply',
+        max_duration_notice: '[接管超时提示]',
+      },
+    },
+  });
+
+  await h.ctx.loadEnginePolicy();
+  const policyHtml = h.getEl('modelsPolicyForm').innerHTML;
+
+  // Rendering, compliance (no forbidden copy / no emoji), sub-block grouping, and XSS escaping
+  assert.match(policyHtml, /输入拦截与最大时长控制/);
+  assert.match(policyHtml, /6\. 输入拦截与最大时长控制/);
+  assert.match(policyHtml, /class="policy-guard-stack"/);
+  assert.match(policyHtml, /data-guard-block="keyword"/);
+  assert.match(policyHtml, /data-guard-block="max_input"/);
+  assert.match(policyHtml, /data-guard-block="max_duration"/);
+  assert.match(policyHtml, /适配 600s 网关时推荐填 595/);
+  assert.ok(!policyHtml.includes('本地拦截'), 'policy UI must not contain forbidden term 本地拦截');
+  assert.ok(!policyHtml.includes('傻瓜'), 'policy UI must not contain forbidden term 傻瓜');
+  assert.ok(!policyHtml.includes('<script>rule</script>'), 'keyword rules must be escaped in HTML');
+  assert.ok(policyHtml.includes('&lt;script&gt;rule&lt;/script&gt;'));
+  assert.ok(!policyHtml.includes('<b>test</b>'), 'custom intercept message must be escaped in HTML');
+  assert.ok(policyHtml.includes('&lt;b&gt;test&lt;/b&gt;'));
+
+  // Independent hydration for normal and takeover modes
+  assert.equal(h.getEl('mp_keyword_block_enabled').checked, true);
+  assert.equal(h.getEl('mp_keyword_block_mode').value, 'chat_reply');
+  assert.equal(h.getEl('mp_keyword_block_rules').value, '违禁词A\n<script>rule</script>');
+  assert.equal(h.getEl('mp_keyword_block_message').value, '自定义拦截提示 <b>test</b>');
+  assert.equal(h.getEl('mp_max_input_tokens').value, '120000');
+  assert.equal(h.getEl('mp_max_input_chars').value, '300000');
+  assert.equal(h.getEl('mp_max_input_mode').value, 'chat_reply');
+  assert.equal(h.getEl('mp_max_input_message').value, '输入过长请精简');
+  assert.equal(h.getEl('mp_max_duration_seconds').value, '595');
+  assert.equal(h.getEl('mp_max_duration_mode').value, 'standard');
+  assert.equal(h.getEl('mp_max_duration_notice').value, '[自定义超时收尾提示]');
+
+  assert.equal(h.getEl('tm_keyword_block_enabled').checked, false);
+  assert.equal(h.getEl('tm_keyword_block_mode').value, 'standard');
+  assert.equal(h.getEl('tm_keyword_block_rules').value, '接管规则1');
+  assert.equal(h.getEl('tm_max_input_tokens').value, '64000');
+  assert.equal(h.getEl('tm_max_input_chars').value, '0');
+  assert.equal(h.getEl('tm_max_duration_seconds').value, '300');
+  assert.equal(h.getEl('tm_max_duration_mode').value, 'chat_reply');
+  assert.equal(h.getEl('tm_max_duration_notice').value, '[接管超时提示]');
+
+  // Frontend validation: normal mode rejects out-of-range max_duration_seconds (1..9 or >3600 or negative/decimal) & negative/decimal input limits
+  for (const badDur of ['1', '9', '3601', '-10', '59.5', 'abc']) {
+    h.getEl('mp_max_duration_seconds').value = badDur;
+    assert.equal(await h.ctx.saveModelPolicy(), false, `normal max_duration_seconds should reject ${badDur}`);
+  }
+  assert.equal(h.putSettingsCalls.length, 0);
+  h.getEl('mp_max_duration_seconds').value = '595';
+
+  for (const [id, badVal] of [['mp_max_input_tokens', '-1'], ['mp_max_input_tokens', '12.5'], ['mp_max_input_chars', '-5'], ['mp_max_input_chars', '3.14']]) {
+    h.getEl(id).value = badVal;
+    assert.equal(await h.ctx.saveModelPolicy(), false, `${id} should reject ${badVal}`);
+    h.getEl(id).value = '0';
+  }
+  assert.equal(h.putSettingsCalls.length, 0);
+
+  // Frontend validation: takeover mode rejects out-of-range max_duration_seconds & negative input limits
+  for (const badDur of ['5', '9', '3601', '-1']) {
+    h.getEl('tm_max_duration_seconds').value = badDur;
+    assert.equal(await h.ctx.saveModelPolicy(), false, `takeover max_duration_seconds should reject ${badDur}`);
+  }
+  h.getEl('tm_max_duration_seconds').value = '10';
+  h.getEl('tm_max_input_chars').value = '-2';
+  assert.equal(await h.ctx.saveModelPolicy(), false);
+  h.getEl('tm_max_input_chars').value = '50000';
+  assert.equal(h.putSettingsCalls.length, 0);
+
+  // Boundary valid values (0, 10, 595, 3600) save cleanly via AdminDirty
+  h.getEl('mp_max_input_tokens').value = '120000';
+  h.getEl('mp_max_input_chars').value = '300000';
+  h.getEl('mp_max_duration_seconds').value = '3600';
+  h.getEl('tm_max_duration_seconds').value = '10';
+  h.ctx.markPolicyDirty(true);
+  assert.equal(h.dirtyRegistrations.engine.isDirty(), true);
+  assert.equal(await h.dirtyRegistrations.engine.save(), true);
+  assert.equal(h.dirtyRegistrations.engine.isDirty(), false);
+  assert.equal(h.putSettingsCalls.length, 1);
+
+  const saved = h.putSettingsCalls[0];
+  assert.equal(saved.keyword_block_enabled, true);
+  assert.equal(saved.keyword_block_mode, 'chat_reply');
+  assert.equal(saved.keyword_block_rules, '违禁词A\n<script>rule</script>');
+  assert.equal(saved.keyword_block_message, '自定义拦截提示 <b>test</b>');
+  assert.equal(saved.max_input_tokens, 120000);
+  assert.equal(saved.max_input_chars, 300000);
+  assert.equal(saved.max_input_mode, 'chat_reply');
+  assert.equal(saved.max_input_message, '输入过长请精简');
+  assert.equal(saved.max_duration_seconds, 3600);
+  assert.equal(saved.max_duration_mode, 'standard');
+  assert.equal(saved.max_duration_notice, '[自定义超时收尾提示]');
+  assert.equal(saved.takeover_mode.keyword_block_enabled, false);
+  assert.equal(saved.takeover_mode.max_input_tokens, 64000);
+  assert.equal(saved.takeover_mode.max_input_chars, 50000);
+  assert.equal(saved.takeover_mode.max_duration_seconds, 10);
+  assert.equal(saved.takeover_mode.max_duration_mode, 'chat_reply');
+  assert.equal(saved.takeover_mode.max_duration_notice, '[接管超时提示]');
+
+  // Copy from normal copies all 11 input guard / duration fields to takeover
+  h.ctx.copyNormalPolicyToTakeover();
+  assert.equal(h.getEl('tm_keyword_block_enabled').checked, true);
+  assert.equal(h.getEl('tm_keyword_block_mode').value, 'chat_reply');
+  assert.equal(h.getEl('tm_keyword_block_rules').value, '违禁词A\n<script>rule</script>');
+  assert.equal(h.getEl('tm_max_input_tokens').value, '120000');
+  assert.equal(h.getEl('tm_max_input_chars').value, '300000');
+  assert.equal(h.getEl('tm_max_duration_seconds').value, '3600');
+  assert.equal(h.getEl('tm_max_duration_mode').value, 'standard');
+
+  // Recommended preset resets all 3 intercept/duration features in takeover to OFF (false / 0 / standard / chat_reply / '')
+  h.ctx.applyTakeoverRecommendedPreset();
+  assert.equal(h.getEl('tm_keyword_block_enabled').checked, false);
+  assert.equal(h.getEl('tm_keyword_block_mode').value, 'standard');
+  assert.equal(h.getEl('tm_keyword_block_rules').value, '');
+  assert.equal(h.getEl('tm_keyword_block_message').value, '');
+  assert.equal(h.getEl('tm_max_input_tokens').value, '0');
+  assert.equal(h.getEl('tm_max_input_chars').value, '0');
+  assert.equal(h.getEl('tm_max_input_mode').value, 'standard');
+  assert.equal(h.getEl('tm_max_input_message').value, '');
+  assert.equal(h.getEl('tm_max_duration_seconds').value, '0');
+  assert.equal(h.getEl('tm_max_duration_mode').value, 'chat_reply');
+  assert.equal(h.getEl('tm_max_duration_notice').value, '');
 });
 
 test('escapes untrusted model IDs and aliases against XSS', async () => {

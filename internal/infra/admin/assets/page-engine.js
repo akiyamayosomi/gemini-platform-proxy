@@ -105,6 +105,127 @@ const PRIORITY_HEADERS_MODE_OPTIONS = [
   { value: 'force_off', label: '强制不附加 Shared Priority 请求头（URL /priority 优先）' },
 ];
 
+const KEYWORD_BLOCK_MODE_OPTIONS = [
+  { value: 'standard', label: '标准 HTTP 403 错误（默认）' },
+  { value: 'chat_reply', label: 'HTTP 200 聊天回复正常结束（附带估算用量）' },
+];
+
+const MAX_INPUT_MODE_OPTIONS = [
+  { value: 'standard', label: '标准 HTTP 400 错误（默认）' },
+  { value: 'chat_reply', label: 'HTTP 200 聊天回复正常结束（附带估算用量）' },
+];
+
+const MAX_DURATION_MODE_OPTIONS = [
+  { value: 'chat_reply', label: 'HTTP 200 正常收尾并附加提示（默认）' },
+  { value: 'standard', label: '标准 HTTP 504 超时错误' },
+];
+
+function buildInputGuardPolicyFields() {
+  return [
+    {
+      k: 'keyword_block_enabled',
+      label: '启用关键词拦截',
+      type: 'bool',
+      defaultVal: false,
+      group: 'input_guard',
+      desc: '开启后在转发至上游前检查解析后的系统提示、对话与工具文本，命中下方任一关键词即拦截（默认关闭；/express/no 跳过）。',
+    },
+    {
+      k: 'keyword_block_mode',
+      label: '关键词拦截返回形式',
+      type: 'select_kv',
+      defaultVal: 'standard',
+      group: 'input_guard',
+      opts: KEYWORD_BLOCK_MODE_OPTIONS,
+      desc: '「标准 HTTP 403 错误」直接返回 403；「HTTP 200 聊天回复正常结束」以正常对话回复返回提示并附带估算用量，后台统计仍记为请求非法（403）。',
+    },
+    {
+      k: 'keyword_block_rules',
+      label: '关键词拦截规则（每行一条）',
+      type: 'textarea',
+      defaultVal: '',
+      rows: 4,
+      placeholder: '每行输入一条关键词，留空不触发',
+      group: 'input_guard',
+      desc: '每行一条关键词，按解析后的系统提示、对话与工具文本子串匹配，留空不触发。',
+    },
+    {
+      k: 'keyword_block_message',
+      label: '自定义拦截提示文本（选填）',
+      type: 'text',
+      defaultVal: '',
+      placeholder: '请求触发拦截规则，已终止处理',
+      group: 'input_guard',
+      desc: '选填，留空使用默认提示「请求触发拦截规则，已终止处理」。',
+    },
+    {
+      k: 'max_input_tokens',
+      label: '最大输入 Token 上限（0 表示不限制）',
+      type: 'int',
+      defaultVal: 0,
+      min: 0,
+      group: 'input_guard',
+      desc: '最小 0，0 表示不限制；按优化后的本地 Token 估算判定。',
+    },
+    {
+      k: 'max_input_chars',
+      label: '最大输入字符数上限（0 表示不限制）',
+      type: 'int',
+      defaultVal: 0,
+      min: 0,
+      group: 'input_guard',
+      desc: '最小 0，0 表示不限制；按纯字符数判定，可与 Token 上限同时启用。',
+    },
+    {
+      k: 'max_input_mode',
+      label: '最大输入超限返回形式',
+      type: 'select_kv',
+      defaultVal: 'standard',
+      group: 'input_guard',
+      opts: MAX_INPUT_MODE_OPTIONS,
+      desc: '「标准 HTTP 400 错误」直接返回 400；「HTTP 200 聊天回复正常结束」以正常对话回复返回超限提示并附带估算用量，后台统计仍记为请求非法（400）。',
+    },
+    {
+      k: 'max_input_message',
+      label: '自定义超限提示文本（选填）',
+      type: 'text',
+      defaultVal: '',
+      placeholder: '留空时自动提示当前估算 Token / 字符数与上限',
+      group: 'input_guard',
+      desc: '选填，留空时自动提示当前估算 Token / 字符数与上限。',
+    },
+    {
+      k: 'max_duration_seconds',
+      label: '最大处理时长（秒，0 表示关闭）',
+      type: 'int',
+      defaultVal: 0,
+      min: 0,
+      minActive: 10,
+      max: 3600,
+      group: 'input_guard',
+      desc: '0 表示关闭，启用时填 10–3600 秒；从请求进入代理起计时，到点立即终止上游并按右侧所选形式收尾，适配 600s 网关时推荐填 595。',
+    },
+    {
+      k: 'max_duration_mode',
+      label: '最大处理时长超时返回形式',
+      type: 'select_kv',
+      defaultVal: 'chat_reply',
+      group: 'input_guard',
+      opts: MAX_DURATION_MODE_OPTIONS,
+      desc: '「HTTP 200 正常收尾并附加提示」保留已生成内容、追加提示并以 stop / STOP 附带估算用量结束，状态页记为超时收尾；「标准 HTTP 504 超时错误」直接返回标准 504 错误（已写流式响应头时下发 504 错误帧），不受全局错误形式影响，状态页记为 504 失败。',
+    },
+    {
+      k: 'max_duration_notice',
+      label: '自定义超时收尾提示文本（选填）',
+      type: 'text',
+      defaultVal: '',
+      placeholder: '[提示：请求已达到服务端最大处理时长，已自动结束输出]',
+      group: 'input_guard',
+      desc: '仅在「HTTP 200 正常收尾并附加提示」模式下生效；留空使用默认提示「[提示：请求已达到服务端最大处理时长，已自动结束输出]」。选择「标准 HTTP 504 超时错误」时不附加此文本。',
+    },
+  ];
+}
+
 const MODEL_POLICY_FIELDS = [
   {
     k: 'force_max_output_tokens',
@@ -231,6 +352,7 @@ const MODEL_POLICY_FIELDS = [
     k: 'forced_tool_name',
     label: '抗截断工具名称（前缀）',
     type: 'text',
+    mono: true,
     defaultVal: DEFAULT_FORCED_TOOL_NAME,
     group: 'forced_tool',
     desc: '请求 -抗截断 或 -抗截断与搜索 后缀模型时注入的合成工具基础名称（须以英文字母或下划线开头）。',
@@ -267,6 +389,7 @@ const MODEL_POLICY_FIELDS = [
     group: 'forced_tool',
     desc: '附加到对话中的控制提示词，{{tool_name}} 会自动替换为当次实际生成的工具名。',
   },
+  ...buildInputGuardPolicyFields(),
 ];
 
 const TAKEOVER_POLICY_FIELDS = [
@@ -494,6 +617,8 @@ const TAKEOVER_POLICY_FIELDS = [
     opts: ERROR_RESPONSE_MODE_OPTIONS,
     desc: '接管模式下独立的错误响应形式（推荐标准 HTTP 错误）。仅对对话生成接口生效，/express/no 始终保持标准 HTTP 状态码，后台统计始终记录真实失败状态。',
   },
+  // 组 6：输入拦截与最大时长控制
+  ...buildInputGuardPolicyFields(),
 ];
 
 const DEFAULT_TAKEOVER_RECOMMENDED = {
@@ -529,6 +654,17 @@ const DEFAULT_TAKEOVER_RECOMMENDED = {
   queue_timeout_seconds: 0,
   priority_headers_mode: 'keep',
   error_response_mode: 'standard',
+  keyword_block_enabled: false,
+  keyword_block_rules: '',
+  keyword_block_mode: 'standard',
+  keyword_block_message: '',
+  max_input_tokens: 0,
+  max_input_chars: 0,
+  max_input_mode: 'standard',
+  max_input_message: '',
+  max_duration_seconds: 0,
+  max_duration_mode: 'chat_reply',
+  max_duration_notice: '',
 };
 
 const TAKEOVER_COPYABLE_FROM_NORMAL_KEYS = [
@@ -546,6 +682,17 @@ const TAKEOVER_COPYABLE_FROM_NORMAL_KEYS = [
   'safety_settings_mode',
   'default_image_size',
   'default_response_modalities',
+  'keyword_block_enabled',
+  'keyword_block_rules',
+  'keyword_block_mode',
+  'keyword_block_message',
+  'max_input_tokens',
+  'max_input_chars',
+  'max_input_mode',
+  'max_input_message',
+  'max_duration_seconds',
+  'max_duration_mode',
+  'max_duration_notice',
 ];
 
 let curEngineTab = 'race';
@@ -1188,24 +1335,81 @@ function renderPolicyFieldControl(f, prefix, src) {
     </div>`;
   }
   if (f.type === 'int') {
+    const minAttr = f.min !== undefined ? f.min : 0;
+    const maxAttr = f.max !== undefined ? ` max="${esc(f.max)}"` : '';
     return `<div class="field m-0">
       <label for="${esc(id)}">${esc(f.label)}</label>
-      <input type="number" id="${esc(id)}" min="0" step="1" value="${esc(val)}">
+      <input type="number" id="${esc(id)}" min="${esc(minAttr)}"${maxAttr} step="1" value="${esc(val)}">
       <div class="desc">${esc(f.desc)}</div>
     </div>`;
   }
   if (f.type === 'textarea') {
+    const rows = f.rows || 3;
+    const phAttr = f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : '';
     return `<div class="field m-0">
       <label for="${esc(id)}">${esc(f.label)}</label>
-      <textarea id="${esc(id)}" rows="3">${esc(val)}</textarea>
+      <textarea id="${esc(id)}" rows="${esc(rows)}"${phAttr}>${esc(val)}</textarea>
       <div class="desc">${esc(f.desc)}</div>
     </div>`;
   }
+  const ph = f.placeholder !== undefined ? f.placeholder : (f.defaultVal || '');
+  const clsAttr = f.mono ? ' class="font-mono"' : '';
   return `<div class="field m-0">
     <label for="${esc(id)}">${esc(f.label)}</label>
-    <input type="text" id="${esc(id)}" class="font-mono" value="${esc(val)}" placeholder="${esc(f.defaultVal || '')}">
+    <input type="text" id="${esc(id)}"${clsAttr} value="${esc(val)}" placeholder="${esc(ph)}">
     <div class="desc">${esc(f.desc)}</div>
   </div>`;
+}
+
+function renderInputGuardSection(fields, prefix, src, title) {
+  const getField = (key) => fields.find((f) => f.k === key);
+  return `
+    <div class="settings-section-title">${esc(title)}</div>
+    <div class="policy-guard-stack">
+      <div class="policy-guard-block" data-guard-block="keyword">
+        <div class="policy-guard-block-head">
+          <div class="policy-guard-block-title"><span class="policy-guard-step">01</span>关键词拦截</div>
+          <div class="policy-guard-block-sub">转发至上游前匹配系统提示、对话与工具文本，命中即终止（/express/no 跳过）</div>
+        </div>
+        <div class="toggle-stack">
+          ${renderPolicyFieldControl(getField('keyword_block_enabled'), prefix, src)}
+        </div>
+        <div class="grid grid-2">
+          ${renderPolicyFieldControl(getField('keyword_block_mode'), prefix, src)}
+          ${renderPolicyFieldControl(getField('keyword_block_message'), prefix, src)}
+        </div>
+        <div>
+          ${renderPolicyFieldControl(getField('keyword_block_rules'), prefix, src)}
+        </div>
+      </div>
+
+      <div class="policy-guard-block" data-guard-block="max_input">
+        <div class="policy-guard-block-head">
+          <div class="policy-guard-block-title"><span class="policy-guard-step">02</span>最大输入限制</div>
+          <div class="policy-guard-block-sub">按估算 Token 与纯字符数分别判定，填 0 表示不限制（/express/no 跳过）</div>
+        </div>
+        <div class="grid grid-2">
+          ${renderPolicyFieldControl(getField('max_input_tokens'), prefix, src)}
+          ${renderPolicyFieldControl(getField('max_input_chars'), prefix, src)}
+          ${renderPolicyFieldControl(getField('max_input_mode'), prefix, src)}
+          ${renderPolicyFieldControl(getField('max_input_message'), prefix, src)}
+        </div>
+      </div>
+
+      <div class="policy-guard-block" data-guard-block="max_duration">
+        <div class="policy-guard-block-head">
+          <div class="policy-guard-block-title"><span class="policy-guard-step">03</span>最大处理时长控制</div>
+          <div class="policy-guard-block-sub">从请求进入代理起计时，到点立即终止上游；适配 600s 网关时推荐填 595（/express/no 跳过）</div>
+        </div>
+        <div class="grid grid-2">
+          ${renderPolicyFieldControl(getField('max_duration_seconds'), prefix, src)}
+          ${renderPolicyFieldControl(getField('max_duration_mode'), prefix, src)}
+        </div>
+        <div>
+          ${renderPolicyFieldControl(getField('max_duration_notice'), prefix, src)}
+        </div>
+      </div>
+    </div>`;
 }
 
 function renderSafetyCategoriesGrid(prefix, safetyMap) {
@@ -1302,9 +1506,10 @@ function renderPolicyTab() {
     <div class="mb-14">
       ${renderPolicyFieldControl(getField(MODEL_POLICY_FIELDS, 'forced_tool_description'), 'mp_', cur)}
     </div>
-    <div>
+    <div class="mb-18">
       ${renderPolicyFieldControl(getField(MODEL_POLICY_FIELDS, 'forced_tool_prompt'), 'mp_', cur)}
-    </div>`;
+    </div>
+    ${renderInputGuardSection(MODEL_POLICY_FIELDS, 'mp_', cur, '输入拦截与最大时长控制')}`;
 
   const takeoverHtml = `
     <div class="takeover-banner mb-18">
@@ -1374,13 +1579,14 @@ function renderPolicyTab() {
       ${renderPolicyFieldControl(getField(TAKEOVER_POLICY_FIELDS, 'force_convert_trailing_prefill'), 'tm_', tm)}
       ${renderPolicyFieldControl(getField(TAKEOVER_POLICY_FIELDS, 'force_convert_trailing_system'), 'tm_', tm)}
     </div>
-    <div class="grid grid-2">
+    <div class="grid grid-2 mb-18">
       ${renderPolicyFieldControl(getField(TAKEOVER_POLICY_FIELDS, 'queue_timeout_seconds'), 'tm_', tm)}
       ${renderPolicyFieldControl(getField(TAKEOVER_POLICY_FIELDS, 'priority_headers_mode'), 'tm_', tm)}
       <div class="grid-span-full">
         ${renderPolicyFieldControl(getField(TAKEOVER_POLICY_FIELDS, 'error_response_mode'), 'tm_', tm)}
       </div>
-    </div>`;
+    </div>
+    ${renderInputGuardSection(TAKEOVER_POLICY_FIELDS, 'tm_', tm, '6. 输入拦截与最大时长控制')}`;
 
   form.innerHTML = `
     <div class="policy-subtabs" role="tablist" aria-label="默认策略模式切换">
@@ -1420,11 +1626,28 @@ function renderPolicyTab() {
   }
 }
 
+function validatePolicyIntField(f, read, scopeLabel) {
+  if (read.invalid) {
+    toast(scopeLabel + '中的「' + f.label + '」须为大于等于 0 的整数', 'err');
+    return false;
+  }
+  if (f.type === 'int' && f.minActive !== undefined && f.max !== undefined) {
+    if (read.value !== 0 && (read.value < f.minActive || read.value > f.max)) {
+      toast(scopeLabel + '中的「' + f.label + '」须为 0（关闭）或 ' + f.minActive + '–' + f.max + ' 之间的整数', 'err');
+      return false;
+    }
+  }
+  return true;
+}
+
 async function saveModelPolicy() {
   const out = {};
   for (const f of MODEL_POLICY_FIELDS) {
     const read = readPolicyFieldValueFromDOM(f, 'mp_');
     if (!read.found) continue;
+    if (!validatePolicyIntField(f, read, '常规默认策略')) {
+      return false;
+    }
     out[f.k] = read.value;
   }
   if ($('#mp_safety_' + SAFETY_CATEGORY_DEFS[0].k)) {
@@ -1441,8 +1664,7 @@ async function saveModelPolicy() {
     const read = readPolicyFieldValueFromDOM(f, 'tm_');
     if (!read.found) continue;
     hasTakeoverDOM = true;
-    if (read.invalid) {
-      toast('接管模式中的「' + f.label + '」须为大于等于 0 的整数', 'err');
+    if (!validatePolicyIntField(f, read, '接管模式')) {
       return false;
     }
     takeoverOut[f.k] = read.value;

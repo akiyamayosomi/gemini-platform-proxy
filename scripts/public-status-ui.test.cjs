@@ -2363,12 +2363,13 @@ test('personal summary and model breakdown switch denominators, column titles an
  assert.ok(!modExc.includes('NaN'));
 });
 
-test('recent request table renders distinct 请求非法 badge with sanitized summary, separates from 5xx errors, and forbids 本地拦截 copy',async()=>{
+test('recent request table renders 请求非法 (｀д´) purple badge, 超时收尾 (¬_¬) yellow badge, clean colored finish text without truncated subtext, and single-line detail modal',async()=>{
  const assets=path.join(__dirname,'../internal/infra/admin/assets');
  const statusJs=fs.readFileSync(path.join(assets,'public-status.js'),'utf8');
  const statusCss=fs.readFileSync(path.join(assets,'public-status.css'),'utf8');
  assert.ok(!statusJs.includes('本地拦截'),'public-status.js must never contain forbidden term 本地拦截');
  assert.ok(!statusCss.includes('本地拦截'),'public-status.css must never contain forbidden term 本地拦截');
+ assert.ok(statusCss.includes('.finish-intercept'),'public-status.css must define .finish-intercept purple text style');
  assert.equal((statusCss.match(/!important/gi)||[]).length,0,'public-status.css must keep zero !important');
 
  const els=new Map(),copied=[];
@@ -2396,23 +2397,37 @@ test('recent request table renders distinct 请求非法 badge with sanitized su
   {
    local_intercept:true,
    result:'请求非法',
-   raw_status:'请求非法',
-   finish_reason:{label:'请求非法',detail:'请求体超过上限 <413> AIzaSySecretTokenShouldHide12345'},
-   status:413
+   raw_status:'请求非法 (｀д´)',
+   finish_reason:{label:'请求非法',detail:'HTTP 403 | 请求触发拦截规则 <413> AIzaSySecretTokenShouldHide12345 | 请调整输入内容后重试'},
+   status:403
   },
   {
    result:'请求非法',
    raw_status:'请求非法',
    finish_reason:null,
-   error_reason:'并发数超过配额上限',
-   status:429
+   error_reason:'HTTP 400 | 输入超过上限 | 请精简输入内容',
+   status:400
+  },
+  {
+   local_intercept:false,
+   result:'成功',
+   raw_status:'超时收尾 (¬_¬)',
+   finish_reason:{label:'超时收尾',detail:'已达到服务端设定的最大处理时长（595 秒），已主动结束并附加提示'},
+   status:200
+  },
+  {
+   local_intercept:false,
+   result:'成功',
+   raw_status:'超时收尾',
+   finish_reason:{label:'超时收尾',detail:'已自动结束输出'},
+   status:200
   },
   {
    local_intercept:false,
    result:'失败',
    raw_status:'失败收场 (つд⊂)',
-   finish_reason:{label:'HTTP 502',detail:'upstream bad gateway'},
-   status:502
+   finish_reason:{label:'HTTP 400',detail:'HTTP 400 | 请求参数格式错误（项目 proj-public-01） | 请检查后重试 | INVALID_ARGUMENT: bad field'},
+   status:400
   }
  ];
  const ctx=vm.createContext({
@@ -2427,7 +2442,7 @@ test('recent request table renders distinct 请求非法 badge with sanitized su
    ok:true,status:200,
    json:async()=>({
     refresh:{pause_when_unfocused:true},updated_at:10000,history_available:true,
-    run:{since:1,requests:1,success:0,errors:1,canceled:0,intercepted:2},
+    run:{since:1,requests:3,success:2,errors:1,canceled:0,intercepted:2},
     policy:{enabled:true,retry_interval_seconds:3,switch_after_429:4},
     active:[],active_columns:[],
     history_columns:historyCols,
@@ -2440,49 +2455,75 @@ test('recent request table renders distinct 请求非法 badge with sanitized su
 
  const histHtml=get('history').innerHTML;
  assert.ok(!histHtml.includes('本地拦截'));
+ assert.ok(!histHtml.includes('intercept-summary'),'table cells must never render truncated intercept-summary subtext');
+ assert.ok(!histHtml.includes('intercept-cell'),'table cells must not wrap pills in intercept-cell');
  assert.ok(!histHtml.includes('AIzaSySecretTokenShouldHide12345'),'secret in intercept reason must be masked');
  assert.ok(histHtml.includes('[已隐藏凭据]'));
  assert.ok(histHtml.includes('&lt;413&gt;'));
- assert.ok(histHtml.includes('并发数超过配额上限'));
- // Two intercepted rows get is-intercepted row class and pvp-intercept badge; 5xx row stays pvp-red / finish-error
+ // Two intercepted rows get is-intercepted row class, purple 请求非法 (｀д´) status badge, and clean purple finish-intercept text
  assert.equal((histHtml.match(/class="detail-row is-intercepted"/g)||[]).length,2);
- assert.ok(histHtml.includes('<span class="pvp-state pvp-intercept">请求非法</span>'));
- assert.ok(histHtml.includes('<span class="intercept-summary">请求体超过上限 &lt;413&gt; [已隐藏凭据]</span>'));
+ assert.equal((histHtml.match(/<span class="pvp-state pvp-intercept">请求非法 \(｀д´\)<\/span>/g)||[]).length,2,'both new and legacy 请求非法 raw_status must show 请求非法 (｀д´) purple badge');
+ assert.equal((histHtml.match(/<span class="pvp-state pvp-intercept">请求非法<\/span>/g)||[]).length,2,'result column keeps clean purple badge without subtext');
+ assert.equal((histHtml.match(/<span class="finish-intercept" title="[^"]+">请求非法<\/span>/g)||[]).length,2,'finish_reason column must render pure purple text .finish-intercept without badge or subtext');
+ // Both new and legacy 超时收尾 rows get yellow 超时收尾 (¬_¬) badge and amber .finish-warning text
+ assert.equal((histHtml.match(/<span class="pvp-state pvp-yellow">超时收尾 \(¬_¬\)<\/span>/g)||[]).length,2,'both new and legacy 超时收尾 raw_status must show 超时收尾 (¬_¬) yellow badge');
+ assert.equal((histHtml.match(/<span class="finish-warning" title="[^"]+">超时收尾<\/span>/g)||[]).length,2,'超时收尾 finish_reason must render amber .finish-warning text');
+ // 4xx/5xx row stays pvp-red / finish-error with four-part detail preserved (including public project_id)
  assert.ok(histHtml.includes('<span class="pvp-state pvp-red">失败收场 (つд⊂)</span>'));
- assert.ok(histHtml.includes('<span class="finish-error" title="upstream bad gateway">HTTP 502</span>'));
+ assert.ok(histHtml.includes('<span class="finish-error" title="HTTP 400 | 请求参数格式错误（项目 proj-public-01） | 请检查后重试 | INVALID_ARGUMENT: bad field">HTTP 400</span>'));
  // Ensure intercepted rows never get finish-error or pvp-red
  const trList=histHtml.split('<tr ');
- const interceptTr1=trList.find(s=>s.includes('请求体超过上限'));
- const interceptTr2=trList.find(s=>s.includes('并发数超过配额上限'));
+ const interceptTr1=trList.find(s=>s.includes('请求触发拦截规则'));
+ const interceptTr2=trList.find(s=>s.includes('输入超过上限'));
  assert.ok(interceptTr1 && !interceptTr1.includes('pvp-red') && !interceptTr1.includes('finish-error'));
  assert.ok(interceptTr2 && !interceptTr2.includes('pvp-red') && !interceptTr2.includes('finish-error'));
 
- // Opening detail modal on intercepted row displays pvp-intercept badge and masked detail
- const fakeTr={dataset:{detailTable:'history',detailIdx:'0'}};
- for(const fn of get('history').events.click||[]){
-  fn({target:{closest:sel=>sel==='tr[data-detail-table]'?fakeTr:null}});
- }
+ // 1. Opening detail modal on intercepted row: finish_reason shows pure purple text (NO pill) + single-line .detail-reason-raw, raw_status shows 请求非法 (｀д´) purple badge
+ const openDetailIdx=idx=>{
+  const fakeTr={dataset:{detailTable:'history',detailIdx:String(idx)}};
+  for(const fn of get('history').events.click||[]){
+   fn({target:{closest:sel=>sel==='tr[data-detail-table]'?fakeTr:null}});
+  }
+ };
+ openDetailIdx(0);
  assert.equal(get('rowDetailModal').open,true);
- const detailHtml=get('rowDetailBody').innerHTML;
- assert.ok(detailHtml.includes('<span class="pvp-state pvp-intercept">请求非法</span>'));
- assert.ok(detailHtml.includes('[已隐藏凭据]'));
- assert.ok(!detailHtml.includes('finish-error'));
- assert.ok(!detailHtml.includes('本地拦截'));
+ const interceptDetailHtml=get('rowDetailBody').innerHTML;
+ assert.ok(interceptDetailHtml.includes('<span class="pvp-state pvp-intercept">请求非法 (｀д´)</span>'));
+ assert.ok(interceptDetailHtml.includes('<span class="finish-intercept">请求非法</span><div class="detail-reason-raw">HTTP 403 | 请求触发拦截规则 &lt;413&gt; [已隐藏凭据] | 请调整输入内容后重试</div>'));
+ assert.ok(!interceptDetailHtml.includes('finish-error'));
+ assert.ok(!interceptDetailHtml.includes('本地拦截'));
+ assert.equal((interceptDetailHtml.match(/class="detail-reason-raw"/g)||[]).length,1,'result column must not duplicate detail-reason-raw when finish_reason is present');
  for(const fn of get('copyRowDetailBtn').events.click||[])await fn();
  assert.equal(copied.length,1);
- assert.ok(copied[0].includes('请求非法'));
+ assert.ok(copied[0].includes('处理状态：请求非法 (｀д´)'));
+ assert.ok(copied[0].includes('结束原因：请求非法 (HTTP 403 | 请求触发拦截规则 <413> [已隐藏凭据] | 请调整输入内容后重试)'));
  assert.ok(!copied[0].includes('AIzaSySecretTokenShouldHide12345'));
 
- // When error_reason column is explicitly enabled, result column shows standalone badge without duplicating summary
+ // 2. Opening detail modal on 超时收尾 row: yellow badge + amber finish-warning text + single-line detail-reason-raw
+ openDetailIdx(2);
+ const timeoutDetailHtml=get('rowDetailBody').innerHTML;
+ assert.ok(timeoutDetailHtml.includes('<span class="pvp-state pvp-yellow">超时收尾 (¬_¬)</span>'));
+ assert.ok(timeoutDetailHtml.includes('<span class="finish-warning">超时收尾</span><div class="detail-reason-raw">已达到服务端设定的最大处理时长（595 秒），已主动结束并附加提示</div>'));
+
+ // 3. Opening detail modal on 4xx row: red finish-error text + full 4-part error line in .detail-reason-raw
+ openDetailIdx(4);
+ const errDetailHtml=get('rowDetailBody').innerHTML;
+ assert.ok(errDetailHtml.includes('<span class="finish-error">HTTP 400</span><div class="detail-reason-raw">HTTP 400 | 请求参数格式错误（项目 proj-public-01） | 请检查后重试 | INVALID_ARGUMENT: bad field</div>'));
+ for(const fn of get('copyRowDetailBtn').events.click||[])await fn();
+ assert.ok(copied[1].includes('结束原因：HTTP 400 (HTTP 400 | 请求参数格式错误（项目 proj-public-01） | 请检查后重试 | INVALID_ARGUMENT: bad field)'));
+
+ // 4. Active row with raw_status:'请求非法 (｀д´)' only (no local_intercept flag) is still recognized by isInterceptedRow
  const hWithErr=harness();await settle();await settle();
  hWithErr.setData({
-  history_columns:[{id:'result',label:'结果',kind:'text'},{id:'error_reason',label:'详细错误',kind:'text'}],
-  history:[{local_intercept:true,result:'请求非法',error_reason:'单项目并发超限 AIzaSyHideThisSecretKey999'}]
+  history_columns:[{id:'result',label:'结果',kind:'text'},{id:'raw_status',label:'处理状态',kind:'text'},{id:'error_reason',label:'详细错误',kind:'text'}],
+  history:[{raw_status:'请求非法 (｀д´)',result:'请求非法',error_reason:'单项目并发超限 AIzaSyHideThisSecretKey999'}]
  });
  await hWithErr.tick(5);
  const withErrHtml=hWithErr.get('history').innerHTML;
+ assert.ok(withErrHtml.includes('class="detail-row is-intercepted"'));
  assert.ok(withErrHtml.includes('<span class="pvp-state pvp-intercept">请求非法</span>'));
- assert.ok(!withErrHtml.includes('intercept-summary'),'result column must not duplicate summary when error_reason column is shown');
+ assert.ok(withErrHtml.includes('<span class="pvp-state pvp-intercept">请求非法 (｀д´)</span>'));
+ assert.ok(!withErrHtml.includes('intercept-summary'),'result and raw_status columns must never append intercept-summary');
  assert.ok(withErrHtml.includes('单项目并发超限 [已隐藏凭据]'));
  assert.ok(!withErrHtml.includes('AIzaSyHideThisSecretKey999'));
 });

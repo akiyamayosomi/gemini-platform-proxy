@@ -397,6 +397,10 @@ let currentAppearanceSettings={};
   }
  }
  const INTERCEPT_LABEL='请求非法';
+ const INTERCEPT_STATUS_LABEL='请求非法 (｀д´)';
+ const TIMEOUT_FINISH_LABEL='超时收尾';
+ const TIMEOUT_STATUS_LABEL='超时收尾 (¬_¬)';
+ const isInterceptStateText=v=>v===INTERCEPT_LABEL||v===INTERCEPT_STATUS_LABEL;
  const publicSecretDisplayPattern=/(?:(?:vxe1|vx1|vpriv1)\.[A-Za-z0-9_-]{8,}|dp1\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|Bearer\s+[^\s"<>]+)/gi;
  const resolveIncludeCanceled=value=>value!==false;
  function successRateLabel(includeCanceled=true){
@@ -426,30 +430,30 @@ let currentAppearanceSettings={};
  function isInterceptedRow(row){
   if(!row||typeof row!=='object')return false;
   if(row.local_intercept===true||row.local_intercept===1)return true;
-  if(row.result===INTERCEPT_LABEL||row.raw_status===INTERCEPT_LABEL||row.state===INTERCEPT_LABEL)return true;
-  if(row.finish_reason&&typeof row.finish_reason==='object'&&row.finish_reason.label===INTERCEPT_LABEL)return true;
+  if(isInterceptStateText(row.result)||isInterceptStateText(row.raw_status)||isInterceptStateText(row.state))return true;
+  if(row.finish_reason&&typeof row.finish_reason==='object'&&isInterceptStateText(row.finish_reason.label))return true;
   return false;
  }
  function extractInterceptSummary(row){
   if(!row||typeof row!=='object')return '';
   const candidates=[];
-  if(typeof row.error_reason==='string'&&row.error_reason.trim())candidates.push(row.error_reason.trim());
   if(row.finish_reason&&typeof row.finish_reason==='object'&&typeof row.finish_reason.detail==='string'&&row.finish_reason.detail.trim()){
    candidates.push(row.finish_reason.detail.trim());
   }
+  if(typeof row.error_reason==='string'&&row.error_reason.trim())candidates.push(row.error_reason.trim());
   if(typeof row.intercept_reason==='string'&&row.intercept_reason.trim())candidates.push(row.intercept_reason.trim());
   if(!candidates.length&&row.finish_reason&&typeof row.finish_reason==='object'&&typeof row.finish_reason.label==='string'){
    const lbl=row.finish_reason.label.trim();
-   if(lbl&&lbl!==INTERCEPT_LABEL)candidates.push(lbl);
+   if(lbl&&!isInterceptStateText(lbl))candidates.push(lbl);
   }
   if(!candidates.length)return '';
-  const masked=maskDisplaySecrets(candidates[0]).trim();
-  return masked.replace(/^请求非法[：:\s-]*/,'').trim()||masked;
+  return maskDisplaySecrets(candidates[0]).trim();
  }
- function renderInterceptBadge(summary=''){
-  const badge=`<span class="pvp-state pvp-intercept">${INTERCEPT_LABEL}</span>`;
-  if(!summary)return badge;
-  return `<span class="intercept-cell">${badge}<span class="intercept-summary">${esc(summary)}</span></span>`;
+ function formatStateLabel(value){
+  const text=String(value??'');
+  if(text===INTERCEPT_LABEL)return INTERCEPT_STATUS_LABEL;
+  if(text===TIMEOUT_FINISH_LABEL)return TIMEOUT_STATUS_LABEL;
+  return text;
  }
  const pvpStatusColor=new Map([
   ['准备请求 (･ω･)ﾉ','pvp-gray'],
@@ -462,7 +466,10 @@ let currentAppearanceSettings={};
   ['出字取消 Σ(ﾟДﾟ)!!','pvp-gray'],
   ['请求取消 (´-ω-`)','pvp-gray'],
   ['失败收场 (つд⊂)','pvp-red'],
+  [INTERCEPT_STATUS_LABEL,'pvp-intercept'],
   [INTERCEPT_LABEL,'pvp-intercept'],
+  [TIMEOUT_STATUS_LABEL,'pvp-yellow'],
+  [TIMEOUT_FINISH_LABEL,'pvp-yellow'],
  ]);
  function resolveStateTone(value){
   const text=String(value??'');
@@ -475,14 +482,40 @@ let currentAppearanceSettings={};
  }
  const finishReasonTone=new Map([
   ['正常完成','success'],
+  [INTERCEPT_LABEL,'intercept'],
+  [INTERCEPT_STATUS_LABEL,'intercept'],
+  [TIMEOUT_FINISH_LABEL,'warning'],
+  [TIMEOUT_STATUS_LABEL,'warning'],
   ...['达到输出上限','审查截断','安全拦截','版权拦截','屏蔽词拦截','禁止内容','敏感个人信息','图片安全拦截','其它原因结束'].map(label=>[label,'warning']),
   ...['用户取消','出字取消'].map(label=>[label,'muted']),
   ...['工具调用错误','响应格式错误','意外工具调用','管理员取消','上游取消','版本更新','客户端断连','意外中断'].map(label=>[label,'error']),
  ]);
+ function resolveFinishReasonTone(label){
+  const text=String(label??'').trim();
+  return finishReasonTone.get(text)||(/^HTTP \d{3}$/.test(text)?'error':'');
+ }
+ function resolveFinishReasonValue(row,column){
+  const intercepted=isInterceptedRow(row);
+  const raw=row?.[column.id];
+  if(raw&&typeof raw==='object'){
+   const rawLabel=String(raw.label??'').trim();
+   let label=rawLabel===INTERCEPT_STATUS_LABEL?INTERCEPT_LABEL:(rawLabel===TIMEOUT_STATUS_LABEL?TIMEOUT_FINISH_LABEL:rawLabel);
+   if(!label&&intercepted)label=INTERCEPT_LABEL;
+   const rawDetail=typeof raw.detail==='string'&&raw.detail.trim()?maskDisplaySecrets(raw.detail).trim():'';
+   const detail=rawDetail||(intercepted?extractInterceptSummary(row):'');
+   return {label:label||'-',detail};
+  }
+  if(intercepted){
+   return {label:INTERCEPT_LABEL,detail:extractInterceptSummary(row)};
+  }
+  return null;
+ }
  function renderFinishReason(value){
-  const tone=finishReasonTone.get(value.label)||(/^HTTP \d{3}$/.test(value.label)?'error':'');
+  const label=String(value?.label??'');
+  const detail=value?.detail?maskDisplaySecrets(value.detail):'';
+  const tone=resolveFinishReasonTone(label);
   const cls=tone?`finish-${tone}`:'';
-  return `<span${cls?` class="${cls}"`:''} title="${esc(value.detail)}">${esc(value.label)}</span>`;
+  return `<span${cls?` class="${cls}"`:''} title="${esc(detail)}">${esc(label)}</span>`;
  }
  const liveDurationFieldIds=new Set(['elapsed_ms','current_wait_ms','brewing_ms','retry_wait_ms']);
  const zeroAwareDurationIds=new Set(['current_wait_ms','brewing_ms','retry_wait_ms']);
@@ -502,22 +535,24 @@ let currentAppearanceSettings={};
  }
  function cell(row,column,columns=[]){
   const intercepted=isInterceptedRow(row);
-  const hasCol=id=>Array.isArray(columns)&&columns.some(c=>c.id===id);
+  if(column.kind==='finish'){
+   const fin=resolveFinishReasonValue(row,column);
+   return fin?renderFinishReason(fin):'-';
+  }
   if(intercepted){
    if(column.id==='result'){
-    return renderInterceptBadge(hasCol('error_reason')?'':extractInterceptSummary(row));
+    return `<span class="pvp-state pvp-intercept">${esc(INTERCEPT_LABEL)}</span>`;
    }
    if(column.id==='raw_status'||column.id==='state'){
-    const showSummary=!hasCol('error_reason')&&!hasCol('result')&&!hasCol('finish_reason');
-    return renderInterceptBadge(showSummary?extractInterceptSummary(row):'');
-   }
-   if(column.kind==='finish'){
-    return renderInterceptBadge(extractInterceptSummary(row));
+    return `<span class="pvp-state pvp-intercept">${esc(INTERCEPT_STATUS_LABEL)}</span>`;
    }
   }
   const value=row[column.id];
   if(value==null)return '-';
-  if(['state','raw_status'].includes(column.id))return `<span class="pvp-state ${resolveStateTone(value)}">${esc(value)}</span>`;
+  if(['state','raw_status'].includes(column.id)){
+   const display=formatStateLabel(value);
+   return `<span class="pvp-state ${resolveStateTone(display)}">${esc(display)}</span>`;
+  }
   if(column.id==='error_reason')return esc(maskDisplaySecrets(value));
   if(column.id==='outbound_mode')return esc(formatOutboundModeCell(value));
   if(column.id==='cache_hit_rate'||column.id==='thought_ratio')return esc(formatPercentText(value));
@@ -531,7 +566,6 @@ let currentAppearanceSettings={};
    case 'cost':return esc(cost(value));
    case 'tps':return Number(value).toFixed(2);
    case 'decimal':return esc(Number(value).toFixed(6));
-   case 'finish':return renderFinishReason(value);
    default:return esc(value);
   }
  }
@@ -571,12 +605,18 @@ let currentAppearanceSettings={};
   return cls.join(' ');
  }
  function cellText(row,column){
-  if(isInterceptedRow(row)&&(column.id==='result'||column.id==='raw_status'||column.id==='state'||column.kind==='finish')){
-   const summary=extractInterceptSummary(row);
-   return summary?`${INTERCEPT_LABEL}：${summary}`:INTERCEPT_LABEL;
+  if(column.kind==='finish'){
+   const fin=resolveFinishReasonValue(row,column);
+   if(!fin)return '-';
+   return fin.detail?`${fin.label} ${fin.detail}`:fin.label;
+  }
+  if(isInterceptedRow(row)){
+   if(column.id==='raw_status'||column.id==='state')return INTERCEPT_STATUS_LABEL;
+   if(column.id==='result')return INTERCEPT_LABEL;
   }
   const value=row[column.id];
   if(value==null)return '-';
+  if(column.id==='raw_status'||column.id==='state')return formatStateLabel(value);
   if(column.id==='error_reason')return maskDisplaySecrets(value);
   if(column.id==='outbound_mode')return formatOutboundModeCell(value);
   if(column.id==='cache_hit_rate'||column.id==='thought_ratio')return formatPercentText(value);
@@ -584,7 +624,6 @@ let currentAppearanceSettings={};
   if(column.kind==='cost')return cost(value);
   if(column.kind==='waiting')return truncateSeconds(value);
   if(column.kind==='duration')return formatDurationByColumn(value,column.id);
-  if(column.kind==='finish')return String(value.label||'')+' '+String(value.detail||'');
   if(column.kind==='time')return Number(value)>0?formatStatusDateTime(Number(value)*1000):'-';
   return typeof value==='object'?JSON.stringify(value):String(value);
  }
@@ -996,6 +1035,9 @@ let currentAppearanceSettings={};
   '请求取消 (´-ω-`)',
   '出字取消 Σ(ﾟДﾟ)!!',
   INTERCEPT_LABEL,
+  INTERCEPT_STATUS_LABEL,
+  TIMEOUT_FINISH_LABEL,
+  TIMEOUT_STATUS_LABEL,
  ]);
  function activeRowKey(row,idx){
   if(row&&typeof row._k==='string'&&row._k)return row._k;
@@ -1349,25 +1391,28 @@ let currentAppearanceSettings={};
  // Row detail modal (Plan A: native <dialog>)
  const detailModal=$('rowDetailModal'),detailBody=$('rowDetailBody'),copyDetailBtn=$('copyRowDetailBtn');
  function formatDetailValue(row,column,columns=[]){
+  if(column.kind==='finish'){
+   const fin=resolveFinishReasonValue(row,column);
+   if(!fin)return {html:'-',copy:'-',full:false};
+   const tone=resolveFinishReasonTone(fin.label);
+   const tag=`<span${tone?` class="finish-${tone}"`:''}>${esc(fin.label||'-')}</span>`;
+   const detailStr=fin.detail?String(fin.detail):'';
+   const body=detailStr?`${tag}<div class="detail-reason-raw">${esc(detailStr)}</div>`:tag;
+   return {html:body,copy:detailStr?`${fin.label||''} (${detailStr})`:String(fin.label||'-'),full:Boolean(detailStr)};
+  }
   const intercepted=isInterceptedRow(row);
-  if(intercepted&&(column.kind==='finish'||column.id==='result'||column.id==='raw_status'||column.id==='state')){
-   const tag=`<span class="pvp-state pvp-intercept">${INTERCEPT_LABEL}</span>`;
-   if(column.kind==='finish'||column.id==='result'){
-    const summary=extractInterceptSummary(row);
-    const body=summary?`${tag}<div class="detail-reason-raw">${esc(summary)}</div>`:tag;
-    return {html:body,copy:summary?`${INTERCEPT_LABEL} (${summary})`:INTERCEPT_LABEL,full:Boolean(summary)};
-   }
-   return {html:tag,copy:INTERCEPT_LABEL,full:false};
+  if(intercepted&&(column.id==='raw_status'||column.id==='state')){
+   return {html:`<span class="pvp-state pvp-intercept">${esc(INTERCEPT_STATUS_LABEL)}</span>`,copy:INTERCEPT_STATUS_LABEL,full:false};
+  }
+  if(intercepted&&column.id==='result'){
+   const tag=`<span class="pvp-state pvp-intercept">${esc(INTERCEPT_LABEL)}</span>`;
+   const hasDetailCol=Array.isArray(columns)&&columns.some(c=>c.kind==='finish'||c.id==='error_reason');
+   const summary=hasDetailCol?'':extractInterceptSummary(row);
+   const body=summary?`${tag}<div class="detail-reason-raw">${esc(summary)}</div>`:tag;
+   return {html:body,copy:summary?`${INTERCEPT_LABEL} (${summary})`:INTERCEPT_LABEL,full:Boolean(summary)};
   }
   const raw=row?.[column.id];
   if(raw==null||(column.kind==='time'&&!(Number(raw)>0)))return {html:'-',copy:'-',full:false};
-  if(column.kind==='finish'){
-   const tone=finishReasonTone.get(raw.label)||(/^HTTP \d{3}$/.test(raw.label)?'error':'');
-   const tag=`<span${tone?` class="finish-${tone}"`:''}>${esc(raw.label||'-')}</span>`;
-   const detailStr=raw.detail?String(raw.detail):'';
-   const body=detailStr?`${tag}<div class="detail-reason-raw">${esc(detailStr)}</div>`:tag;
-   return {html:body,copy:detailStr?`${raw.label||''} (${detailStr})`:String(raw.label||'-'),full:Boolean(detailStr)};
-  }
   const text=cellText(row,column);
   const rendered=column.kind==='duration'||column.kind==='waiting'||column.kind==='time'||column.kind==='number'||column.kind==='boolean'||column.kind==='channel'||column.kind==='cost'||column.kind==='tps'||column.kind==='decimal'||['state','raw_status','outbound_mode','cache_hit_rate','thought_ratio','error_reason'].includes(column.id)?cell(row,column,columns):esc(text);
   const full=text.length>28||columnClass(column)==='col-detail'||columnClass(column)==='col-node';

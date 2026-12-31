@@ -1269,6 +1269,65 @@
   }
 }
 
+/* 输入拦截与最大时长控制：三模块分块子卡 */
+.policy-guard-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.policy-guard-block {
+  padding: 15px 16px;
+  border-radius: calc(var(--radius, 18px) * 0.68);
+  border: 1px solid var(--stroke);
+  background: rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.policy-guard-block-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--stroke);
+}
+.policy-guard-block-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: calc(var(--base-font-size, 14px) * 13.5 / 14);
+  font-weight: 600;
+  color: var(--text-custom, var(--text));
+}
+.policy-guard-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--gold-rgb), 0.36);
+  background: rgba(var(--gold-rgb), 0.12);
+  color: var(--gold);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: calc(var(--base-font-size, 14px) * 11 / 14);
+  font-weight: 600;
+  line-height: 1;
+}
+.policy-guard-block-sub {
+  font-size: calc(var(--base-font-size, 14px) * 12 / 14);
+  color: var(--text-dim-custom, var(--text-dim));
+  line-height: 1.45;
+}
+@media (max-width: 768px) {
+  .policy-guard-block {
+    padding: 13px 12px;
+  }
+}
+
 /* 公共服务：身份验证（Discord）子标签页样式 */
 .da-status-banner {
   margin-top: 12px;
