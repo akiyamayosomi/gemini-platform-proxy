@@ -408,12 +408,12 @@ func TestThreeLayerInterception_DualProtocolAndDenominatorIsolation(t *testing.T
 	for _, row := range statusData.History {
 		if li, _ := row["local_intercept"].(bool); li {
 			foundInterceptRow = true
-			if row["result"] != "请求非法" || row["raw_status"] != "请求非法" {
+			if row["result"] != "请求非法" || row["raw_status"] != "请求非法 (｀д´)" {
 				t.Fatalf("公开明细 local_intercept 文案异常: result=%v raw_status=%v", row["result"], row["raw_status"])
 			}
 			fr, _ := row["finish_reason"].(map[string]any)
-			if fr == nil || fr["label"] != "请求非法" {
-				t.Fatalf("公开明细 finish_reason.label 应为「请求非法」, got %+v", row["finish_reason"])
+			if fr == nil || fr["label"] != "请求非法" || !strings.HasPrefix(fmt.Sprint(fr["detail"]), "HTTP ") {
+				t.Fatalf("公开明细 finish_reason 应为「请求非法」及标准三段式, got %+v", row["finish_reason"])
 			}
 		}
 	}
@@ -922,12 +922,12 @@ func TestPublicStatusActiveRow_LocalInterceptRenderingAndSanitization(t *testing
 			if li, _ := row["local_intercept"].(bool); !li {
 				t.Fatalf("%s active 行缺少 local_intercept=true: %+v", label, row)
 			}
-			if row["state"] != "请求非法" || row["raw_status"] != "请求非法" {
-				t.Fatalf("%s active 行状态文案应为「请求非法」，实得 state=%v raw_status=%v", label, row["state"], row["raw_status"])
+			if row["state"] != "请求非法 (｀д´)" || row["raw_status"] != "请求非法 (｀д´)" {
+				t.Fatalf("%s active 行状态文案应为「请求非法 (｀д´)」，实得 state=%v raw_status=%v", label, row["state"], row["raw_status"])
 			}
 			fr, _ := row["finish_reason"].(map[string]any)
-			if fr == nil || fr["label"] != "请求非法" {
-				t.Fatalf("%s active 行 finish_reason.label 应为「请求非法」，实得 %+v", label, row["finish_reason"])
+			if fr == nil || fr["label"] != "请求非法" || !strings.HasPrefix(fmt.Sprint(fr["detail"]), "HTTP ") {
+				t.Fatalf("%s active 行 finish_reason 应为「请求非法」及标准三段式，实得 %+v", label, row["finish_reason"])
 			}
 		}
 		if !seenBadJSON || !seenLeak {
@@ -957,12 +957,12 @@ func TestPublicStatusActiveRow_LocalInterceptRenderingAndSanitization(t *testing
 		t.Fatalf("/status/personal 活跃区应含 2 条「请求非法」记录，实得 %d: %s", len(persParsed.Active), persText)
 	}
 	for _, row := range persParsed.Active {
-		if li, _ := row["local_intercept"].(bool); !li || row["state"] != "请求非法" || row["raw_status"] != "请求非法" {
+		if li, _ := row["local_intercept"].(bool); !li || row["state"] != "请求非法 (｀д´)" || row["raw_status"] != "请求非法 (｀д´)" {
 			t.Fatalf("/status/personal active 行渲染异常: %+v", row)
 		}
 		fr, _ := row["finish_reason"].(map[string]any)
-		if fr == nil || fr["label"] != "请求非法" {
-			t.Fatalf("/status/personal active finish_reason.label 应为「请求非法」，实得 %+v", row["finish_reason"])
+		if fr == nil || fr["label"] != "请求非法" || !strings.HasPrefix(fmt.Sprint(fr["detail"]), "HTTP ") {
+			t.Fatalf("/status/personal active finish_reason 应为「请求非法」及标准三段式，实得 %+v", row["finish_reason"])
 		}
 	}
 
@@ -986,12 +986,12 @@ func TestPublicStatusActiveRow_LocalInterceptRenderingAndSanitization(t *testing
 		t.Fatalf("history 应含 2 条拦截记录，实得 %d", len(histParsed.History))
 	}
 	for _, row := range histParsed.History {
-		if li, _ := row["local_intercept"].(bool); !li || row["result"] != "请求非法" || row["raw_status"] != "请求非法" {
+		if li, _ := row["local_intercept"].(bool); !li || row["result"] != "请求非法" || row["raw_status"] != "请求非法 (｀д´)" {
 			t.Fatalf("history 行状态异常: %+v", row)
 		}
 		fr, _ := row["finish_reason"].(map[string]any)
-		if fr == nil || fr["label"] != "请求非法" {
-			t.Fatalf("history finish_reason.label 应为「请求非法」，实得 %+v", row["finish_reason"])
+		if fr == nil || fr["label"] != "请求非法" || !strings.HasPrefix(fmt.Sprint(fr["detail"]), "HTTP ") {
+			t.Fatalf("history finish_reason 应为「请求非法」及标准三段式，实得 %+v", row["finish_reason"])
 		}
 	}
 }

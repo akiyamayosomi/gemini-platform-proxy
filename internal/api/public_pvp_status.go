@@ -10,7 +10,12 @@ import (
 func publicPVPStatus(a stats.ActiveRequest) string {
 	switch a.Status {
 	case "成功":
+		if strings.TrimSpace(a.FinishReason) == "TIMEOUT_STOP" {
+			return "超时收尾 (¬_¬)"
+		}
 		return "成功结束 (๑•̀ㅂ•́)و"
+	case "超时收尾":
+		return "超时收尾 (¬_¬)"
 	case "失败":
 		return "失败收场 (つд⊂)"
 	case "已取消":
@@ -18,10 +23,13 @@ func publicPVPStatus(a stats.ActiveRequest) string {
 	case "取消出字":
 		return "出字取消 Σ(ﾟДﾟ)!!"
 	case "请求非法":
-		return "请求非法"
+		return "请求非法 (｀д´)"
 	}
 	if a.FinishedAt > 0 {
 		if a.Success != nil && *a.Success {
+			if strings.TrimSpace(a.FinishReason) == "TIMEOUT_STOP" {
+				return "超时收尾 (¬_¬)"
+			}
 			return "成功结束 (๑•̀ㅂ•́)و"
 		}
 		if a.FinalStatus == 499 {

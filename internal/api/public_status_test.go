@@ -604,8 +604,9 @@ func TestPublicActiveStatusUsesFinalErrorAfterCompletion(t *testing.T) {
 	request.ErrorReason = "unexpected EOF"
 	finished := publicActiveExtras(request)
 	reason, ok := finished["finish_reason"].(map[string]any)
-	if finished["http_status"] != 502 || !ok || reason["label"] != "HTTP 502" || reason["detail"] != "unexpected EOF" {
-		t.Fatal("finished request should display its final status and error", finished)
+	detail, _ := reason["detail"].(string)
+	if finished["http_status"] != 502 || !ok || reason["label"] != "HTTP 502" || !strings.HasPrefix(detail, "HTTP 502 | ") || !strings.Contains(detail, "unexpected EOF") {
+		t.Fatal("finished request should display its final status and 4-part error", finished)
 	}
 }
 

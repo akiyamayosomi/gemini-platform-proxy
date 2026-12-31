@@ -95,6 +95,17 @@ var adminSettingSpecs = map[string]settingSpec{
 	"strip_trailing_thoughts":          {kind: 'b'},
 	"non_stream_mode":                  {kind: 's'},
 	"error_response_mode":              {kind: 's'},
+	"keyword_block_enabled":            {kind: 'b'},
+	"keyword_block_rules":              {kind: 's'},
+	"keyword_block_mode":               {kind: 's'},
+	"keyword_block_message":            {kind: 's'},
+	"max_input_tokens":                 {kind: 'i', min: 0},
+	"max_input_chars":                  {kind: 'i', min: 0},
+	"max_input_mode":                   {kind: 's'},
+	"max_input_message":                {kind: 's'},
+	"max_duration_seconds":             {kind: 'i', min: 0, max: config.MaxMaxDurationSeconds},
+	"max_duration_mode":                {kind: 's'},
+	"max_duration_notice":              {kind: 's'},
 	"unsupported_thinking_policy":      {kind: 's'},
 	"mixed_tools_policy":               {kind: 's'},
 	"anti_truncate_other_tools_policy": {kind: 's'},
@@ -172,6 +183,17 @@ func (adm *AdminHandler) adminGetSettings(w http.ResponseWriter, r *http.Request
 		"strip_trailing_thoughts":            adm.cfg.StripTrailingThoughts(),
 		"non_stream_mode":                    adm.cfg.NonStreamMode(),
 		"error_response_mode":                adm.cfg.ErrorResponseMode(),
+		"keyword_block_enabled":              adm.cfg.KeywordBlockEnabled(),
+		"keyword_block_rules":                adm.cfg.KeywordBlockRules(),
+		"keyword_block_mode":                 adm.cfg.KeywordBlockMode(),
+		"keyword_block_message":              adm.cfg.KeywordBlockMessage(),
+		"max_input_tokens":                   adm.cfg.MaxInputTokens(),
+		"max_input_chars":                    adm.cfg.MaxInputChars(),
+		"max_input_mode":                     adm.cfg.MaxInputMode(),
+		"max_input_message":                  adm.cfg.MaxInputMessage(),
+		"max_duration_seconds":               adm.cfg.MaxDurationSeconds(),
+		"max_duration_mode":                  adm.cfg.MaxDurationMode(),
+		"max_duration_notice":                adm.cfg.MaxDurationNotice(),
 		"unsupported_thinking_policy":        adm.cfg.UnsupportedThinkingPolicy(),
 		"mixed_tools_policy":                 adm.cfg.MixedToolsPolicy(),
 		"anti_truncate_other_tools_policy":   adm.cfg.AntiTruncateOtherToolsPolicy(),
@@ -583,6 +605,36 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 			return
 		}
 		updates["error_response_mode"] = config.NormalizeErrorResponseMode(rawERM)
+	}
+	if rawKBM, ok := updates["keyword_block_mode"].(string); ok {
+		if !config.ValidInterceptMode(rawKBM) {
+			writeJSON(w, http.StatusBadRequest, adminErr("keyword_block_mode 仅支持 standard 或 chat_reply"))
+			return
+		}
+		updates["keyword_block_mode"] = config.NormalizeInterceptMode(rawKBM)
+	}
+	if rawKBR, ok := updates["keyword_block_rules"].(string); ok {
+		updates["keyword_block_rules"] = config.NormalizeKeywordBlockRules(rawKBR)
+	}
+	if rawMIM, ok := updates["max_input_mode"].(string); ok {
+		if !config.ValidInterceptMode(rawMIM) {
+			writeJSON(w, http.StatusBadRequest, adminErr("max_input_mode 仅支持 standard 或 chat_reply"))
+			return
+		}
+		updates["max_input_mode"] = config.NormalizeInterceptMode(rawMIM)
+	}
+	if maxDur, ok := updates["max_duration_seconds"].(int); ok {
+		if !config.ValidMaxDurationSeconds(maxDur) {
+			writeJSON(w, http.StatusBadRequest, adminErr("max_duration_seconds 须为 0（关闭）或 10–3600 秒"))
+			return
+		}
+	}
+	if rawMDM, ok := updates["max_duration_mode"].(string); ok {
+		if !config.ValidMaxDurationMode(rawMDM) {
+			writeJSON(w, http.StatusBadRequest, adminErr("max_duration_mode 仅支持 chat_reply 或 standard"))
+			return
+		}
+		updates["max_duration_mode"] = config.NormalizeMaxDurationMode(rawMDM)
 	}
 	if rawUTP, ok := updates["unsupported_thinking_policy"].(string); ok {
 		if !config.ValidUnsupportedThinkingPolicy(rawUTP) {

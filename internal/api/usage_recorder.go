@@ -42,26 +42,76 @@ func familyName(f transform.ModelFamily) string {
 }
 
 // sanitizeLocalInterceptReason 对已鉴权本地业务层拦截原因进行规范化脱敏，
-// 避免落库敏感凭据、原始请求体或内部堆栈细节。
+// 保留标准三段式错误格式并避免落库敏感凭据、原始请求体或内部堆栈细节。
 func sanitizeLocalInterceptReason(ctx context.Context, raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "请求参数或策略校验未通过"
 	}
-	s = sanitizeOutboundErrorText(s, shouldMaskProjectsForContext(ctx))
-	s = publicJSONBlobPat.ReplaceAllString(s, "[已省略请求体片段]")
-	s = strings.ReplaceAll(s, "本地拦截", "请求非法")
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
+	maskProjects := shouldMaskProjectsForContext(ctx)
+	cleanSeg := func(seg string) string {
+		c := sanitizeOutboundErrorText(seg, maskProjects)
+		c = publicJSONBlobPat.ReplaceAllString(c, "[已省略请求体片段]")
+		c = publicIPv4Pattern.ReplaceAllString(c, "[REDACTED_IP]")
+		c = publicIPv6Pattern.ReplaceAllString(c, "[REDACTED_IP]")
+		c = strings.ReplaceAll(c, "本地拦截", "请求非法")
+		c = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return ' '
+			}
+			return r
+		}, c)
+		return collapseSpaces(c)
+	}
+	if isFormattedProxyError(s) {
+		parts := strings.Split(s, " | ")
+		cleaned := make([]string, 0, min(len(parts), 4))
+		cleaned = append(cleaned, collapseSpaces(parts[0]))
+		for i := 1; i < len(parts) && i < 4; i++ {
+			seg := cleanSeg(parts[i])
+			if i == 3 {
+				seg = truncateRunes(seg, maxPublicStatusPassthroughRunes)
+			} else {
+				seg = truncateRunes(seg, 240)
+			}
+			if seg != "" || i < 3 {
+				cleaned = append(cleaned, seg)
+			}
 		}
-		return r
-	}, s)
-	s = collapseSpaces(s)
+		return strings.Join(cleaned, " | ")
+	}
+	s = cleanSeg(s)
 	if s == "" {
 		return "请求参数或策略校验未通过"
 	}
 	return truncateRunes(s, 240)
+}
+
+type gracefulTimeoutAuditKey struct{}
+
+type gracefulTimeoutAuditInfo struct {
+	Seconds       int
+	ThoughtTokens int
+}
+
+// withGracefulTimeoutAudit 在请求上下文中标记触发了最大处理时长主动收尾及其阈值与估算思考 token，
+// 供 usage_recorder 写入 audit JSON 并保留估算用量。
+func withGracefulTimeoutAudit(ctx context.Context, seconds, thoughtTokens int) context.Context {
+	if ctx == nil || seconds <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gracefulTimeoutAuditKey{}, gracefulTimeoutAuditInfo{
+		Seconds:       seconds,
+		ThoughtTokens: max(0, thoughtTokens),
+	})
+}
+
+func gracefulTimeoutAuditFrom(ctx context.Context) gracefulTimeoutAuditInfo {
+	if ctx == nil {
+		return gracefulTimeoutAuditInfo{}
+	}
+	v, _ := ctx.Value(gracefulTimeoutAuditKey{}).(gracefulTimeoutAuditInfo)
+	return v
 }
 
 // recordUsage 汇总单次请求的指标、用量与审计信息并异步写入统计存储。
@@ -81,6 +131,9 @@ func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transf
 		return
 	}
 	reqID := vertex.RequestIDFromContext(ctx)
+	gracefulAudit := gracefulTimeoutAuditFrom(ctx)
+	gracefulTimeoutSec := gracefulAudit.Seconds
+	isGracefulTimeout := !localIntercept && success && (finishReason == "TIMEOUT_STOP" || gracefulTimeoutSec > 0)
 	if localIntercept {
 		success = false
 		errorReason = sanitizeLocalInterceptReason(ctx, errorReason)
@@ -88,6 +141,14 @@ func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transf
 		success = false
 		statusCode = http.StatusBadGateway
 		integrity = "incomplete"
+	} else if isGracefulTimeout {
+		// 最大处理时长主动收尾已按 HTTP 200 成功交付，绝不被随后客户端断连（context.Canceled）、
+		// 排干信号或总超时竞态覆写为 499/503/504 失败。
+		success = true
+		statusCode = http.StatusOK
+		if finishReason == "" {
+			finishReason = "TIMEOUT_STOP"
+		}
 	} else if errors.Is(context.Cause(ctx), errUpdateDrain) {
 		success = false
 		statusCode = http.StatusServiceUnavailable
@@ -106,7 +167,7 @@ func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transf
 		statusCode = http.StatusGatewayTimeout
 		if errorReason == "" || errorReason == cancellationMessage {
 			errorReason = "request deadline exceeded"
-		} else if !strings.HasPrefix(errorReason, "request deadline exceeded") {
+		} else if !isFormattedProxyError(errorReason) && !strings.HasPrefix(errorReason, "request deadline exceeded") {
 			errorReason = "request deadline exceeded: " + errorReason
 		}
 		integrity = "incomplete"
@@ -234,6 +295,12 @@ func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transf
 	if canceledAfterOutput {
 		fields["canceled_after_output"] = true
 	}
+	if isGracefulTimeout {
+		fields["graceful_timeout"] = true
+		if gracefulTimeoutSec > 0 {
+			fields["graceful_timeout_seconds"] = gracefulTimeoutSec
+		}
+	}
 	if b, err := json.Marshal(fields); err == nil {
 		audit = string(b)
 	}
@@ -241,7 +308,7 @@ func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transf
 		log.Printf("[ToolTransport] request=%s status=%d audit=%s", reqID, statusCode, audit)
 	}
 	usage, express := vertex.TimingFromContext(ctx).WinnerUsage()
-	if express {
+	if express && !isGracefulTimeout {
 		promptTok, candTok, totalTok = expressUsageTokens(usage)
 	}
 	if !stats.Enabled() {
@@ -294,6 +361,26 @@ func (h *handler) recordUsageWithIntercept(ctx context.Context, resolved *transf
 		if rec.Channel == "" && !rec.PersonalDirect {
 			rec.Channel = "express"
 		}
+	} else if isGracefulTimeout {
+		// 超时收尾由服务端主动截停并附加了本地提示文本，输出与思考 token 始终采用 tokEst 估算值，
+		// 不被上游中间 chunk 提前携带的局部/归零 usageMetadata 覆盖；若上游已回报精确 promptTokenCount 则可复用。
+		if express || lastExpressNode || nodeName != "" || vertex.PublicRaceFrom(ctx) != nil {
+			rec.Channel = "express"
+		}
+		rec.UsageSource = "estimated"
+		estPrompt := max(0, promptTok)
+		if express && usage != nil && usage.PromptTokenCount > 0 {
+			estPrompt = usage.PromptTokenCount
+			if usage.CachedContentTokenCount > 0 && usage.CachedContentTokenCount <= estPrompt {
+				rec.CachedTokens = usage.CachedContentTokenCount
+			}
+		}
+		estContent := max(0, candTok)
+		estThought := max(0, gracefulAudit.ThoughtTokens)
+		rec.PromptTokens = estPrompt
+		rec.CandidatesTokens = estContent
+		rec.ThoughtTokens = estThought
+		rec.TotalTokens = estPrompt + estContent + estThought
 	} else if express {
 		applyExpressAccounting(&rec, h.cfg, usage)
 	} else if lastExpressNode || nodeName != "" {

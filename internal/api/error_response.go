@@ -219,7 +219,7 @@ func defaultTranslationAndSuggestion(status int) (string, string) {
 	case http.StatusServiceUnavailable:
 		return "服务暂时不可用或上游过载", "请稍候片刻后重试"
 	case http.StatusGatewayTimeout:
-		return "请求等待上游响应超时，处理已结束", "请稍后重新发起请求，或精简上下文以缩短生成耗时"
+		return "请求等待上游响应超时，处理已结束", "请稍后重新发起请求，或减少预期输出内容以缩短生成耗时"
 	default:
 		return "服务端处理请求时发生内部异常", "请稍后重试；如问题持续出现，请联系站点管理员并提供请求 ID"
 	}
@@ -380,7 +380,7 @@ func buildProxyErrorFromVertex(ctx context.Context, ve *vertex.VertexError) prox
 			OpenAIType:   transform.OpenAIErrTypeServer,
 			GeminiStatus: "DEADLINE_EXCEEDED",
 			Translation:  tr,
-			Suggestion:   "请稍后重新发起请求，或精简对话上下文以缩短生成耗时",
+			Suggestion:   "请稍后重新发起请求，或减少预期输出内容以缩短生成耗时",
 			Truncated:    ve.Truncated,
 		}
 	}
@@ -529,7 +529,7 @@ func suggestionForRetryTimeout(lastStatus int, reasons []string, rawText string)
 		case "RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED":
 			return "上游配额持续限流，请稍后再试、降低并发频率或切换其他模型/项目"
 		case "SERVICE_DISABLED", "BILLING_DISABLED", "API_KEY_INVALID", "USER_PROJECT_DENIED":
-			return "请先修复项目服务、结算或 API Key 配置后再重新发起请求"
+			return "请先修正项目服务、结算或 API Key 配置后再重新发起请求"
 		}
 	}
 	lower := strings.ToLower(rawText)
@@ -577,7 +577,7 @@ func translateByThreeLayers(status int, kind string, reasons []string, matchText
 	// 第 2 层：高特异性错误关键词匹配
 	switch {
 	case truncated || containsAnySubstr(lower, "stream ended without finish reason", "stream incomplete"):
-		return "上游流式连接意外中断（内容已截断）", "请重新发起请求，或使用续写能力接续未完成的回复", "upstream_stream_truncated"
+		return "上游流式连接意外中断（内容已截断）", "请重新发起请求", "upstream_stream_truncated"
 
 	case status == http.StatusTooManyRequests || kind == "ratelimit":
 		return "上游请求配额已耗尽或触发速率限制", "请稍后重试、降低并发频率，或为项目提升配额/轮换其他项目", "rate_limit_exceeded"
@@ -1410,4 +1410,217 @@ func formatRetryTimeoutAuditDetail(ctx context.Context, ve *vertex.VertexError) 
 		b.WriteString(truncateRunes(extracted.Passthrough, 300))
 	}
 	return b.String()
+}
+
+const maxPublicStatusPassthroughRunes = 320
+
+var (
+	formattedProxyErrorPattern = regexp.MustCompile(`^HTTP\s+(\d{3})\s*\|\s*(.+)$`)
+	retryTimeoutAuditPattern   = regexp.MustCompile(`(?i)^request deadline exceeded after (\d+) attempts(?:\s*\(last HTTP (\d{3})\))?(?::\s*(.*))?$`)
+)
+
+// isFormattedProxyError 判断文本是否已符合标准三段式或四段式错误格式（HTTP <code> | ... | ...）。
+func isFormattedProxyError(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if !formattedProxyErrorPattern.MatchString(s) {
+		return false
+	}
+	return len(strings.Split(s, " | ")) >= 3
+}
+
+// formatStructuredLocalErrorMessage 生成标准三段式本地错误文案（与 writeStructuredLocalError 输出一致）。
+func formatStructuredLocalErrorMessage(status int, translation, suggestion string) string {
+	return (proxyError{
+		HTTPStatus:  status,
+		Translation: translation,
+		Suggestion:  suggestion,
+	}).formattedMessage()
+}
+
+// errorReasonForUsageLog 在保留既有哨兵判断的前提下，尽量将精确的四段式/三段式错误文案留存给 usage_log.error_reason。
+func errorReasonForUsageLog(ctx context.Context, ve *vertex.VertexError, terminalDetail string) string {
+	trimmed := strings.TrimSpace(terminalDetail)
+	if trimmed == downstreamWriteFailed ||
+		trimmed == errUpdateDrain.Error() ||
+		trimmed == errStoppedByAdmin.Error() ||
+		trimmed == "client canceled request" ||
+		strings.HasPrefix(trimmed, upstreamCanceledDetailPrefix) ||
+		strings.HasPrefix(strings.ToLower(trimmed), "safety block:") {
+		return terminalDetail
+	}
+	if ve == nil {
+		return terminalDetail
+	}
+	if errors.Is(ve, errUpdateDrain) {
+		return errUpdateDrain.Error()
+	}
+	if errors.Is(ve, errStoppedByAdmin) {
+		return errStoppedByAdmin.Error()
+	}
+	if ctx != nil && ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return "client canceled request"
+	}
+	if isSafetyBlock(ve) {
+		return "safety block: " + ve.Message
+	}
+	return buildProxyErrorFromVertex(ctx, ve).formattedMessage()
+}
+
+// cleanPublicStatusSegment 对公开状态页单段报错文案执行严格脱敏（保留公共 project_id，屏蔽密钥/内部地址/堆栈/SQLite）。
+// extraStrict=true 用于请求非法场景，额外屏蔽公网 IP、长 JSON 片段并替换遗留词。
+func cleanPublicStatusSegment(raw string, extraStrict bool) string {
+	s := sanitizeOutboundErrorText(raw, false)
+	if extraStrict {
+		s = publicJSONBlobPat.ReplaceAllString(s, "[已省略请求体片段]")
+		s = publicIPv4Pattern.ReplaceAllString(s, "[REDACTED_IP]")
+		s = publicIPv6Pattern.ReplaceAllString(s, "[REDACTED_IP]")
+		s = strings.ReplaceAll(s, "本地拦截", "请求非法")
+	}
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	return collapseSpaces(s)
+}
+
+// sanitizePublicStatusPlainText 对非四段式的简短状态说明执行严格脱敏（保留公共 project_id）。
+func sanitizePublicStatusPlainText(raw string) string {
+	s := cleanPublicStatusSegment(raw, false)
+	return truncateRunes(s, maxPublicStatusPassthroughRunes)
+}
+
+// formatPublicStatusUnifiedError 将新老记录中的失败原因规范化为一行标准四段式（有上游原文）或三段式（无上游原文）。
+// 公共状态页不脱敏 project_id（maskProjects=false），但严格脱敏所有密钥、内网/节点地址、代理 URI、管理路径、堆栈与 SQLite 报错，
+// 并将透传原文控制在 ~320 字符以内防止撑爆详情弹窗。
+func formatPublicStatusUnifiedError(status int, reason, rawDetail string, isLocalIntercept bool) string {
+	trimmed := strings.TrimSpace(rawDetail)
+
+	// 1. 已是标准四段式/三段式的新记录：分段严格脱敏并控制透传长度后直接返回。
+	if isFormattedProxyError(trimmed) {
+		parts := strings.Split(trimmed, " | ")
+		head := collapseSpaces(parts[0])
+		code := status
+		if m := formattedProxyErrorPattern.FindStringSubmatch(head); len(m) > 1 {
+			if parsed, err := strconv.Atoi(m[1]); err == nil && parsed >= 400 && parsed <= 599 {
+				code = parsed
+			}
+		}
+		if code < 400 || code > 599 {
+			code = http.StatusInternalServerError
+			if isLocalIntercept {
+				code = http.StatusBadRequest
+			}
+		}
+		tr := cleanPublicStatusSegment(parts[1], isLocalIntercept)
+		sg := cleanPublicStatusSegment(parts[2], isLocalIntercept)
+		defTr, defSg := defaultTranslationAndSuggestion(code)
+		if tr == "" {
+			tr = defTr
+		}
+		if sg == "" {
+			sg = defSg
+		}
+		if len(parts) >= 4 {
+			rest := strings.TrimSpace(strings.Join(parts[3:], "; "))
+			pt := cleanPublicStatusSegment(rest, isLocalIntercept)
+			pt = truncateRunes(pt, maxPublicStatusPassthroughRunes)
+			if pt != "" {
+				return fmt.Sprintf("HTTP %d | %s | %s | %s", code, tr, sg, pt)
+			}
+		}
+		return fmt.Sprintf("HTTP %d | %s | %s", code, tr, sg)
+	}
+
+	// 2. 兼容老记录：管理员强制停止 / 版本更新 / 重试超时 / 流式意外中断 / 请求非法 / 原始上游报错。
+	pubCtx := withErrorRenderContext(context.Background(), errorRenderContext{MaskProjects: false})
+	if trimmed == errUpdateDrain.Error() {
+		return buildProxyErrorFromVertex(pubCtx, updateDrainError()).formattedMessage()
+	}
+	if trimmed == errStoppedByAdmin.Error() {
+		return buildProxyErrorFromVertex(pubCtx, vertex.NewUnavailableError("请求已被管理员强制停止", errStoppedByAdmin)).formattedMessage()
+	}
+
+	if isLocalIntercept {
+		code := status
+		lower := strings.ToLower(trimmed)
+		if code < 400 || code > 599 {
+			if strings.Contains(lower, "too large") || strings.Contains(lower, "413") {
+				code = http.StatusRequestEntityTooLarge
+			} else {
+				code = http.StatusBadRequest
+			}
+		}
+		clean := cleanPublicStatusSegment(trimmed, true)
+		lowerClean := strings.ToLower(clean)
+		switch {
+		case lowerClean == "invalid request body":
+			return formatStructuredLocalErrorMessage(code, "请求体 JSON 格式无效或包含非法字符编码", "请确认请求体为合法的 UTF-8 编码 JSON 对象并检查字段类型")
+		case lowerClean == "request body too large":
+			return formatStructuredLocalErrorMessage(http.StatusRequestEntityTooLarge, "请求体大小超出服务端允许上限", "请精简对话上下文或压缩图片、音频等附件体积后重试")
+		}
+		tr, sg, _ := translateByThreeLayers(code, "", nil, clean, false)
+		if clean != "" && containsCJK(clean) && !looksLikeRawInternalError(clean) {
+			tr = truncateRunes(clean, 240)
+		}
+		return formatStructuredLocalErrorMessage(code, tr, sg)
+	}
+
+	// 老记录持续重试撞超时："request deadline exceeded after N attempts (last HTTP M): <raw>"
+	if m := retryTimeoutAuditPattern.FindStringSubmatch(trimmed); len(m) > 1 {
+		attempts, _ := strconv.Atoi(m[1])
+		lastHTTP, _ := strconv.Atoi(m[2])
+		rawUpstream := strings.TrimSpace(m[3])
+		ve := &vertex.VertexError{
+			Code:               http.StatusGatewayTimeout,
+			Status:             "DEADLINE_EXCEEDED",
+			Kind:               "timeout",
+			RetryCount:         attempts,
+			LastUpstreamStatus: lastHTTP,
+			LastUpstreamError:  rawUpstream,
+		}
+		spec := buildProxyErrorFromVertex(pubCtx, ve)
+		spec.Passthrough = truncateRunes(spec.Passthrough, maxPublicStatusPassthroughRunes)
+		return spec.formattedMessage()
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "stream ended without finish reason") ||
+		strings.Contains(lower, "stream incomplete") ||
+		strings.Contains(trimmed, "上游流式连接意外中断") {
+		code := status
+		if code < 400 || code > 599 {
+			code = http.StatusBadGateway
+		}
+		return formatStructuredLocalErrorMessage(code, "上游流式连接意外中断（内容已截断）", "请重新发起请求")
+	}
+
+	code := status
+	if code < 400 || code > 599 {
+		if strings.HasPrefix(lower, "request deadline exceeded") {
+			code = http.StatusGatewayTimeout
+		} else {
+			code = http.StatusInternalServerError
+		}
+	}
+
+	if code == http.StatusGatewayTimeout && (trimmed == "" || lower == "request deadline exceeded" || trimmed == cancellationMessage) {
+		defTr, defSg := defaultTranslationAndSuggestion(http.StatusGatewayTimeout)
+		return formatStructuredLocalErrorMessage(http.StatusGatewayTimeout, defTr, defSg)
+	}
+
+	// 其余老记录：用 extractUpstreamErrorInfo + translateByThreeLayers 动态转为四段式/三段式。
+	rawForExtract := trimmed
+	if strings.HasPrefix(lower, "request deadline exceeded:") {
+		rawForExtract = strings.TrimSpace(trimmed[len("request deadline exceeded:"):])
+	}
+	extracted := extractUpstreamErrorInfo(rawForExtract, nil, nil, false)
+	matchText := strings.TrimSpace(strings.Join([]string{extracted.RawText, rawForExtract, reason}, " "))
+	tr, sg, _ := translateByThreeLayers(code, "", extracted.Reasons, matchText, false)
+	pt := truncateRunes(extracted.Passthrough, maxPublicStatusPassthroughRunes)
+	if pt != "" {
+		return fmt.Sprintf("HTTP %d | %s | %s | %s", code, tr, sg, pt)
+	}
+	return fmt.Sprintf("HTTP %d | %s | %s", code, tr, sg)
 }

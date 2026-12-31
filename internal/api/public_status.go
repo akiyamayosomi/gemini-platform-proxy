@@ -1004,14 +1004,9 @@ func publicActiveExtras(a stats.ActiveRequest) map[string]any {
 		if a.FinalStatus != 0 {
 			httpStatus = a.FinalStatus
 		}
-		if a.Status == "请求非法" {
-			finishReason = map[string]any{
-				"label":  "请求非法",
-				"detail": sanitizePublicLocalInterceptReason(a.ErrorReason),
-			}
-		} else {
-			finishReason = publicFinishReason(a.FinishReason, a.FinalStatus, a.ErrorReason, a.ReviewTruncated, a.Status == "取消出字")
-		}
+		isGracefulTimeout := a.Status == "超时收尾" || strings.TrimSpace(a.FinishReason) == "TIMEOUT_STOP"
+		isLocalIntercept := a.Status == "请求非法"
+		finishReason = publicFinishReasonFull(a.FinishReason, httpStatus, a.ErrorReason, a.ReviewTruncated, a.Status == "取消出字", isGracefulTimeout, isLocalIntercept)
 	}
 	thinkingStrength := a.ThinkingStrength
 	if a.Channel == "anonymous" || thinkingStrength == "不知道" {
@@ -1259,7 +1254,7 @@ func publicToolLabel(cfg config.ConfigProvider) string {
 }
 func publicDisplayValue(field string, value any, nodeFilter string) any {
 	if field == "raw_status" {
-		if status, ok := value.(string); ok && (status == "成功" || status == "失败" || status == "已取消" || status == "取消出字") {
+		if status, ok := value.(string); ok && (status == "成功" || status == "失败" || status == "已取消" || status == "取消出字" || status == "请求非法" || status == "超时收尾") {
 			return publicPVPStatus(stats.ActiveRequest{Status: status})
 		}
 	}
@@ -1285,9 +1280,11 @@ func publicDisplayValue(field string, value any, nodeFilter string) any {
 				Error               string `json:"error"`
 				ReviewTruncated     bool   `json:"review_truncated"`
 				CanceledAfterOutput bool   `json:"canceled_after_output"`
+				GracefulTimeout     bool   `json:"graceful_timeout"`
+				LocalIntercept      bool   `json:"local_intercept"`
 			}
 			if json.Unmarshal([]byte(raw), &finish) == nil {
-				return publicFinishReason(finish.Reason, finish.Status, finish.Error, finish.ReviewTruncated, finish.CanceledAfterOutput)
+				return publicFinishReasonFull(finish.Reason, finish.Status, finish.Error, finish.ReviewTruncated, finish.CanceledAfterOutput, finish.GracefulTimeout, finish.LocalIntercept)
 			}
 		}
 	}
@@ -1307,7 +1304,30 @@ func publicDisplayValue(field string, value any, nodeFilter string) any {
 }
 
 func publicFinishReason(reason string, status int, detail string, reviewTruncated, canceledAfterOutput bool) any {
+	return publicFinishReasonFull(reason, status, detail, reviewTruncated, canceledAfterOutput, false, false)
+}
+
+func publicFinishReasonFull(reason string, status int, detail string, reviewTruncated, canceledAfterOutput, gracefulTimeout, localIntercept bool) any {
 	trimmedReason := strings.TrimSpace(reason)
+	trimmedDetail := strings.TrimSpace(detail)
+
+	// 1. 超时收尾：保持简短中文标签与说明。
+	if gracefulTimeout || trimmedReason == "TIMEOUT_STOP" {
+		desc := sanitizePublicStatusPlainText(trimmedDetail)
+		if desc == "" {
+			desc = "已达到服务端设定的最大处理时长，已主动结束输出"
+		}
+		return map[string]any{"label": "超时收尾", "detail": desc}
+	}
+
+	// 2. 请求非法：输出一行三段式错误原文。
+	if localIntercept {
+		return map[string]any{
+			"label":  "请求非法",
+			"detail": formatPublicStatusUnifiedError(status, trimmedReason, trimmedDetail, true),
+		}
+	}
+
 	label := map[string]string{
 		"STOP":                    "正常完成",
 		"MAX_TOKENS":              "达到输出上限",
@@ -1321,39 +1341,70 @@ func publicFinishReason(reason string, status int, detail string, reviewTruncate
 		"UNEXPECTED_TOOL_CALL":    "意外工具调用",
 		"IMAGE_SAFETY":            "图片安全拦截",
 	}[trimmedReason]
-	trimmedDetail := strings.TrimSpace(detail)
+
+	// 3. 客户端断连 / 版本更新 / 出字取消 / 管理员取消 / 上游取消 / 499 用户取消：
+	// 保持既有判定优先级（尤其管理员取消常伴随 status=499，须在 status==499 前判定）。
 	switch {
-	case detail == downstreamWriteFailed:
-		label = "客户端断连"
-	case detail == errUpdateDrain.Error():
-		label = "版本更新"
+	case trimmedDetail == downstreamWriteFailed:
+		return map[string]any{"label": "客户端断连", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
+	case trimmedDetail == errUpdateDrain.Error():
+		return map[string]any{
+			"label":  "版本更新",
+			"detail": formatPublicStatusUnifiedError(http.StatusServiceUnavailable, trimmedReason, trimmedDetail, false),
+		}
 	case canceledAfterOutput:
-		label = "出字取消"
-		detail = strings.TrimPrefix(detail, upstreamCanceledDetailPrefix)
-	case detail == errStoppedByAdmin.Error():
-		label = "管理员取消"
-	case strings.HasPrefix(detail, upstreamCanceledDetailPrefix):
-		label = "上游取消"
-		detail = strings.TrimPrefix(detail, upstreamCanceledDetailPrefix)
+		clean := strings.TrimPrefix(trimmedDetail, upstreamCanceledDetailPrefix)
+		return map[string]any{"label": "出字取消", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+clean))}
+	case trimmedDetail == errStoppedByAdmin.Error():
+		return map[string]any{
+			"label":  "管理员取消",
+			"detail": formatPublicStatusUnifiedError(http.StatusServiceUnavailable, trimmedReason, trimmedDetail, false),
+		}
+	case strings.HasPrefix(trimmedDetail, upstreamCanceledDetailPrefix):
+		clean := strings.TrimPrefix(trimmedDetail, upstreamCanceledDetailPrefix)
+		return map[string]any{"label": "上游取消", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+clean))}
 	case status == 499:
-		label = "用户取消"
-	case reviewTruncated:
-		label = "审查截断"
-	case label == "" && status == http.StatusOK:
+		return map[string]any{"label": "用户取消", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
+	}
+
+	// 5. 正常完成、达到输出上限、审查截断、200 安全拦截等：保持简短中文标签与说明。
+	if reviewTruncated {
+		return map[string]any{"label": "审查截断", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
+	}
+	lowerDetail := strings.ToLower(trimmedDetail)
+	isStreamIncomplete := strings.Contains(lowerDetail, "stream ended without finish reason") ||
+		strings.Contains(lowerDetail, "stream incomplete") ||
+		strings.Contains(trimmedDetail, "上游流式连接意外中断")
+	if status == http.StatusOK {
 		switch {
-		case strings.Contains(trimmedDetail, "stream ended without finish reason"):
-			label = "意外中断"
-		case strings.HasPrefix(strings.ToLower(trimmedDetail), "safety block:"):
-			label = "安全拦截"
+		case isStreamIncomplete:
+			return map[string]any{
+				"label":  "意外中断",
+				"detail": formatPublicStatusUnifiedError(http.StatusBadGateway, trimmedReason, trimmedDetail, false),
+			}
+		case strings.HasPrefix(lowerDetail, "safety block:"):
+			return map[string]any{"label": "安全拦截", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
+		case label != "":
+			return map[string]any{"label": label, "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
 		case trimmedReason != "" && trimmedReason != "FINISH_REASON_UNSPECIFIED":
-			label = "其它原因结束"
+			return map[string]any{"label": "其它原因结束", "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
 		default:
+			return map[string]any{"label": fmt.Sprintf("HTTP %d", status), "detail": sanitizePublicValue("error_reason", strings.TrimSpace(trimmedReason+" "+trimmedDetail))}
+		}
+	}
+
+	// 6. 其余所有 4xx / 5xx 上游或服务端失败、504 重试超时、流式意外中断：输出一行标准四段式/三段式报错。
+	if label == "" {
+		if isStreamIncomplete {
+			label = "意外中断"
+		} else {
 			label = fmt.Sprintf("HTTP %d", status)
 		}
-	case label == "":
-		label = fmt.Sprintf("HTTP %d", status)
 	}
-	return map[string]any{"label": label, "detail": sanitizePublicValue("error_reason", strings.TrimSpace(reason+" "+detail))}
+	return map[string]any{
+		"label":  label,
+		"detail": formatPublicStatusUnifiedError(status, trimmedReason, trimmedDetail, false),
+	}
 }
 
 // 复用 5 秒汇总快照并拼接最新的 1 秒在途请求快照。

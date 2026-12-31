@@ -149,7 +149,7 @@ func extractPublicCredentialToken(r *http.Request, keyMgr *APIKeyManager) (token
 		token = qKey
 	}
 	if token == "" {
-		return "", http.StatusUnauthorized, "缺少代理密码，请前往 /credentials 生成后填写", false
+		return "", http.StatusUnauthorized, "缺少代理密码", false
 	}
 	if (keyMgr != nil && keyMgr.ValidateKey(token)) || strings.HasPrefix(token, "sk-") {
 		return "", http.StatusForbidden, "服务密钥不能用于公共代理入口", false
@@ -372,10 +372,11 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 		}
 		if !allowed {
 			reason := fmt.Sprintf("当前 Discord 账号关联的 Project ID 数量已超过上限（最多 %d 个）", ps.DiscordAuth.MaxProjectsPerUser)
-			recordPublicIntercept(r.Context(), parts[3], http.StatusForbidden, reason)
+			const suggestion = "请精简凭据包中的项目数量或联系管理员处理"
+			recordPublicIntercept(r.Context(), parts[3], http.StatusForbidden, formatStructuredLocalErrorMessage(http.StatusForbidden, reason, suggestion))
 			fail(http.StatusForbidden, "discord_project_limit_exceeded",
 				reason,
-				"请精简凭据包中的项目数量或联系管理员处理", 0)
+				suggestion, 0)
 			return
 		}
 	}
@@ -457,10 +458,11 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 		releaseSlot, ok := s.discordAuth.acquireConcurrent(discordUserID, ps.DiscordAuth.MaxConcurrentPerUser)
 		if !ok {
 			reason := fmt.Sprintf("当前 Discord 账号并发请求数已达上限（最多 %d 路并发）", ps.DiscordAuth.MaxConcurrentPerUser)
-			recordPublicIntercept(r.Context(), parts[3], http.StatusTooManyRequests, reason)
+			const suggestion = "请等待已有请求完成后重试"
+			recordPublicIntercept(r.Context(), parts[3], http.StatusTooManyRequests, formatStructuredLocalErrorMessage(http.StatusTooManyRequests, reason, suggestion))
 			fail(http.StatusTooManyRequests, "discord_concurrent_limit_exceeded",
 				reason,
-				"请等待已有请求完成后重试", 2)
+				suggestion, 2)
 			return
 		}
 		defer releaseSlot()
@@ -477,10 +479,11 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 		}
 		if !allowed {
 			reason := fmt.Sprintf("当前 Discord 账号关联的 Project ID 数量已超过上限（最多 %d 个）", ps.DiscordAuth.MaxProjectsPerUser)
-			recordPublicIntercept(r.Context(), parts[3], http.StatusForbidden, reason)
+			const suggestion = "请精简凭据包中的项目数量或联系管理员处理"
+			recordPublicIntercept(r.Context(), parts[3], http.StatusForbidden, formatStructuredLocalErrorMessage(http.StatusForbidden, reason, suggestion))
 			fail(http.StatusForbidden, "discord_project_limit_exceeded",
 				reason,
-				"请精简凭据包中的项目数量或联系管理员处理", 0)
+				suggestion, 0)
 			return
 		}
 		var cancelDiscordReq context.CancelFunc
@@ -537,8 +540,9 @@ func (s *Server) handlePublicRace(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, err = preparePublicModel(ctx, parts[3], s.mw.cfg)
 	if err != nil {
-		recordPublicIntercept(ctx, parts[3], http.StatusBadRequest, err.Error())
-		fail(http.StatusBadRequest, "invalid_request_error", err.Error(), "请核对模型名称与参数配置后重试", 0)
+		const suggestion = "请核对模型名称与参数配置后重试"
+		recordPublicIntercept(ctx, parts[3], http.StatusBadRequest, formatStructuredLocalErrorMessage(http.StatusBadRequest, err.Error(), suggestion))
+		fail(http.StatusBadRequest, "invalid_request_error", err.Error(), suggestion, 0)
 		return
 	}
 	r = r.WithContext(ctx)

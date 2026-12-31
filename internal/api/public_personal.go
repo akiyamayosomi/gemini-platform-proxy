@@ -97,14 +97,15 @@ func formatPublicActiveRow(item stats.ActiveRequest, id string, activeColumns []
 	}
 	if item.Status == "请求非法" {
 		row["local_intercept"] = true
+		pvpLabel := publicPVPStatus(item)
 		if _, ok := row["state"]; ok {
-			row["state"] = "请求非法"
+			row["state"] = pvpLabel
 		}
 		if _, ok := row["raw_status"]; ok {
-			row["raw_status"] = "请求非法"
+			row["raw_status"] = pvpLabel
 		}
 		if rawErr, ok := row["error_reason"]; ok {
-			row["error_reason"] = sanitizePublicLocalInterceptReason(fmt.Sprint(rawErr))
+			row["error_reason"] = formatPublicStatusUnifiedError(item.FinalStatus, item.FinishReason, fmt.Sprint(rawErr), true)
 		}
 	}
 	row["_k"] = id
@@ -148,6 +149,29 @@ func isPublicRowLocalIntercept(row map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+func extractPublicRowStatus(row map[string]any) int {
+	if row == nil {
+		return 0
+	}
+	for _, key := range []string{"status", "http_status"} {
+		switch v := row[key].(type) {
+		case int:
+			if v > 0 {
+				return v
+			}
+		case int64:
+			if v > 0 {
+				return int(v)
+			}
+		case float64:
+			if v > 0 {
+				return int(v)
+			}
+		}
+	}
+	return 0
 }
 
 func formatPublicHistoryRows(rows []map[string]any, nodeFilter string, nicknames map[string]string, irCaches ...*transport.IRCache) {
@@ -200,21 +224,27 @@ func formatPublicHistoryRowsWithIntercept(rows []map[string]any, nodeFilter stri
 				row["result"] = "请求非法"
 			}
 			if _, ok := row["raw_status"]; ok {
-				row["raw_status"] = "请求非法"
+				row["raw_status"] = publicPVPStatus(stats.ActiveRequest{Status: "请求非法"})
 			}
+			statusCode := extractPublicRowStatus(row)
 			if rawErr, ok := row["error_reason"]; ok {
-				row["error_reason"] = sanitizePublicLocalInterceptReason(fmt.Sprint(rawErr))
+				row["error_reason"] = formatPublicStatusUnifiedError(statusCode, "", fmt.Sprint(rawErr), true)
 			}
 			if rawFinish, ok := row["finish_reason"]; ok {
 				detail := ""
 				if m, okMap := rawFinish.(map[string]any); okMap {
 					if d, okStr := m["detail"].(string); okStr {
-						detail = sanitizePublicLocalInterceptReason(d)
+						detail = d
+					}
+				}
+				if detail == "" {
+					if rawErr, ok := row["error_reason"]; ok && rawErr != nil {
+						detail = fmt.Sprint(rawErr)
 					}
 				}
 				row["finish_reason"] = map[string]any{
 					"label":  "请求非法",
-					"detail": detail,
+					"detail": formatPublicStatusUnifiedError(statusCode, "", detail, true),
 				}
 			}
 		}
