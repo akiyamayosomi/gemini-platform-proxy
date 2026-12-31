@@ -631,8 +631,12 @@ func translateByThreeLayers(status int, kind string, reasons []string, matchText
 		(status == http.StatusBadRequest && strings.Contains(matchText, "思考")):
 		return "思考模式参数不被当前模型支持或取值无效", "请调整思考强度配置、移除不支持的思考参数，或切换到支持思考能力的模型", "invalid_thinking_config"
 
+	case containsAnySubstr(lower, "ending with a model turn", "end with a model turn", "last message must be from user",
+		"must end with a user", "cannot end with a model"):
+		return "当前模型不支持以 assistant / model 消息结尾（尾条预填充）", "请移除对话末尾的 assistant / model 消息，或开启末尾 prefill 转 user 消息后重试", "unsupported_model_turn_ending"
+
 	case containsAnySubstr(lower, "publisher model", "model not found", "model does not exist") ||
-		(strings.Contains(lower, "model") && containsAnySubstr(lower, "not found", "does not exist", "is not found", "not supported")) ||
+		(strings.Contains(lower, "model") && !strings.Contains(lower, "model turn") && containsAnySubstr(lower, "not found", "does not exist", "is not found", "not supported")) ||
 		containsAnySubstr(matchText, "模型不存在", "非文本模型"):
 		return "请求的模型不存在或当前端点不支持该模型", "请调用 /models 核对可用模型名称，并确认所选模型与当前接口兼容", "model_not_found"
 

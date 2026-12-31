@@ -105,6 +105,14 @@ func TestErrorResponse_FourPartThreePartAndTranslationMatrix(t *testing.T) {
 				wantPassSub: "User location is not supported",
 			},
 			{
+				name:        "unsupported_model_turn_ending",
+				status:      400,
+				upstream:    `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Requests ending with a model turn are not supported."}}`,
+				wantCode:    "unsupported_model_turn_ending",
+				wantTrans:   "不支持以 assistant / model 消息结尾",
+				wantPassSub: "Requests ending with a model turn are not supported",
+			},
+			{
 				name:        "model_not_found",
 				status:      404,
 				upstream:    `{"error":{"code":404,"status":"NOT_FOUND","message":"Publisher Model projects/visitor-proj/locations/global/publishers/google/models/bad-model was not found."}}`,
