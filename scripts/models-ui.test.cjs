@@ -612,7 +612,7 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
     max_input_mode: 'standard',
     max_input_message: '',
     max_duration_seconds: 0,
-    max_duration_mode: 'chat_reply',
+    max_duration_mode: 'standard',
     max_duration_notice: '',
   };
   assert.deepEqual(h.putSettingsCalls[0], {
@@ -651,12 +651,12 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
     max_input_mode: 'standard',
     max_input_message: '',
     max_duration_seconds: 0,
-    max_duration_mode: 'chat_reply',
+    max_duration_mode: 'standard',
     max_duration_notice: '',
     takeover_mode: expectedDefaultTakeover,
   });
 
-  // Empty settings fall back to global defaults: 中 / off / error / disable_stream_args / coexist / 4K / 图文
+  // Empty settings fall back to global defaults: 中 / off / error / disable_stream_args / coexist / 4K / 图文 / standard
   const hDefault = createHarness({ settings: {} });
   await hDefault.ctx.loadEnginePolicy();
   const defPolicyHtml = hDefault.getEl('modelsPolicyForm').innerHTML;
@@ -665,6 +665,11 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
   assert.match(defPolicyHtml, /<option value="图文" selected>图文<\/option>/);
   assert.match(defPolicyHtml, /<option value="replace" selected>/);
   assert.match(defPolicyHtml, /<option value="standard" selected>标准 HTTP 错误（默认）<\/option>/);
+  assert.match(defPolicyHtml, /<option value="standard" selected>始终返回标准 HTTP 504 超时错误（默认）<\/option>/);
+  assert.match(defPolicyHtml, /<option value="chat_reply_if_output" >仅曾输出过时 HTTP 200 正常收尾，否则返回应有错误<\/option>/);
+  assert.match(defPolicyHtml, /<option value="chat_reply" >始终 HTTP 200 正常收尾并附加提示<\/option>/);
+  assert.equal(hDefault.getEl('mp_max_duration_mode').value, 'standard');
+  assert.equal(hDefault.getEl('tm_max_duration_mode').value, 'standard');
   assert.equal(await hDefault.ctx.saveModelPolicy(), true);
   assert.deepEqual(hDefault.putSettingsCalls[0], {
     force_max_output_tokens: false,
@@ -701,7 +706,7 @@ test('engine default policy tab lazy-loads on switchEngineTab(policy), renders o
     max_input_mode: 'standard',
     max_input_message: '',
     max_duration_seconds: 0,
-    max_duration_mode: 'chat_reply',
+    max_duration_mode: 'standard',
     max_duration_notice: '',
     takeover_mode: expectedDefaultTakeover,
   });
@@ -751,7 +756,7 @@ test('takeover_mode sub-tab switches cleanly, copies shared fields from normal p
     max_input_mode: 'standard',
     max_input_message: '',
     max_duration_seconds: 0,
-    max_duration_mode: 'chat_reply',
+    max_duration_mode: 'standard',
     max_duration_notice: '',
   };
 
@@ -867,7 +872,7 @@ test('input guard & max duration policy fields hydrate independently in normal a
       max_input_mode: 'chat_reply',
       max_input_message: '输入过长请精简',
       max_duration_seconds: 595,
-      max_duration_mode: 'standard',
+      max_duration_mode: 'chat_reply_if_output',
       max_duration_notice: '[自定义超时收尾提示]',
       takeover_mode: {
         keyword_block_enabled: false,
@@ -888,7 +893,7 @@ test('input guard & max duration policy fields hydrate independently in normal a
   await h.ctx.loadEnginePolicy();
   const policyHtml = h.getEl('modelsPolicyForm').innerHTML;
 
-  // Rendering, compliance (no forbidden copy / no emoji), sub-block grouping, and XSS escaping
+  // Rendering, compliance (no forbidden copy / no emoji), sub-block grouping, 3-tier max_duration_mode, and XSS escaping
   assert.match(policyHtml, /输入拦截与最大时长控制/);
   assert.match(policyHtml, /6\. 输入拦截与最大时长控制/);
   assert.match(policyHtml, /class="policy-guard-stack"/);
@@ -896,6 +901,10 @@ test('input guard & max duration policy fields hydrate independently in normal a
   assert.match(policyHtml, /data-guard-block="max_input"/);
   assert.match(policyHtml, /data-guard-block="max_duration"/);
   assert.match(policyHtml, /适配 600s 网关时推荐填 595/);
+  assert.match(policyHtml, /<option value="standard"[^>]*>始终返回标准 HTTP 504 超时错误（默认）<\/option>/);
+  assert.match(policyHtml, /<option value="chat_reply_if_output" selected>仅曾输出过时 HTTP 200 正常收尾，否则返回应有错误<\/option>/);
+  assert.match(policyHtml, /<option value="chat_reply" selected>始终 HTTP 200 正常收尾并附加提示<\/option>/);
+  assert.match(policyHtml, /仅在触发 HTTP 200 正常收尾时生效/);
   assert.ok(!policyHtml.includes('本地拦截'), 'policy UI must not contain forbidden term 本地拦截');
   assert.ok(!policyHtml.includes('傻瓜'), 'policy UI must not contain forbidden term 傻瓜');
   assert.ok(!policyHtml.includes('<script>rule</script>'), 'keyword rules must be escaped in HTML');
@@ -913,7 +922,7 @@ test('input guard & max duration policy fields hydrate independently in normal a
   assert.equal(h.getEl('mp_max_input_mode').value, 'chat_reply');
   assert.equal(h.getEl('mp_max_input_message').value, '输入过长请精简');
   assert.equal(h.getEl('mp_max_duration_seconds').value, '595');
-  assert.equal(h.getEl('mp_max_duration_mode').value, 'standard');
+  assert.equal(h.getEl('mp_max_duration_mode').value, 'chat_reply_if_output');
   assert.equal(h.getEl('mp_max_duration_notice').value, '[自定义超时收尾提示]');
 
   assert.equal(h.getEl('tm_keyword_block_enabled').checked, false);
@@ -951,7 +960,7 @@ test('input guard & max duration policy fields hydrate independently in normal a
   h.getEl('tm_max_input_chars').value = '50000';
   assert.equal(h.putSettingsCalls.length, 0);
 
-  // Boundary valid values (0, 10, 595, 3600) save cleanly via AdminDirty
+  // Boundary valid values (0, 10, 595, 3600) and 3-tier max_duration_mode save cleanly via AdminDirty
   h.getEl('mp_max_input_tokens').value = '120000';
   h.getEl('mp_max_input_chars').value = '300000';
   h.getEl('mp_max_duration_seconds').value = '3600';
@@ -972,7 +981,7 @@ test('input guard & max duration policy fields hydrate independently in normal a
   assert.equal(saved.max_input_mode, 'chat_reply');
   assert.equal(saved.max_input_message, '输入过长请精简');
   assert.equal(saved.max_duration_seconds, 3600);
-  assert.equal(saved.max_duration_mode, 'standard');
+  assert.equal(saved.max_duration_mode, 'chat_reply_if_output');
   assert.equal(saved.max_duration_notice, '[自定义超时收尾提示]');
   assert.equal(saved.takeover_mode.keyword_block_enabled, false);
   assert.equal(saved.takeover_mode.max_input_tokens, 64000);
@@ -981,7 +990,15 @@ test('input guard & max duration policy fields hydrate independently in normal a
   assert.equal(saved.takeover_mode.max_duration_mode, 'chat_reply');
   assert.equal(saved.takeover_mode.max_duration_notice, '[接管超时提示]');
 
-  // Copy from normal copies all 11 input guard / duration fields to takeover
+  // Switching normal to standard and takeover to chat_reply_if_output persists both independently
+  h.getEl('mp_max_duration_mode').value = 'standard';
+  h.getEl('tm_max_duration_mode').value = 'chat_reply_if_output';
+  assert.equal(await h.ctx.saveModelPolicy(), true);
+  assert.equal(h.putSettingsCalls[1].max_duration_mode, 'standard');
+  assert.equal(h.putSettingsCalls[1].takeover_mode.max_duration_mode, 'chat_reply_if_output');
+
+  // Copy from normal copies all 11 input guard / duration fields (including chat_reply_if_output) to takeover
+  h.getEl('mp_max_duration_mode').value = 'chat_reply_if_output';
   h.ctx.copyNormalPolicyToTakeover();
   assert.equal(h.getEl('tm_keyword_block_enabled').checked, true);
   assert.equal(h.getEl('tm_keyword_block_mode').value, 'chat_reply');
@@ -989,9 +1006,9 @@ test('input guard & max duration policy fields hydrate independently in normal a
   assert.equal(h.getEl('tm_max_input_tokens').value, '120000');
   assert.equal(h.getEl('tm_max_input_chars').value, '300000');
   assert.equal(h.getEl('tm_max_duration_seconds').value, '3600');
-  assert.equal(h.getEl('tm_max_duration_mode').value, 'standard');
+  assert.equal(h.getEl('tm_max_duration_mode').value, 'chat_reply_if_output');
 
-  // Recommended preset resets all 3 intercept/duration features in takeover to OFF (false / 0 / standard / chat_reply / '')
+  // Recommended preset resets all 3 intercept/duration features in takeover to OFF & standard default
   h.ctx.applyTakeoverRecommendedPreset();
   assert.equal(h.getEl('tm_keyword_block_enabled').checked, false);
   assert.equal(h.getEl('tm_keyword_block_mode').value, 'standard');
@@ -1002,8 +1019,19 @@ test('input guard & max duration policy fields hydrate independently in normal a
   assert.equal(h.getEl('tm_max_input_mode').value, 'standard');
   assert.equal(h.getEl('tm_max_input_message').value, '');
   assert.equal(h.getEl('tm_max_duration_seconds').value, '0');
-  assert.equal(h.getEl('tm_max_duration_mode').value, 'chat_reply');
+  assert.equal(h.getEl('tm_max_duration_mode').value, 'standard');
   assert.equal(h.getEl('tm_max_duration_notice').value, '');
+
+  // Unknown/legacy invalid max_duration_mode falls back cleanly to standard on hydration
+  const hFallback = createHarness({
+    settings: {
+      max_duration_mode: 'invalid_mode',
+      takeover_mode: { max_duration_mode: '' },
+    },
+  });
+  await hFallback.ctx.loadEnginePolicy();
+  assert.equal(hFallback.getEl('mp_max_duration_mode').value, 'standard');
+  assert.equal(hFallback.getEl('tm_max_duration_mode').value, 'standard');
 });
 
 test('escapes untrusted model IDs and aliases against XSS', async () => {

@@ -116,8 +116,9 @@ const MAX_INPUT_MODE_OPTIONS = [
 ];
 
 const MAX_DURATION_MODE_OPTIONS = [
-  { value: 'chat_reply', label: 'HTTP 200 正常收尾并附加提示（默认）' },
-  { value: 'standard', label: '标准 HTTP 504 超时错误' },
+  { value: 'standard', label: '始终返回标准 HTTP 504 超时错误（默认）' },
+  { value: 'chat_reply_if_output', label: '仅曾输出过时 HTTP 200 正常收尾，否则返回应有错误' },
+  { value: 'chat_reply', label: '始终 HTTP 200 正常收尾并附加提示' },
 ];
 
 function buildInputGuardPolicyFields() {
@@ -209,10 +210,10 @@ function buildInputGuardPolicyFields() {
       k: 'max_duration_mode',
       label: '最大处理时长超时返回形式',
       type: 'select_kv',
-      defaultVal: 'chat_reply',
+      defaultVal: 'standard',
       group: 'input_guard',
       opts: MAX_DURATION_MODE_OPTIONS,
-      desc: '「HTTP 200 正常收尾并附加提示」保留已生成内容、追加提示并以 stop / STOP 附带估算用量结束，状态页记为超时收尾；「标准 HTTP 504 超时错误」直接返回标准 504 错误（已写流式响应头时下发 504 错误帧），不受全局错误形式影响，状态页记为 504 失败。',
+      desc: '「始终返回标准 HTTP 504 超时错误」无论是否已有输出均直接返回标准 504 错误（连续重试超时附四段式重试摘要，已写流式响应头时下发 504 错误帧），不受全局错误形式改写，状态页记为 504 失败；「仅曾输出过时 HTTP 200 正常收尾，否则返回应有错误」仅在已向客户端输出内容或聚合模式已收集到可交付内容时保留已生成内容、追加提示并以 stop / STOP 附带估算用量正常收尾（状态页记为超时收尾），未曾输出过则返回上述应有标准 504 错误且不受全局错误形式改写；「始终 HTTP 200 正常收尾并附加提示」无论是否已有输出均以 HTTP 200 正常收尾并附加提示。',
     },
     {
       k: 'max_duration_notice',
@@ -221,7 +222,7 @@ function buildInputGuardPolicyFields() {
       defaultVal: '',
       placeholder: '[提示：请求已达到服务端最大处理时长，已自动结束输出]',
       group: 'input_guard',
-      desc: '仅在「HTTP 200 正常收尾并附加提示」模式下生效；留空使用默认提示「[提示：请求已达到服务端最大处理时长，已自动结束输出]」。选择「标准 HTTP 504 超时错误」时不附加此文本。',
+      desc: '仅在触发 HTTP 200 正常收尾时生效（包括「始终 HTTP 200 正常收尾并附加提示」，以及「仅曾输出过时 HTTP 200 正常收尾」且已产生输出的场景）；留空使用默认提示「[提示：请求已达到服务端最大处理时长，已自动结束输出]」。返回标准 HTTP 504 错误时不附加此文本。',
     },
   ];
 }
@@ -663,7 +664,7 @@ const DEFAULT_TAKEOVER_RECOMMENDED = {
   max_input_mode: 'standard',
   max_input_message: '',
   max_duration_seconds: 0,
-  max_duration_mode: 'chat_reply',
+  max_duration_mode: 'standard',
   max_duration_notice: '',
 };
 
