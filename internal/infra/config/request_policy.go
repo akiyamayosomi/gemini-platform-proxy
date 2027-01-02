@@ -41,11 +41,14 @@ const (
 	ErrorResponseModeChatReply     = "chat_reply"
 	DefaultErrorResponseMode       = ErrorResponseModeStandard
 
-	InterceptModeStandard    = "standard"
-	InterceptModeChatReply   = "chat_reply"
-	DefaultInterceptMode     = InterceptModeStandard
-	DefaultMaxDurationMode   = InterceptModeChatReply
-	MinMaxDurationSeconds    = 10
+	InterceptModeStandard            = "standard"
+	InterceptModeChatReply           = "chat_reply"
+	DefaultInterceptMode             = InterceptModeStandard
+	MaxDurationModeStandard          = InterceptModeStandard
+	MaxDurationModeChatReplyIfOutput = "chat_reply_if_output"
+	MaxDurationModeChatReply         = InterceptModeChatReply
+	DefaultMaxDurationMode           = MaxDurationModeStandard
+	MinMaxDurationSeconds            = 10
 	MaxMaxDurationSeconds    = 3600
 	MaxKeywordBlockRuleLines = 200
 
@@ -368,17 +371,26 @@ func ValidMaxDurationSeconds(sec int) bool {
 	return sec == 0 || (sec >= MinMaxDurationSeconds && sec <= MaxMaxDurationSeconds)
 }
 
-// ValidMaxDurationMode 校验最大处理时长超时返回形式：仅允许 chat_reply 或 standard。
+// ValidMaxDurationMode 校验最大处理时长超时返回形式：仅允许 standard、chat_reply_if_output 或 chat_reply。
 func ValidMaxDurationMode(v string) bool {
-	return ValidInterceptMode(v)
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case MaxDurationModeStandard, MaxDurationModeChatReplyIfOutput, MaxDurationModeChatReply:
+		return true
+	default:
+		return false
+	}
 }
 
-// NormalizeMaxDurationMode 归一化最大处理时长超时返回形式，默认 chat_reply（HTTP 200 正常收尾）。
+// NormalizeMaxDurationMode 归一化最大处理时长超时返回形式，空值或非法值统一回退默认 standard（始终返回标准 HTTP 504 超时错误）。
 func NormalizeMaxDurationMode(v string) string {
-	if strings.ToLower(strings.TrimSpace(v)) == InterceptModeStandard {
-		return InterceptModeStandard
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case MaxDurationModeChatReplyIfOutput:
+		return MaxDurationModeChatReplyIfOutput
+	case MaxDurationModeChatReply:
+		return MaxDurationModeChatReply
+	default:
+		return DefaultMaxDurationMode
 	}
-	return DefaultMaxDurationMode
 }
 
 // NormalizeMaxDurationSeconds 归一化最大处理时长：<=0 视为关闭（0），正数钳位至 10..3600 秒。
@@ -769,7 +781,7 @@ func ParseTakeoverModeSettingsInput(raw any, current TakeoverModeSettings) (Take
 		return TakeoverModeSettings{}, err
 	} else if ok {
 		if !ValidMaxDurationMode(s) {
-			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_duration_mode 仅支持 chat_reply 或 standard")
+			return TakeoverModeSettings{}, fmt.Errorf("takeover_mode.max_duration_mode 仅支持 standard、chat_reply_if_output 或 chat_reply")
 		}
 		next.MaxDurationMode = NormalizeMaxDurationMode(s)
 	}

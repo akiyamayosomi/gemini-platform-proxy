@@ -179,6 +179,14 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 	if !reflect.DeepEqual(gotPrices, wantPrices) {
 		t.Fatalf("ModelPrices 与 DefaultModelPrices() 不一致: got=%d want=%d", len(gotPrices), len(wantPrices))
 	}
+	if DefaultMaxDurationMode != MaxDurationModeStandard || MaxDurationModeStandard != "standard" ||
+		MaxDurationModeChatReplyIfOutput != "chat_reply_if_output" || MaxDurationModeChatReply != "chat_reply" {
+		t.Fatalf("MaxDurationMode 常量定义异常: std=%q if_out=%q chat=%q def=%q",
+			MaxDurationModeStandard, MaxDurationModeChatReplyIfOutput, MaxDurationModeChatReply, DefaultMaxDurationMode)
+	}
+	if StaticProvider(AppConfig{}).MaxDurationMode() != MaxDurationModeStandard {
+		t.Fatalf("空 AppConfig{} MaxDurationMode()=%q, want %q", StaticProvider(AppConfig{}).MaxDurationMode(), MaxDurationModeStandard)
+	}
 	if pDef.NonStreamMode() != DefaultNonStreamMode ||
 		pDef.UnsupportedThinkingPolicy() != DefaultUnsupportedThinkingPolicy ||
 		pDef.MixedToolsPolicy() != DefaultMixedToolsPolicy ||
@@ -188,7 +196,7 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		pDef.KeywordBlockMode() != DefaultInterceptMode || pDef.KeywordBlockMessage() != "" ||
 		pDef.MaxInputTokens() != 0 || pDef.MaxInputChars() != 0 ||
 		pDef.MaxInputMode() != DefaultInterceptMode || pDef.MaxInputMessage() != "" ||
-		pDef.MaxDurationSeconds() != 0 || pDef.MaxDurationMode() != DefaultMaxDurationMode || pDef.MaxDurationNotice() != "" {
+		pDef.MaxDurationSeconds() != 0 || pDef.MaxDurationMode() != MaxDurationModeStandard || pDef.MaxDurationNotice() != "" {
 		t.Fatalf("新增常规请求策略默认值不匹配: non_stream=%q thinking=%q mixed=%q other=%q inject=%v kw=(%v,%q,%q,%q) maxIn=(%d,%d,%q,%q) maxDur=(%d,%q,%q)",
 			pDef.NonStreamMode(), pDef.UnsupportedThinkingPolicy(), pDef.MixedToolsPolicy(),
 			pDef.AntiTruncateOtherToolsPolicy(), pDef.InjectStreamToolArgs(),
@@ -260,7 +268,7 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 		{"max_input_mode", DefaultInterceptMode},
 		{"max_input_message", ""},
 		{"max_duration_seconds", float64(0)},
-		{"max_duration_mode", DefaultMaxDurationMode},
+		{"max_duration_mode", "standard"},
 		{"max_duration_notice", ""},
 	}
 	for _, c := range cases {
@@ -276,6 +284,11 @@ func TestExampleConfigMatchesDefaults(t *testing.T) {
 	for _, retired := range retiredTopLevelConfigKeys {
 		if _, exists := example[retired]; exists {
 			t.Errorf("example 不应包含废弃键 %q", retired)
+		}
+	}
+	if tmMap, ok := example["takeover_mode"].(map[string]any); ok {
+		if got := tmMap["max_duration_mode"]; got != "standard" {
+			t.Errorf("example.takeover_mode.max_duration_mode=%v, want standard", got)
 		}
 	}
 	if exMap, ok := example["express"].(map[string]any); ok {

@@ -291,7 +291,7 @@
   "max_input_mode": "standard",
   "max_input_message": "",
   "max_duration_seconds": 0,
-  "max_duration_mode": "chat_reply",
+  "max_duration_mode": "standard",
   "max_duration_notice": "",
   "takeover_mode": {
     "force_max_output_tokens": true,
@@ -335,7 +335,7 @@
     "max_input_mode": "standard",
     "max_input_message": "",
     "max_duration_seconds": 0,
-    "max_duration_mode": "chat_reply",
+    "max_duration_mode": "standard",
     "max_duration_notice": ""
   },
   "safety_settings_mode": "replace",

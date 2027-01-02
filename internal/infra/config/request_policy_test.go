@@ -240,13 +240,19 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 		NormalizeMaxDurationSeconds(9999) != MaxMaxDurationSeconds {
 		t.Fatal("NormalizeMaxDurationSeconds 钳位异常")
 	}
-	if !ValidMaxDurationMode("chat_reply") || !ValidMaxDurationMode("STANDARD") || ValidMaxDurationMode("bad") {
+	if !ValidMaxDurationMode("standard") || !ValidMaxDurationMode(" STANDARD ") ||
+		!ValidMaxDurationMode("chat_reply_if_output") || !ValidMaxDurationMode(" CHAT_REPLY_IF_OUTPUT ") ||
+		!ValidMaxDurationMode("chat_reply") || !ValidMaxDurationMode(" CHAT_REPLY ") ||
+		ValidMaxDurationMode("") || ValidMaxDurationMode("bad") || ValidMaxDurationMode("auth_chat_reply") {
 		t.Fatal("ValidMaxDurationMode 判定异常")
 	}
-	if NormalizeMaxDurationMode("") != DefaultMaxDurationMode ||
-		NormalizeMaxDurationMode("bogus") != DefaultMaxDurationMode ||
-		NormalizeMaxDurationMode(" STANDARD ") != InterceptModeStandard ||
-		NormalizeMaxDurationMode("chat_reply") != InterceptModeChatReply {
+	if DefaultMaxDurationMode != MaxDurationModeStandard ||
+		NormalizeMaxDurationMode("") != MaxDurationModeStandard ||
+		NormalizeMaxDurationMode("   ") != MaxDurationModeStandard ||
+		NormalizeMaxDurationMode("bogus") != MaxDurationModeStandard ||
+		NormalizeMaxDurationMode(" STANDARD ") != MaxDurationModeStandard ||
+		NormalizeMaxDurationMode(" CHAT_REPLY_IF_OUTPUT ") != MaxDurationModeChatReplyIfOutput ||
+		NormalizeMaxDurationMode(" CHAT_REPLY ") != MaxDurationModeChatReply {
 		t.Fatal("NormalizeMaxDurationMode 结果异常")
 	}
 
@@ -294,7 +300,7 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 		"max_input_mode": "CHAT_REPLY",
 		"max_input_message": "常规超长文案",
 		"max_duration_seconds": 5,
-		"max_duration_mode": "STANDARD",
+		"max_duration_mode": " CHAT_REPLY_IF_OUTPUT ",
 		"max_duration_notice": "\n\n[常规超时]",
 		"takeover_mode": {
 			"keyword_block_enabled": true,
@@ -320,7 +326,7 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 	if !reg.KeywordBlockEnabled || reg.KeywordBlockRules != "alpha\nbeta" || reg.KeywordBlockMode != InterceptModeStandard ||
 		reg.KeywordBlockMessage != "常规拦截文案" || reg.MaxInputTokens != 0 || reg.MaxInputChars != 5000 ||
 		reg.MaxInputMode != InterceptModeChatReply || reg.MaxInputMessage != "常规超长文案" ||
-		reg.MaxDurationSeconds != MinMaxDurationSeconds || reg.MaxDurationMode != InterceptModeStandard || reg.MaxDurationNotice != "\n\n[常规超时]" {
+		reg.MaxDurationSeconds != MinMaxDurationSeconds || reg.MaxDurationMode != MaxDurationModeChatReplyIfOutput || reg.MaxDurationNotice != "\n\n[常规超时]" {
 		t.Fatalf("常规策略归一化异常: %+v", reg)
 	}
 
@@ -329,7 +335,7 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 		tk.KeywordBlockMode != InterceptModeChatReply || tk.KeywordBlockMessage != "接管拦截文案" ||
 		tk.MaxInputTokens != 8192 || tk.MaxInputChars != 0 || tk.MaxInputMode != InterceptModeStandard ||
 		tk.MaxInputMessage != "接管超长文案" || tk.MaxDurationSeconds != MaxMaxDurationSeconds ||
-		tk.MaxDurationMode != DefaultMaxDurationMode || tk.MaxDurationNotice != "\n\n[接管超时]" {
+		tk.MaxDurationMode != MaxDurationModeStandard || tk.MaxDurationNotice != "\n\n[接管超时]" {
 		t.Fatalf("接管策略归一化异常: %+v", tk)
 	}
 
@@ -339,14 +345,38 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 		tkProv.KeywordBlockMessage() != "接管拦截文案" || tkProv.MaxInputTokens() != 8192 ||
 		tkProv.MaxInputChars() != 0 || tkProv.MaxInputMode() != InterceptModeStandard ||
 		tkProv.MaxInputMessage() != "接管超长文案" || tkProv.MaxDurationSeconds() != MaxMaxDurationSeconds ||
-		tkProv.MaxDurationMode() != DefaultMaxDurationMode || tkProv.MaxDurationNotice() != "\n\n[接管超时]" {
+		tkProv.MaxDurationMode() != MaxDurationModeStandard || tkProv.MaxDurationNotice() != "\n\n[接管超时]" {
 		t.Fatalf("WithTakeoverPolicy getter 覆写异常: %+v", tkProv.RequestPolicy())
 	}
-	if p.KeywordBlockRules() != "alpha\nbeta" || p.MaxInputTokens() != 0 || p.MaxDurationSeconds() != MinMaxDurationSeconds || p.MaxDurationMode() != InterceptModeStandard {
+	if p.KeywordBlockRules() != "alpha\nbeta" || p.MaxInputTokens() != 0 || p.MaxDurationSeconds() != MinMaxDurationSeconds || p.MaxDurationMode() != MaxDurationModeChatReplyIfOutput {
 		t.Fatal("常规 ConfigProvider 被接管视图污染")
 	}
 
-	// 4. ParseTakeoverModeSettingsInput 增量合入与严格边界校验
+	// 3b. 常规与接管模式独立持久化（3 档枚举完整往返 + 空/非法回退 standard）
+	tmSaved := p.TakeoverModeSettings()
+	tmSaved.MaxDurationMode = MaxDurationModeChatReply
+	if err := WriteSettings(map[string]any{
+		"max_duration_mode": MaxDurationModeChatReplyIfOutput,
+		"takeover_mode":     tmSaved,
+	}); err != nil {
+		t.Fatalf("WriteSettings 失败: %v", err)
+	}
+	if p.MaxDurationMode() != MaxDurationModeChatReplyIfOutput ||
+		RequestPolicyFrom(p).MaxDurationMode != MaxDurationModeChatReplyIfOutput ||
+		p.TakeoverModeSettings().MaxDurationMode != MaxDurationModeChatReply ||
+		TakeoverRequestPolicy(p).MaxDurationMode != MaxDurationModeChatReply {
+		t.Fatalf("常规与接管模式独立持久化异常: reg=%q tk=%q", p.MaxDurationMode(), p.TakeoverModeSettings().MaxDurationMode)
+	}
+	// 空值与非法值加载均回退 standard
+	if err := os.WriteFile(path, []byte(`{"max_duration_mode":"","takeover_mode":{"max_duration_mode":"bogus"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateCache()
+	if p.MaxDurationMode() != MaxDurationModeStandard || p.TakeoverModeSettings().MaxDurationMode != MaxDurationModeStandard {
+		t.Fatalf("空值/非法值未回退 standard: reg=%q tk=%q", p.MaxDurationMode(), p.TakeoverModeSettings().MaxDurationMode)
+	}
+
+	// 4. ParseTakeoverModeSettingsInput 增量合入与严格边界校验（覆盖全部 3 档枚举）
 	merged, err := ParseTakeoverModeSettingsInput(map[string]any{
 		"keyword_block_enabled": true,
 		"keyword_block_rules":   "k1\r\n\r\nk2",
@@ -357,7 +387,7 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 		"max_input_mode":        "standard",
 		"max_input_message":     "超限",
 		"max_duration_seconds":  float64(540),
-		"max_duration_mode":     "standard",
+		"max_duration_mode":     "CHAT_REPLY_IF_OUTPUT",
 		"max_duration_notice":   "\n\n[已收尾]",
 	}, DefaultTakeoverModeSettings())
 	if err != nil {
@@ -366,8 +396,25 @@ func TestInterceptAndMaxDurationPolicy_HelpersNormalizationAndIsolation(t *testi
 	if !merged.KeywordBlockEnabled || merged.KeywordBlockRules != "k1\nk2" || merged.KeywordBlockMode != InterceptModeChatReply ||
 		merged.KeywordBlockMessage != "已拦截" || merged.MaxInputTokens != 4096 || merged.MaxInputChars != 12000 ||
 		merged.MaxInputMode != InterceptModeStandard || merged.MaxInputMessage != "超限" ||
-		merged.MaxDurationSeconds != 540 || merged.MaxDurationMode != InterceptModeStandard || merged.MaxDurationNotice != "\n\n[已收尾]" {
+		merged.MaxDurationSeconds != 540 || merged.MaxDurationMode != MaxDurationModeChatReplyIfOutput || merged.MaxDurationNotice != "\n\n[已收尾]" {
 		t.Fatalf("ParseTakeoverModeSettingsInput 合入结果异常: %+v", merged)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"standard", MaxDurationModeStandard},
+		{" chat_reply_if_output ", MaxDurationModeChatReplyIfOutput},
+		{"CHAT_REPLY", MaxDurationModeChatReply},
+	} {
+		got, err := ParseTakeoverModeSettingsInput(map[string]any{"max_duration_mode": tc.raw}, merged)
+		if err != nil || got.MaxDurationMode != tc.want {
+			t.Fatalf("ParseTakeoverModeSettingsInput(max_duration_mode=%q) = (%q, %v), want %q", tc.raw, got.MaxDurationMode, err, tc.want)
+		}
+	}
+	if _, err := ParseTakeoverModeSettingsInput(map[string]any{"max_duration_mode": "invalid"}, merged); err == nil ||
+		!strings.Contains(err.Error(), "仅支持 standard、chat_reply_if_output 或 chat_reply") {
+		t.Fatalf("非法 max_duration_mode 错误文案不符: %v", err)
 	}
 
 	badInputs := []map[string]any{
