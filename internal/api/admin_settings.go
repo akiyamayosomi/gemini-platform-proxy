@@ -631,7 +631,7 @@ func (adm *AdminHandler) adminPutSettings(w http.ResponseWriter, r *http.Request
 	}
 	if rawMDM, ok := updates["max_duration_mode"].(string); ok {
 		if !config.ValidMaxDurationMode(rawMDM) {
-			writeJSON(w, http.StatusBadRequest, adminErr("max_duration_mode 仅支持 chat_reply 或 standard"))
+			writeJSON(w, http.StatusBadRequest, adminErr("max_duration_mode 仅支持 standard、chat_reply_if_output 或 chat_reply"))
 			return
 		}
 		updates["max_duration_mode"] = config.NormalizeMaxDurationMode(rawMDM)

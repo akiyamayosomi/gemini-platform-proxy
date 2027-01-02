@@ -325,6 +325,21 @@ func formatGracefulTimeoutReason(maxDurSec int) string {
 	return fmt.Sprintf("已达到服务端设定的最大处理时长（%d 秒），已主动结束并附加提示", maxDurSec)
 }
 
+// shouldUseGracefulTimeoutReply 按 3 档 max_duration_mode 决定超时到期时是否走 HTTP 200 超时收尾：
+// - standard（默认）：始终返回标准错误（绝不走 200 超时收尾）
+// - chat_reply_if_output：仅在曾经输出过实质内容（hasOutput=true）时走 200 超时收尾，否则返回应有错误
+// - chat_reply：无论是否曾输出均走 200 超时收尾并附加提示
+func shouldUseGracefulTimeoutReply(policy config.EffectiveRequestPolicy, hasOutput bool) bool {
+	switch config.NormalizeMaxDurationMode(policy.MaxDurationMode) {
+	case config.MaxDurationModeChatReply:
+		return true
+	case config.MaxDurationModeChatReplyIfOutput:
+		return hasOutput
+	default:
+		return false
+	}
+}
+
 // buildMaxDurationStandardError 构造最大处理时长到期时的标准 HTTP 504 三段式错误对象。
 func buildMaxDurationStandardError(maxDurSec int) proxyError {
 	return proxyError{
@@ -337,9 +352,26 @@ func buildMaxDurationStandardError(maxDurSec int) proxyError {
 	}
 }
 
-// writeMaxDurationStandardUnaryError 在非流式路径下以标准 HTTP 504 错误响应（绕过全局 error_response_mode）。
-func writeMaxDurationStandardUnaryError(w http.ResponseWriter, keepalive *jsonKeepaliveWriter, proto errorProtocol, maxDurSec int) (int, string, error) {
-	spec := buildMaxDurationStandardError(maxDurSec)
+// buildMaxDurationErrorSpec 构造最大处理时长到期走「返回应有错误」路径的规范化 504 proxyError：
+// 若上游经历连续重试未果（ve != nil && ve.RetryCount > 0），复用 buildProxyErrorFromVertex 生成
+// 持续重试撞超时四段式 504 报错；否则返回标准 HTTP 504 三段式最大处理时长报错。
+func buildMaxDurationErrorSpec(ctx context.Context, maxDurSec int, ve *vertex.VertexError) proxyError {
+	if ve != nil && ve.RetryCount > 0 {
+		timeoutVE := (&vertex.VertexError{
+			Code:    http.StatusGatewayTimeout,
+			Status:  "DEADLINE_EXCEEDED",
+			Kind:    "timeout",
+			Message: cancellationMessage,
+		}).WithCause(context.DeadlineExceeded)
+		inheritRetryContext(timeoutVE, ve)
+		return buildProxyErrorFromVertex(ctx, timeoutVE)
+	}
+	return buildMaxDurationStandardError(maxDurSec)
+}
+
+// writeMaxDurationStandardUnaryError 在非流式路径下以标准 HTTP 504 错误响应（始终绕过全局 error_response_mode）。
+func writeMaxDurationStandardUnaryError(ctx context.Context, w http.ResponseWriter, keepalive *jsonKeepaliveWriter, proto errorProtocol, maxDurSec int, ve *vertex.VertexError) (int, string, error) {
+	spec := buildMaxDurationErrorSpec(ctx, maxDurSec, ve)
 	markLogicalErrorStatus(w, spec.status())
 	var payload any
 	if proto == errorProtoOpenAI {
@@ -360,10 +392,10 @@ func writeMaxDurationStandardUnaryError(w http.ResponseWriter, keepalive *jsonKe
 	return spec.status(), spec.formattedMessage(), writeErr
 }
 
-// writeMaxDurationStandardStreamError 在流式路径下以标准 HTTP 504 错误响应：
-// 未写响应头时返回标准 504 JSON，已写 SSE 响应头时输出 504 错误帧（OpenAI 协议补 [DONE]）。
-func writeMaxDurationStandardStreamError(w http.ResponseWriter, sw *sseWriter, proto errorProtocol, maxDurSec int) (int, string, bool) {
-	spec := buildMaxDurationStandardError(maxDurSec)
+// writeMaxDurationStandardStreamError 在流式路径下以标准 HTTP 504 错误响应（始终绕过全局 error_response_mode）：
+// 未写响应头时返回标准 504 JSON，已写 SSE 响应头时输出 504 错误帧（OpenAI 协议补 [DONE]，绝不发 stop/STOP）。
+func writeMaxDurationStandardStreamError(ctx context.Context, w http.ResponseWriter, sw *sseWriter, proto errorProtocol, maxDurSec int, ve *vertex.VertexError) (int, string, bool) {
+	spec := buildMaxDurationErrorSpec(ctx, maxDurSec, ve)
 	markLogicalErrorStatus(w, spec.status())
 	var payload any
 	if proto == errorProtoOpenAI {

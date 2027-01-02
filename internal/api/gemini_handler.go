@@ -285,7 +285,7 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 		defer keepalive.stop()
 	}
 
-	finishGracefulTimeout := func(partialResp *transform.GeminiResponse) {
+	finishGracefulTimeout := func(partialResp *transform.GeminiResponse, timeoutVE *vertex.VertexError) {
 		if keepalive != nil {
 			keepalive.stop()
 			if keepalive.hasFailed() {
@@ -294,8 +294,9 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 				return
 			}
 		}
-		if config.NormalizeMaxDurationMode(policy.MaxDurationMode) == config.InterceptModeStandard {
-			code, reason, writeErr := writeMaxDurationStandardUnaryError(w, keepalive, errorProtoGemini, maxDurSec)
+		hasPartial := collectPartialResponseTokens(partialResp, nil)
+		if !shouldUseGracefulTimeoutReply(policy, hasPartial) {
+			code, reason, writeErr := writeMaxDurationStandardUnaryError(r.Context(), w, keepalive, errorProtoGemini, maxDurSec, timeoutVE)
 			if writeErr != nil {
 				cancel()
 				statusCode, errorReason = downstreamFailureStatus(r.Context())
@@ -314,7 +315,7 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 		}
 		promptTok = resolveGracefulPromptTokens(requestCtx, promptTok)
 		tokEst := vertex.NewStreamTokenEstimator()
-		hasPartial := collectPartialResponseTokens(partialResp, tokEst)
+		hasPartial = collectPartialResponseTokens(partialResp, tokEst)
 		notice := buildGracefulTimeoutNotice(policy, hasPartial)
 		tokEst.ObserveText(notice)
 		payload := buildGeminiPartialGracefulTimeoutResponse(partialResp, notice, promptTok, tokEst)
@@ -351,7 +352,7 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 	}
 
 	if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-		finishGracefulTimeout(nil)
+		finishGracefulTimeout(nil, nil)
 		return
 	}
 
@@ -360,7 +361,7 @@ func (g *GeminiHandler) handleGeminiGenerate(w http.ResponseWriter, r *http.Requ
 		keepalive.stop()
 	}
 	if shouldGracefulTimeoutAfterCollect(r.Context(), genCtx, reqID, resp, ve) {
-		finishGracefulTimeout(resp)
+		finishGracefulTimeout(resp, ve)
 		return
 	}
 
@@ -584,10 +585,12 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		pushUpstreamTTFB(reqID, requestCtx)
 	}
 
-	finishStreamGracefulTimeout := func(tokEst *vertex.StreamTokenEstimator, partialResp *transform.GeminiResponse) {
+	finishStreamGracefulTimeout := func(tokEst *vertex.StreamTokenEstimator, partialResp *transform.GeminiResponse, timeoutVE *vertex.VertexError) {
 		stopHeartbeat()
-		if config.NormalizeMaxDurationMode(policy.MaxDurationMode) == config.InterceptModeStandard {
-			code, reason, ok := writeMaxDurationStandardStreamError(w, sw, errorProtoGemini, maxDurSec)
+		hasPartial := collectPartialResponseTokens(partialResp, nil)
+		hasOutput := !firstWrite.IsZero() || hasPartial
+		if !shouldUseGracefulTimeoutReply(policy, hasOutput) {
+			code, reason, ok := writeMaxDurationStandardStreamError(r.Context(), w, sw, errorProtoGemini, maxDurSec, timeoutVE)
 			if !ok {
 				cancel()
 				statusCode, errorReason = downstreamFailureStatus(r.Context())
@@ -612,7 +615,7 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		if tokEst == nil {
 			tokEst = vertex.NewStreamTokenEstimator()
 		}
-		hasPartial := collectPartialResponseTokens(partialResp, tokEst)
+		hasPartial = collectPartialResponseTokens(partialResp, tokEst)
 		notice := buildGracefulTimeoutNotice(policy, !firstWrite.IsZero() || hasPartial)
 		tokEst.ObserveText(notice)
 		payload := buildGeminiPartialGracefulTimeoutResponse(partialResp, notice, promptTok, tokEst)
@@ -644,12 +647,12 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 
 	if streamMode == transform.StreamModeAggregate {
 		if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-			finishStreamGracefulTimeout(nil, nil)
+			finishStreamGracefulTimeout(nil, nil, nil)
 			return
 		}
 		resp, ve := g.executePipelineChat(genCtx, resolved, req)
 		if shouldGracefulTimeoutAfterCollect(r.Context(), genCtx, reqID, resp, ve) {
-			finishStreamGracefulTimeout(nil, resp)
+			finishStreamGracefulTimeout(nil, resp, ve)
 			return
 		}
 
@@ -720,14 +723,14 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 	tokEst := vertex.NewStreamTokenEstimator()
 
 	if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-		finishStreamGracefulTimeout(tokEst, nil)
+		finishStreamGracefulTimeout(tokEst, nil, nil)
 		return
 	}
 
 	g.ExecuteTextStream(genCtx, resolved, req, func(chunk *transform.GeminiChunk, err *vertex.VertexError) bool {
 		if err != nil {
 			if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-				finishStreamGracefulTimeout(tokEst, nil)
+				finishStreamGracefulTimeout(tokEst, nil, err)
 				streamErrWritten = true
 				return false
 			}
@@ -872,7 +875,7 @@ func (g *GeminiHandler) handleGeminiStreamGenerate(w http.ResponseWriter, r *htt
 		return
 	}
 	if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-		finishStreamGracefulTimeout(tokEst, nil)
+		finishStreamGracefulTimeout(tokEst, nil, nil)
 		return
 	}
 

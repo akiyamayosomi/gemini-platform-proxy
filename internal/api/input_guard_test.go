@@ -358,6 +358,7 @@ func TestGracefulMaxDuration_StreamAggregateUnaryContinuationAndStatus(t *testin
 	}, func(c *config.AppConfig) {
 		c.ForceReturnThoughts = true
 		c.MaxDurationSeconds = 10
+		c.MaxDurationMode = config.MaxDurationModeChatReply
 		c.PublicActiveFields = &[]string{"id", "state", "raw_status", "finish_reason", "http_status", "username", "output_tokens"}
 		c.PublicHistoryFields = &[]string{"record_id", "raw_status", "finish_reason", "status", "success", "username", "output_tokens"}
 	})
@@ -503,7 +504,7 @@ func TestAdminSettings_InputGuardAndMaxDurationRoundTrip(t *testing.T) {
 	})
 	cookie := adminLogin(t, fx.server.URL)
 
-	// 1. GET 默认值（常规 + takeover_mode + recommended 全部默认关闭）
+	// 1. GET 默认值（常规 + takeover_mode + recommended 全部默认关闭，max_duration_mode 默认为 standard）
 	body := adminGetSettingsRaw(t, fx.server.URL, cookie)
 	settings := body["settings"].(map[string]any)
 	if settings["keyword_block_enabled"] != false ||
@@ -515,43 +516,50 @@ func TestAdminSettings_InputGuardAndMaxDurationRoundTrip(t *testing.T) {
 		settings["max_input_mode"] != config.InterceptModeStandard ||
 		settings["max_input_message"] != "" ||
 		settings["max_duration_seconds"] != float64(0) ||
-		settings["max_duration_mode"] != config.DefaultMaxDurationMode ||
+		settings["max_duration_mode"] != config.MaxDurationModeStandard ||
 		settings["max_duration_notice"] != "" {
 		t.Fatalf("regular guard/duration defaults mismatch: %+v", settings)
 	}
 	tm := settings["takeover_mode"].(map[string]any)
 	if tm["keyword_block_enabled"] != false || tm["max_input_tokens"] != float64(0) ||
-		tm["max_duration_seconds"] != float64(0) || tm["max_duration_mode"] != config.DefaultMaxDurationMode {
+		tm["max_duration_seconds"] != float64(0) || tm["max_duration_mode"] != config.MaxDurationModeStandard {
 		t.Fatalf("takeover guard/duration defaults mismatch: %+v", tm)
 	}
 
-	// 2. 非法参数全部 400
-	for _, bad := range []map[string]any{
-		{"keyword_block_mode": "invalid"},
-		{"max_input_mode": "auth_chat_reply"},
-		{"max_input_tokens": -1},
-		{"max_input_chars": -5},
-		{"max_duration_seconds": -1},
-		{"max_duration_seconds": 1},
-		{"max_duration_seconds": 9},
-		{"max_duration_seconds": 3601},
-		{"max_duration_mode": "bad_mode"},
-		{"takeover_mode": map[string]any{"keyword_block_mode": "bad"}},
-		{"takeover_mode": map[string]any{"max_input_mode": "bad"}},
-		{"takeover_mode": map[string]any{"max_input_tokens": -1}},
-		{"takeover_mode": map[string]any{"max_input_chars": -1}},
-		{"takeover_mode": map[string]any{"max_duration_seconds": 5}},
-		{"takeover_mode": map[string]any{"max_duration_seconds": 4000}},
-		{"takeover_mode": map[string]any{"max_duration_mode": "auth_chat_reply"}},
+	// 2. 非法参数全部 400（并精确校验 max_duration_mode 3 档错误提示文案）
+	for _, bad := range []struct {
+		payload  map[string]any
+		wantText string
+	}{
+		{map[string]any{"keyword_block_mode": "invalid"}, ""},
+		{map[string]any{"max_input_mode": "auth_chat_reply"}, ""},
+		{map[string]any{"max_input_tokens": -1}, ""},
+		{map[string]any{"max_input_chars": -5}, ""},
+		{map[string]any{"max_duration_seconds": -1}, ""},
+		{map[string]any{"max_duration_seconds": 1}, ""},
+		{map[string]any{"max_duration_seconds": 9}, ""},
+		{map[string]any{"max_duration_seconds": 3601}, ""},
+		{map[string]any{"max_duration_mode": "bad_mode"}, "max_duration_mode 仅支持 standard、chat_reply_if_output 或 chat_reply"},
+		{map[string]any{"takeover_mode": map[string]any{"keyword_block_mode": "bad"}}, ""},
+		{map[string]any{"takeover_mode": map[string]any{"max_input_mode": "bad"}}, ""},
+		{map[string]any{"takeover_mode": map[string]any{"max_input_tokens": -1}}, ""},
+		{map[string]any{"takeover_mode": map[string]any{"max_input_chars": -1}}, ""},
+		{map[string]any{"takeover_mode": map[string]any{"max_duration_seconds": 5}}, ""},
+		{map[string]any{"takeover_mode": map[string]any{"max_duration_seconds": 4000}}, ""},
+		{map[string]any{"takeover_mode": map[string]any{"max_duration_mode": "auth_chat_reply"}}, "takeover_mode.max_duration_mode 仅支持 standard、chat_reply_if_output 或 chat_reply"},
 	} {
-		resp := adminRequest(t, fx.server.URL, "/settings", cookie, map[string]any{"settings": bad})
+		resp := adminRequest(t, fx.server.URL, "/settings", cookie, map[string]any{"settings": bad.payload})
+		rawErrBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("invalid guard setting %v accepted: status=%d", bad, resp.StatusCode)
+			t.Fatalf("invalid guard setting %v accepted: status=%d body=%s", bad.payload, resp.StatusCode, string(rawErrBody))
+		}
+		if bad.wantText != "" && !strings.Contains(string(rawErrBody), bad.wantText) {
+			t.Fatalf("invalid guard setting %v error message mismatch: got=%s want=%q", bad.payload, string(rawErrBody), bad.wantText)
 		}
 	}
 
-	// 3. 常规与 takeover_mode 独立写入、持久化、热生效
+	// 3. 常规与 takeover_mode 独立写入、持久化、热生效（含 3 档枚举 chat_reply_if_output / chat_reply / standard）
 	putResp := adminRequest(t, fx.server.URL, "/settings", cookie, map[string]any{
 		"settings": map[string]any{
 			"keyword_block_enabled": true,
@@ -563,7 +571,7 @@ func TestAdminSettings_InputGuardAndMaxDurationRoundTrip(t *testing.T) {
 			"max_input_mode":        "chat_reply",
 			"max_input_message":     "常规超限提示",
 			"max_duration_seconds":  595,
-			"max_duration_mode":     "standard",
+			"max_duration_mode":     "chat_reply_if_output",
 			"max_duration_notice":   "\n[常规超时]",
 			"takeover_mode": map[string]any{
 				"keyword_block_enabled": true,
@@ -590,15 +598,36 @@ func TestAdminSettings_InputGuardAndMaxDurationRoundTrip(t *testing.T) {
 	if !p.KeywordBlockEnabled() || p.KeywordBlockRules() != "bad1\nbad2" || p.KeywordBlockMode() != config.InterceptModeChatReply ||
 		p.KeywordBlockMessage() != "自定义常规拦截" || p.MaxInputTokens() != 12000 || p.MaxInputChars() != 40000 ||
 		p.MaxInputMode() != config.InterceptModeChatReply || p.MaxInputMessage() != "常规超限提示" ||
-		p.MaxDurationSeconds() != 595 || p.MaxDurationMode() != config.InterceptModeStandard || p.MaxDurationNotice() != "\n[常规超时]" {
+		p.MaxDurationSeconds() != 595 || p.MaxDurationMode() != config.MaxDurationModeChatReplyIfOutput || p.MaxDurationNotice() != "\n[常规超时]" {
 		t.Fatalf("regular policy persistence mismatch: %+v", p.RequestPolicy())
 	}
 	tk := p.TakeoverModeSettings()
 	if !tk.KeywordBlockEnabled || tk.KeywordBlockRules != "tk1\ntk2" || tk.KeywordBlockMode != config.InterceptModeStandard ||
 		tk.KeywordBlockMessage != "接管拦截" || tk.MaxInputTokens != 8000 || tk.MaxInputChars != 20000 ||
 		tk.MaxInputMode != config.InterceptModeStandard || tk.MaxInputMessage != "接管超限" ||
-		tk.MaxDurationSeconds != 300 || tk.MaxDurationMode != config.InterceptModeChatReply || tk.MaxDurationNotice != "[接管超时]" {
+		tk.MaxDurationSeconds != 300 || tk.MaxDurationMode != config.MaxDurationModeChatReply || tk.MaxDurationNotice != "[接管超时]" {
 		t.Fatalf("takeover policy persistence mismatch: %+v", tk)
+	}
+
+	// 验证切回 standard 同样持久化成功
+	putStd := adminRequest(t, fx.server.URL, "/settings", cookie, map[string]any{
+		"settings": map[string]any{
+			"max_duration_mode": "standard",
+			"takeover_mode": map[string]any{
+				"max_duration_mode": "chat_reply_if_output",
+			},
+		},
+	})
+	putStd.Body.Close()
+	if putStd.StatusCode != http.StatusOK {
+		t.Fatalf("switch max_duration_mode PUT status=%d", putStd.StatusCode)
+	}
+	config.InvalidateCache()
+	if got := config.GetProvider().MaxDurationMode(); got != config.MaxDurationModeStandard {
+		t.Fatalf("regular max_duration_mode=%q, want standard", got)
+	}
+	if got := config.GetProvider().TakeoverModeSettings().MaxDurationMode; got != config.MaxDurationModeChatReplyIfOutput {
+		t.Fatalf("takeover max_duration_mode=%q, want chat_reply_if_output", got)
 	}
 }
 
@@ -631,6 +660,7 @@ func TestGracefulMaxDuration_ReviewFixRegressions(t *testing.T) {
 			c.ForceReturnThoughts = true
 			c.NonStreamMode = config.NonStreamModeUpstreamStream
 			c.MaxDurationSeconds = 10
+			c.MaxDurationMode = config.MaxDurationModeChatReply
 		})
 		pubToken := makeSignedPublicToken(t, priv, []credentialAccount{{ProjectID: projPart, Key: "AQ.DummyPartKey00001"}}, "")
 
@@ -903,4 +933,470 @@ func TestMaxDuration_StandardMode(t *testing.T) {
 			t.Fatalf("standard max_duration /status row mismatch: %+v", row)
 		}
 	}
+
+	t.Run("连续 429 重试撞最大处理时长输出四段式 HTTP 504 报错并兼容 keepalive", func(t *testing.T) {
+		const projRetryA = "proj-retry-maxdur-a"
+		const projRetryB = "proj-retry-maxdur-b"
+		const secretKey = "AQ.RetrySecretKey998877"
+		err429JSON := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for projects/` + projRetryA + ` with key ` + secretKey + `","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"googleapis.com","metadata":{"consumer":"projects/` + projRetryA + `"}}]}}`
+
+		appRetry, _, storeRetry, privRetry := newTestServerWithStoreAndPublic(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, err429JSON)
+		}, func(c *config.AppConfig) {
+			// 全局开启 chat_reply，确保重试撞最大时长仍输出标准四段式 504 错误。
+			c.ErrorResponseMode = config.ErrorResponseModeChatReply
+			c.MaxDurationSeconds = 10
+			c.MaxDurationMode = config.MaxDurationModeStandard
+			c.NonStreamMode = config.NonStreamModeOff
+			c.PublicHistoryFields = &[]string{"record_id", "raw_status", "finish_reason", "status", "success"}
+		})
+		retryToken := makeSignedPublicToken(t, privRetry, []credentialAccount{
+			{ProjectID: projRetryA, Key: secretKey},
+			{ProjectID: projRetryB, Key: "AQ.RetrySecretKey554433"},
+		}, "")
+
+		callRetry := func(path, body string, elapsed time.Duration) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+retryToken)
+			req.Header.Set("Content-Type", "application/json")
+			ctx := context.WithValue(req.Context(), reqStartKey{}, time.Now().Add(-elapsed))
+			ctx = context.WithValue(ctx, vertex.RequestIDKey{}, reqID24())
+			w := httptest.NewRecorder()
+			appRetry.handlePublicRace(w, req.WithContext(ctx))
+			return w
+		}
+
+		checkFourPart504 := func(name string, code int, body string, wantGeminiDetails bool) {
+			t.Helper()
+			if code != http.StatusGatewayTimeout {
+				t.Fatalf("%s: expected HTTP 504, got code=%d body=%s", name, code, body)
+			}
+			for _, must := range []string{
+				"HTTP 504 | 多次自动重试后仍未获得上游有效响应，请求已超时（共尝试 ",
+				"最近状态 HTTP 429",
+				"上游配额持续限流",
+				"Quota exceeded",
+				projRetryA,
+			} {
+				if !strings.Contains(body, must) {
+					t.Fatalf("%s: body missing %q: %s", name, must, body)
+				}
+			}
+			if strings.Contains(body, secretKey) {
+				t.Fatalf("%s: leaked secret key in body: %s", name, body)
+			}
+			if wantGeminiDetails && (!strings.Contains(body, `"details":[`) || !strings.Contains(body, `"RATE_LIMIT_EXCEEDED"`)) {
+				t.Fatalf("%s: expected Gemini details with RATE_LIMIT_EXCEEDED, got: %s", name, body)
+			}
+		}
+
+		// 1) OpenAI 真流式 + 429 连续重试撞最大时长
+		w1 := callRetry("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"retry"}]}`, 9750*time.Millisecond)
+		checkFourPart504("openai_stream_retry_504", w1.Code, w1.Body.String(), false)
+
+		// 2) Gemini 真流式 + 429 连续重试撞最大时长
+		w2 := callRetry("/express/yes/v1beta/models/gemini-2.5-pro:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"retry"}]}]}`, 9750*time.Millisecond)
+		checkFourPart504("gemini_stream_retry_504", w2.Code, w2.Body.String(), true)
+
+		// 3) OpenAI 假流式聚合 + 429 连续重试撞最大时长
+		w3 := callRetry("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro-假流式","stream":true,"messages":[{"role":"user","content":"retry"}]}`, 9750*time.Millisecond)
+		checkFourPart504("openai_aggregate_retry_504", w3.Code, w3.Body.String(), false)
+
+		// 4) Gemini 假流式聚合 + 429 连续重试撞最大时长
+		w4 := callRetry("/express/yes/v1beta/models/gemini-2.5-pro-假流式:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"retry"}]}]}`, 9750*time.Millisecond)
+		checkFourPart504("gemini_aggregate_retry_504", w4.Code, w4.Body.String(), true)
+
+		// 5) OpenAI 非流式（off）+ 429 连续重试撞最大时长
+		w5 := callRetry("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro","stream":false,"messages":[{"role":"user","content":"retry"}]}`, 9750*time.Millisecond)
+		checkFourPart504("openai_unary_off_retry_504", w5.Code, w5.Body.String(), false)
+
+		// 6) Gemini 非流式（off）+ 429 连续重试撞最大时长
+		w6 := callRetry("/express/yes/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[{"role":"user","parts":[{"text":"retry"}]}]}`, 9750*time.Millisecond)
+		checkFourPart504("gemini_unary_off_retry_504", w6.Code, w6.Body.String(), true)
+
+		// 7) 非流式 upstream_stream + keepalive 已启动：紧接前导空白写 504 四段式错误 JSON 且记逻辑状态 504
+		prevOverride := jsonKeepaliveIntervalOverride
+		jsonKeepaliveIntervalOverride = 30 * time.Millisecond
+		defer func() { jsonKeepaliveIntervalOverride = prevOverride }()
+		if err := config.WriteSettings(map[string]any{"non_stream_mode": config.NonStreamModeUpstreamStream}); err != nil {
+			t.Fatal(err)
+		}
+		config.InvalidateCache()
+
+		w7 := callRetry("/express/yes/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[{"role":"user","parts":[{"text":"retry keepalive"}]}]}`, 9700*time.Millisecond)
+		raw7 := w7.Body.String()
+		if w7.Code != http.StatusOK || !strings.HasPrefix(raw7, " ") {
+			t.Fatalf("keepalive retry 504 expected leading space on HTTP 200 wire, got code=%d body=%q", w7.Code, raw7)
+		}
+		var parsed7 map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(raw7)), &parsed7); err != nil {
+			t.Fatalf("keepalive retry 504 output is not valid JSON: %v body=%q", err, raw7)
+		}
+		checkFourPart504("gemini_unary_keepalive_retry_504", http.StatusGatewayTimeout, raw7, true)
+
+		if err := stats.FlushNow(); err != nil {
+			t.Fatal(err)
+		}
+		histRetry, err := storeRetry.History(1, 20)
+		if err != nil || len(histRetry.Items) < 7 {
+			t.Fatalf("expected >=7 retry timeout records, got %d err=%v", len(histRetry.Items), err)
+		}
+		for _, it := range histRetry.Items {
+			if it.Success || it.StatusCode != http.StatusGatewayTimeout || it.FinishReason == "TIMEOUT_STOP" ||
+				strings.Contains(it.ToolTransportAudit, `"graceful_timeout":true`) ||
+				!strings.Contains(it.ErrorReason, "HTTP 504 | 多次自动重试后仍未获得上游有效响应") ||
+				!strings.Contains(it.ErrorReason, "最近状态 HTTP 429") {
+				t.Fatalf("retry timeout usage_log mismatch: %+v", it)
+			}
+		}
+
+		appRetry.status.invalidateAll()
+		var retryStatusResp struct {
+			History []map[string]any `json:"history"`
+		}
+		if err := json.Unmarshal(appRetry.publicStatusPageJSON(false, 1, 20), &retryStatusResp); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range retryStatusResp.History {
+			fr, _ := row["finish_reason"].(map[string]any)
+			detail := fmt.Sprint(fr["detail"])
+			if row["raw_status"] == "超时收尾 (¬_¬)" || row["success"] != false || row["status"] != float64(http.StatusGatewayTimeout) ||
+				!strings.Contains(detail, "HTTP 504 | 多次自动重试后仍未获得上游有效响应") ||
+				!strings.Contains(detail, "最近状态 HTTP 429") {
+				t.Fatalf("retry timeout /status row mismatch: %+v", row)
+			}
+		}
+	})
+}
+
+func TestMaxDuration_ChatReplyIfOutputMode(t *testing.T) {
+	t.Run("真流式已输出走 200 超时收尾，仅发心跳注释帧或仅吐隐藏思考走 504 错误", func(t *testing.T) {
+		const projIf = "proj-if-output-stream"
+		var scenario atomic.Int32 // 0=normal_output, 1=heartbeat_only, 2=hidden_thought_only
+
+		app, _, store, priv := newTestServerWithStoreAndPublic(t, func(w http.ResponseWriter, r *http.Request) {
+			switch scenario.Load() {
+			case 0:
+				// 已输出实质内容后阻塞至超时
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"实质正文片段\"}]}}]}\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			case 1:
+				// 挂起不回任何内容，等待服务端向客户端发 SSE 空闲心跳注释帧
+			case 2:
+				// 上游仅吐被代理过滤的隐藏思考帧（不吐正文），随后挂起至超时
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"内部隐藏思考不应算作已输出\"}]}}]}\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Second):
+				return
+			}
+		}, func(c *config.AppConfig) {
+			c.ForceReturnThoughts = false
+			c.ErrorResponseMode = config.ErrorResponseModeChatReply
+			c.MaxDurationSeconds = 10
+			c.MaxDurationMode = config.MaxDurationModeChatReplyIfOutput
+			c.StreamHeartbeatSeconds = 1
+			c.PublicHistoryFields = &[]string{"record_id", "raw_status", "finish_reason", "status", "success"}
+		})
+		pubToken := makeSignedPublicToken(t, priv, []credentialAccount{{ProjectID: projIf, Key: "AQ.DummyIfOutKey0001"}}, "")
+
+		call := func(path, body string, elapsed time.Duration) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+pubToken)
+			req.Header.Set("Content-Type", "application/json")
+			ctx := context.WithValue(req.Context(), reqStartKey{}, time.Now().Add(-elapsed))
+			ctx = context.WithValue(ctx, vertex.RequestIDKey{}, reqID24())
+			w := httptest.NewRecorder()
+			app.handlePublicRace(w, req.WithContext(ctx))
+			return w
+		}
+
+		// 1) OpenAI & Gemini 真流式已输出实质内容 -> HTTP 200 超时收尾 + notice + stop/STOP + usage
+		scenario.Store(0)
+		wOAIOut := call("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"write"}]}`, 9820*time.Millisecond)
+		oaiOutBody := wOAIOut.Body.String()
+		if wOAIOut.Code != http.StatusOK ||
+			!strings.Contains(oaiOutBody, "实质正文片段") ||
+			!strings.Contains(oaiOutBody, `\n\n[提示：请求已达到服务端最大处理时长，已自动结束输出]`) ||
+			!strings.Contains(oaiOutBody, `"finish_reason":"stop"`) ||
+			!strings.Contains(oaiOutBody, `"total_tokens":`) ||
+			!strings.HasSuffix(oaiOutBody, "data: [DONE]\n\n") {
+			t.Fatalf("chat_reply_if_output OpenAI stream with output failed: code=%d body=%s", wOAIOut.Code, oaiOutBody)
+		}
+
+		wGemOut := call("/express/yes/v1beta/models/gemini-2.5-pro:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"write"}]}]}`, 9820*time.Millisecond)
+		gemOutBody := wGemOut.Body.String()
+		if wGemOut.Code != http.StatusOK ||
+			!strings.Contains(gemOutBody, "实质正文片段") ||
+			!strings.Contains(gemOutBody, `\n\n[提示：请求已达到服务端最大处理时长，已自动结束输出]`) ||
+			!strings.Contains(gemOutBody, `"finishReason":"STOP"`) ||
+			!strings.Contains(gemOutBody, `"usageMetadata":`) {
+			t.Fatalf("chat_reply_if_output Gemini stream with output failed: code=%d body=%s", wGemOut.Code, gemOutBody)
+		}
+
+		// 2) 真流式仅发过 SSE 空闲心跳注释帧（未输出实质内容）：返回 504 SSE 错误帧（绝不发 stop/STOP）
+		scenario.Store(1)
+		wOAIHB := call("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hb"}]}`, 8700*time.Millisecond)
+		oaiHBBody := wOAIHB.Body.String()
+		if wOAIHB.Code != http.StatusOK ||
+			!strings.Contains(oaiHBBody, ": keep-alive\n\n") ||
+			!strings.Contains(oaiHBBody, `"code":"max_duration_exceeded"`) ||
+			!strings.Contains(oaiHBBody, "HTTP 504 | 请求已达到服务端设定的最大处理时长（10 秒），处理已终止") ||
+			strings.Contains(oaiHBBody, `"finish_reason":"stop"`) ||
+			strings.Contains(oaiHBBody, "已自动结束输出") ||
+			!strings.HasSuffix(oaiHBBody, "data: [DONE]\n\n") {
+			t.Fatalf("chat_reply_if_output OpenAI heartbeat-only should return 504 SSE frame: code=%d body=%s", wOAIHB.Code, oaiHBBody)
+		}
+
+		wGemHB := call("/express/yes/v1beta/models/gemini-2.5-pro:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"hb"}]}]}`, 8700*time.Millisecond)
+		gemHBBody := wGemHB.Body.String()
+		if wGemHB.Code != http.StatusOK ||
+			!strings.Contains(gemHBBody, ": keep-alive\n\n") ||
+			!strings.Contains(gemHBBody, `"status":"DEADLINE_EXCEEDED"`) ||
+			!strings.Contains(gemHBBody, "HTTP 504 | 请求已达到服务端设定的最大处理时长（10 秒），处理已终止") ||
+			strings.Contains(gemHBBody, `"finishReason":"STOP"`) ||
+			strings.Contains(gemHBBody, "已自动结束输出") {
+			t.Fatalf("chat_reply_if_output Gemini heartbeat-only should return 504 SSE frame: code=%d body=%s", wGemHB.Code, gemHBBody)
+		}
+
+		// 3) 真流式上游仅吐被过滤的隐藏思考（OpenAI 未开 ForceReturnThoughts）：不算曾输出，返回标准 HTTP 504 JSON（绕过 error_response_mode=chat_reply）
+		scenario.Store(2)
+		wOAIHidden := call("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hidden-thought"}]}`, 9820*time.Millisecond)
+		oaiHiddenBody := wOAIHidden.Body.String()
+		if wOAIHidden.Code != http.StatusGatewayTimeout ||
+			!strings.Contains(oaiHiddenBody, `"code":"max_duration_exceeded"`) ||
+			!strings.Contains(oaiHiddenBody, "HTTP 504 | 请求已达到服务端设定的最大处理时长（10 秒），处理已终止") ||
+			strings.Contains(oaiHiddenBody, "内部隐藏思考") ||
+			strings.Contains(oaiHiddenBody, `"finish_reason":"stop"`) {
+			t.Fatalf("chat_reply_if_output OpenAI hidden-thought-only should return HTTP 504 JSON: code=%d body=%s", wOAIHidden.Code, oaiHiddenBody)
+		}
+
+		// 校验 DB 记账：前 2 条为 200/TIMEOUT_STOP，后 3 条为 504/success=false
+		if err := stats.FlushNow(); err != nil {
+			t.Fatal(err)
+		}
+		hist, err := store.History(1, 20)
+		if err != nil || len(hist.Items) < 5 {
+			t.Fatalf("expected >=5 records, got %d err=%v", len(hist.Items), err)
+		}
+		var okTimeoutCount, fail504Count int
+		for _, it := range hist.Items {
+			if it.Success && it.StatusCode == http.StatusOK && it.FinishReason == "TIMEOUT_STOP" && strings.Contains(it.ToolTransportAudit, `"graceful_timeout":true`) {
+				okTimeoutCount++
+			} else if !it.Success && it.StatusCode == http.StatusGatewayTimeout && it.FinishReason != "TIMEOUT_STOP" && !strings.Contains(it.ToolTransportAudit, `"graceful_timeout":true`) {
+				fail504Count++
+			} else {
+				t.Fatalf("unexpected usage record in chat_reply_if_output stream test: %+v", it)
+			}
+		}
+		if okTimeoutCount != 2 || fail504Count != 3 {
+			t.Fatalf("expected 2 graceful-timeout + 3 standard-504 records, got ok=%d fail=%d", okTimeoutCount, fail504Count)
+		}
+	})
+
+	t.Run("假流式聚合与非流式有收集内容走 200 超时收尾，无内容或仅隐藏思考走 504，且 429 重试返回四段式 504", func(t *testing.T) {
+		const projAgg = "proj-if-output-agg"
+		const aggKey = "AQ.AggSecretKey0001"
+		var aggMode atomic.Int32 // 0=partial_text, 1=hidden_thought_only, 2=retry_429
+
+		app, _, store, priv := newTestServerWithStoreAndPublic(t, func(w http.ResponseWriter, r *http.Request) {
+			switch aggMode.Load() {
+			case 0:
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"聚合已收集正文\"}]}}]}\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
+			case 1:
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"隐藏思考会被剥离\"}]}}]}\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
+			case 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = fmt.Fprint(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded on projects/`+projAgg+`","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`)
+			}
+		}, func(c *config.AppConfig) {
+			c.ForceReturnThoughts = false
+			c.NonStreamMode = config.NonStreamModeUpstreamStream
+			c.ErrorResponseMode = config.ErrorResponseModeChatReply
+			c.MaxDurationSeconds = 10
+			c.MaxDurationMode = config.MaxDurationModeChatReplyIfOutput
+			c.PublicHistoryFields = &[]string{"record_id", "raw_status", "finish_reason", "status", "success"}
+		})
+		pubToken := makeSignedPublicToken(t, priv, []credentialAccount{
+			{ProjectID: projAgg, Key: aggKey},
+			{ProjectID: projAgg + "-2", Key: "AQ.AggSecretKey0002"},
+		}, "")
+
+		call := func(path, body string, elapsed time.Duration) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+pubToken)
+			req.Header.Set("Content-Type", "application/json")
+			ctx := context.WithValue(req.Context(), reqStartKey{}, time.Now().Add(-elapsed))
+			ctx = context.WithValue(ctx, vertex.RequestIDKey{}, reqID24())
+			w := httptest.NewRecorder()
+			app.handlePublicRace(w, req.WithContext(ctx))
+			return w
+		}
+
+		// 1) 假流式聚合 & 非流式 upstream_stream 已收集内容 -> 200 超时收尾交付已收集内容 + notice
+		aggMode.Store(0)
+		wOAIFakeOK := call("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro-假流式","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"agg"}]}`, 9820*time.Millisecond)
+		if wOAIFakeOK.Code != http.StatusOK ||
+			!strings.Contains(wOAIFakeOK.Body.String(), "聚合已收集正文") ||
+			!strings.Contains(wOAIFakeOK.Body.String(), `\n\n[提示：请求已达到服务端最大处理时长，已自动结束输出]`) ||
+			!strings.Contains(wOAIFakeOK.Body.String(), `"finish_reason":"stop"`) ||
+			!strings.HasSuffix(wOAIFakeOK.Body.String(), "data: [DONE]\n\n") {
+			t.Fatalf("chat_reply_if_output OpenAI aggregate with partial failed: code=%d body=%s", wOAIFakeOK.Code, wOAIFakeOK.Body.String())
+		}
+
+		wOAIUnaryOK := call("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro","stream":false,"messages":[{"role":"user","content":"agg"}]}`, 9820*time.Millisecond)
+		if wOAIUnaryOK.Code != http.StatusOK ||
+			!strings.Contains(wOAIUnaryOK.Body.String(), "聚合已收集正文") ||
+			!strings.Contains(wOAIUnaryOK.Body.String(), `\n\n[提示：请求已达到服务端最大处理时长，已自动结束输出]`) ||
+			!strings.Contains(wOAIUnaryOK.Body.String(), `"finish_reason":"stop"`) {
+			t.Fatalf("chat_reply_if_output OpenAI unary upstream_stream with partial failed: code=%d body=%s", wOAIUnaryOK.Code, wOAIUnaryOK.Body.String())
+		}
+
+		wGemUnaryOK := call("/express/yes/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[{"role":"user","parts":[{"text":"agg"}]}]}`, 9820*time.Millisecond)
+		if wGemUnaryOK.Code != http.StatusOK ||
+			!strings.Contains(wGemUnaryOK.Body.String(), "聚合已收集正文") ||
+			!strings.Contains(wGemUnaryOK.Body.String(), `\n\n[提示：请求已达到服务端最大处理时长，已自动结束输出]`) ||
+			!strings.Contains(wGemUnaryOK.Body.String(), `"finishReason":"STOP"`) {
+			t.Fatalf("chat_reply_if_output Gemini unary upstream_stream with partial failed: code=%d body=%s", wGemUnaryOK.Code, wGemUnaryOK.Body.String())
+		}
+
+		// 2) 仅吐隐藏思考被剥离 -> 未曾输出，返回标准 HTTP 504 JSON
+		aggMode.Store(1)
+		wOAIFakeNoOut := call("/express/yes/v1/chat/completions", `{"model":"gemini-2.5-pro-假流式","stream":true,"messages":[{"role":"user","content":"hidden"}]}`, 9820*time.Millisecond)
+		if wOAIFakeNoOut.Code != http.StatusGatewayTimeout ||
+			!strings.Contains(wOAIFakeNoOut.Body.String(), `"code":"max_duration_exceeded"`) ||
+			strings.Contains(wOAIFakeNoOut.Body.String(), "隐藏思考") {
+			t.Fatalf("chat_reply_if_output OpenAI aggregate hidden-only should return 504: code=%d body=%s", wOAIFakeNoOut.Code, wOAIFakeNoOut.Body.String())
+		}
+
+		wGemUnaryNoOut := call("/express/yes/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hidden"}]}]}`, 9820*time.Millisecond)
+		if wGemUnaryNoOut.Code != http.StatusGatewayTimeout ||
+			!strings.Contains(wGemUnaryNoOut.Body.String(), `"status":"DEADLINE_EXCEEDED"`) {
+			t.Fatalf("chat_reply_if_output Gemini unary hidden-only should return 504: code=%d body=%s", wGemUnaryNoOut.Code, wGemUnaryNoOut.Body.String())
+		}
+
+		// 3) 一字未吐且经历 429 连续重试 -> 返回四段式 HTTP 504 重试超时报错
+		aggMode.Store(2)
+		wGemRetry := call("/express/yes/v1beta/models/gemini-2.5-pro:streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"retry"}]}]}`, 9750*time.Millisecond)
+		if wGemRetry.Code != http.StatusGatewayTimeout ||
+			!strings.Contains(wGemRetry.Body.String(), "HTTP 504 | 多次自动重试后仍未获得上游有效响应，请求已超时（共尝试 ") ||
+			!strings.Contains(wGemRetry.Body.String(), "最近状态 HTTP 429") ||
+			!strings.Contains(wGemRetry.Body.String(), "上游配额持续限流") ||
+			!strings.Contains(wGemRetry.Body.String(), `"RATE_LIMIT_EXCEEDED"`) {
+			t.Fatalf("chat_reply_if_output 429 retry should return 4-part 504: code=%d body=%s", wGemRetry.Code, wGemRetry.Body.String())
+		}
+
+		if err := stats.FlushNow(); err != nil {
+			t.Fatal(err)
+		}
+		hist, err := store.History(1, 20)
+		if err != nil || len(hist.Items) < 6 {
+			t.Fatalf("expected >=6 records, got %d err=%v", len(hist.Items), err)
+		}
+		var okCnt, failCnt int
+		for _, it := range hist.Items {
+			if it.Success && it.StatusCode == http.StatusOK && it.FinishReason == "TIMEOUT_STOP" {
+				okCnt++
+			} else if !it.Success && it.StatusCode == http.StatusGatewayTimeout && it.FinishReason != "TIMEOUT_STOP" {
+				failCnt++
+			} else {
+				t.Fatalf("unexpected record: %+v", it)
+			}
+		}
+		if okCnt != 3 || failCnt != 3 {
+			t.Fatalf("expected 3 ok + 3 fail504, got ok=%d fail=%d", okCnt, failCnt)
+		}
+	})
+
+	t.Run("常规模式与 takeover-mode 独立生效（常规 standard vs 接管 chat_reply_if_output）", func(t *testing.T) {
+		const projTk = "proj-if-output-takeover"
+		app, _, _, priv := newTestServerWithStoreAndPublic(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"已有部分输出\"}]}}]}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Second):
+				return
+			}
+		}, func(c *config.AppConfig) {
+			c.MaxDurationSeconds = 10
+			c.MaxDurationMode = config.MaxDurationModeStandard
+			c.TakeoverMode.MaxDurationSeconds = 10
+			c.TakeoverMode.MaxDurationMode = config.MaxDurationModeChatReplyIfOutput
+		})
+		pubToken := makeSignedPublicToken(t, priv, []credentialAccount{{ProjectID: projTk, Key: "AQ.TakeoverKey0001"}}, "")
+
+		call := func(path string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Authorization", "Bearer "+pubToken)
+			req.Header.Set("Content-Type", "application/json")
+			ctx := context.WithValue(req.Context(), reqStartKey{}, time.Now().Add(-9820*time.Millisecond))
+			ctx = context.WithValue(ctx, vertex.RequestIDKey{}, reqID24())
+			w := httptest.NewRecorder()
+			app.handlePublicRace(w, req.WithContext(ctx))
+			return w
+		}
+
+		// 常规模式（standard）：已输出仍返回 504 错误帧
+		wReg := call("/express/yes/v1/chat/completions")
+		if !strings.Contains(wReg.Body.String(), `"code":"max_duration_exceeded"`) ||
+			strings.Contains(wReg.Body.String(), `"finish_reason":"stop"`) {
+			t.Fatalf("regular standard mode should emit 504 error frame: body=%s", wReg.Body.String())
+		}
+
+		// 接管模式（chat_reply_if_output）：已输出走 200 超时收尾 + finish_reason="stop"
+		wTk := call("/express/yes/takeover-mode/v1/chat/completions")
+		if wTk.Code != http.StatusOK ||
+			!strings.Contains(wTk.Body.String(), "已有部分输出") ||
+			!strings.Contains(wTk.Body.String(), `[提示：请求已达到服务端最大处理时长，已自动结束输出]`) ||
+			!strings.Contains(wTk.Body.String(), `"finish_reason":"stop"`) {
+			t.Fatalf("takeover chat_reply_if_output mode should finish gracefully: code=%d body=%s", wTk.Code, wTk.Body.String())
+		}
+	})
 }

@@ -336,7 +336,7 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 		defer keepalive.stop()
 	}
 
-	finishGracefulTimeout := func(partialResp *transform.GeminiResponse) {
+	finishGracefulTimeout := func(partialResp *transform.GeminiResponse, timeoutVE *vertex.VertexError) {
 		if keepalive != nil {
 			keepalive.stop()
 			if keepalive.hasFailed() {
@@ -345,8 +345,9 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 				return
 			}
 		}
-		if config.NormalizeMaxDurationMode(policy.MaxDurationMode) == config.InterceptModeStandard {
-			code, reason, writeErr := writeMaxDurationStandardUnaryError(w, keepalive, errorProtoOpenAI, maxDurSec)
+		hasPartial := collectPartialResponseTokens(partialResp, nil)
+		if !shouldUseGracefulTimeoutReply(policy, hasPartial) {
+			code, reason, writeErr := writeMaxDurationStandardUnaryError(r.Context(), w, keepalive, errorProtoOpenAI, maxDurSec, timeoutVE)
 			if writeErr != nil {
 				cancel()
 				statusCode, errorReason = downstreamFailureStatus(r.Context())
@@ -365,7 +366,7 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 		}
 		promptTok = resolveGracefulPromptTokens(requestCtx, promptTok)
 		tokEst := vertex.NewStreamTokenEstimator()
-		hasPartial := collectPartialResponseTokens(partialResp, tokEst)
+		hasPartial = collectPartialResponseTokens(partialResp, tokEst)
 		notice := buildGracefulTimeoutNotice(policy, hasPartial)
 		tokEst.ObserveText(notice)
 		out := buildOpenAIUnaryGracefulTimeoutResponse(partialResp, hasPartial, modelName, respID, created, notice, promptTok, tokEst)
@@ -402,7 +403,7 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 	}
 
 	if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-		finishGracefulTimeout(nil)
+		finishGracefulTimeout(nil, nil)
 		return
 	}
 
@@ -411,7 +412,7 @@ func (o *OpenAIHandler) completeGenerate(w http.ResponseWriter, r *http.Request,
 		keepalive.stop()
 	}
 	if shouldGracefulTimeoutAfterCollect(r.Context(), genCtx, reqID, resp, ve) {
-		finishGracefulTimeout(resp)
+		finishGracefulTimeout(resp, ve)
 		return
 	}
 	if (ve == nil || isSafetyBlock(ve)) && !claimUpdateOutput(requestCtx) {
@@ -618,10 +619,12 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 	// 按 ID 识别同一调用，每帧新 ID 会被解析成 N 个独立调用。
 	toolCallIDs := transform.NewOpenAIToolCallRegistry()
 
-	finishStreamGracefulTimeout := func(tokEst *vertex.StreamTokenEstimator, isFirstFrame bool, partialResp *transform.GeminiResponse) {
+	finishStreamGracefulTimeout := func(tokEst *vertex.StreamTokenEstimator, isFirstFrame bool, partialResp *transform.GeminiResponse, timeoutVE *vertex.VertexError) {
 		stopHeartbeat()
-		if config.NormalizeMaxDurationMode(policy.MaxDurationMode) == config.InterceptModeStandard {
-			code, reason, ok := writeMaxDurationStandardStreamError(w, sw, errorProtoOpenAI, maxDurSec)
+		hasPartial := collectPartialResponseTokens(partialResp, nil)
+		hasOutput := !firstWrite.IsZero() || hasPartial
+		if !shouldUseGracefulTimeoutReply(policy, hasOutput) {
+			code, reason, ok := writeMaxDurationStandardStreamError(r.Context(), w, sw, errorProtoOpenAI, maxDurSec, timeoutVE)
 			if !ok {
 				cancel()
 				statusCode, errorReason = downstreamFailureStatus(r.Context())
@@ -639,7 +642,7 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 		if tokEst == nil {
 			tokEst = vertex.NewStreamTokenEstimator()
 		}
-		hasPriorOutput := !isFirstFrame
+		hasPriorOutput := !firstWrite.IsZero()
 		if partialResp != nil && collectPartialResponseTokens(partialResp, tokEst) {
 			for _, cand := range partialResp.Candidates {
 				if cand != nil {
@@ -687,12 +690,12 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 
 	if streamMode == transform.StreamModeAggregate {
 		if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-			finishStreamGracefulTimeout(nil, true, nil)
+			finishStreamGracefulTimeout(nil, true, nil, nil)
 			return
 		}
 		resp, ve := o.executePipelineChat(genCtx, resolved, gemReq)
 		if shouldGracefulTimeoutAfterCollect(r.Context(), genCtx, reqID, resp, ve) {
-			finishStreamGracefulTimeout(nil, true, resp)
+			finishStreamGracefulTimeout(nil, true, resp, ve)
 			return
 		}
 		ve, detail := geminiTerminalResult(r.Context(), requestCtx, reqID, ve)
@@ -755,14 +758,14 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 	tokEst := vertex.NewStreamTokenEstimator()
 
 	if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-		finishStreamGracefulTimeout(tokEst, first, nil)
+		finishStreamGracefulTimeout(tokEst, first, nil, nil)
 		return
 	}
 
 	o.ExecuteTextStream(genCtx, resolved, gemReq, func(chunk *transform.GeminiChunk, err *vertex.VertexError) bool {
 		if err != nil {
 			if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-				finishStreamGracefulTimeout(tokEst, first, nil)
+				finishStreamGracefulTimeout(tokEst, first, nil, err)
 				first = false
 				streamErrWritten = true
 				return false
@@ -856,7 +859,7 @@ func (o *OpenAIHandler) streamGenerate(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if isGracefulMaxDurationTriggered(r.Context(), genCtx, reqID) {
-		finishStreamGracefulTimeout(tokEst, first, nil)
+		finishStreamGracefulTimeout(tokEst, first, nil, nil)
 		return
 	}
 
