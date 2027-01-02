@@ -778,3 +778,87 @@ func TestSanitizeRetryErrorSummary_RedactsAllTokenPrefixesAndIPv6(t *testing.T) 
 		}
 	}
 }
+
+func TestExpressRetryTimeoutWithDeadlineCausePreservesDetailsAndMetadata(t *testing.T) {
+	errCustomMaxDuration := errors.New("custom max duration deadline reached")
+	errBody := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for projects/user-pub-proj with key AIzaSySecretKey1234567890","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"googleapis.com","metadata":{"consumer":"projects/user-pub-proj","proxy":"socks5://10.0.0.9:1080"}},{"@type":"type.googleapis.com/google.rpc.Help","links":[{"url":"https://console.cloud.google.com/apis/api/aiplatform.googleapis.com"}]}]}}`
+
+	for _, mode := range []string{"stream", "collect", "complete"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.ExpressRaceMode = "direct"
+			cfg.ExpressRaceAccounts = []config.ExpressRaceAccount{{ID: "a", ProjectID: "user-pub-proj", APIKey: "AIzaSySecretKey1234567890"}}
+			c := NewVertexAIClient(config.StaticProvider(cfg), nil, nil)
+
+			attempts := 0
+			c.SetExpressRaceOpeners(raceOpenerFunc(func(_ context.Context, _ express.Request) (*http.Response, express.Node, error) {
+				attempts++
+				return nil, express.Node{URI: "direct", Name: "Direct"}, express.ResponseFailure(http.StatusTooManyRequests, []byte(errBody), "")
+			}), nil)
+
+			// 使用 WithDeadlineCause 注入自定义 cause（与 api 层 errGracefulMaxDuration 一致），
+			// 验证流式/聚合/非流式均不会吞掉重试元数据与 DetailsList/Details。
+			ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(180*time.Millisecond), errCustomMaxDuration)
+			defer cancel()
+
+			c.expressRaceSleep = func(sleepCtx context.Context, _ time.Duration) error {
+				if attempts >= 2 {
+					<-sleepCtx.Done()
+					return sleepCtx.Err()
+				}
+				return nil
+			}
+
+			req := &transform.GeminiRequest{Contents: []transform.Content{{Role: "user", Parts: []transform.Part{{Text: "hi"}}}}}
+			var gotErr error
+			switch mode {
+			case "stream":
+				c.StreamChat(ctx, "gemini-2.5-flash", req, func(chunk StreamChunk) bool {
+					if chunk.Err != nil {
+						gotErr = chunk.Err
+					}
+					return true
+				}, nil)
+			case "collect":
+				_, _, gotErr = c.StreamChatCollect(ctx, "gemini-2.5-flash", req, nil)
+			case "complete":
+				_, gotErr = c.CompleteChat(ctx, "gemini-2.5-flash", req, nil)
+			}
+
+			ve := asVertexError(gotErr)
+			if ve == nil {
+				t.Fatalf("mode=%s: expected *VertexError, got %v", mode, gotErr)
+			}
+			if !errors.Is(ve, context.DeadlineExceeded) {
+				t.Fatalf("mode=%s: expected DeadlineExceeded in cause chain, got %#v", mode, ve)
+			}
+			if !errors.Is(ve, errCustomMaxDuration) {
+				t.Fatalf("mode=%s: expected custom deadline cause in cause chain, got %#v", mode, ve)
+			}
+			if ve.Code != http.StatusGatewayTimeout || ve.Status != "DEADLINE_EXCEEDED" || ve.Kind != "timeout" {
+				t.Fatalf("mode=%s: unexpected timeout metadata: code=%d status=%q kind=%q", mode, ve.Code, ve.Status, ve.Kind)
+			}
+			if ve.RetryCount < 2 || ve.LastUpstreamStatus != http.StatusTooManyRequests {
+				t.Fatalf("mode=%s: expected RetryCount>=2 LastUpstreamStatus=429, got RetryCount=%d LastUpstreamStatus=%d", mode, ve.RetryCount, ve.LastUpstreamStatus)
+			}
+			if !strings.Contains(ve.LastUpstreamError, "Quota exceeded") {
+				t.Fatalf("mode=%s: unexpected LastUpstreamError: %q", mode, ve.LastUpstreamError)
+			}
+			if len(ve.DetailsList) != 2 || ve.Details == nil {
+				t.Fatalf("mode=%s: expected DetailsList(2) and Details preserved, got list=%d details=%#v", mode, len(ve.DetailsList), ve.Details)
+			}
+			detailsJSON := marshalStr(ve.DetailsList)
+			if !strings.Contains(detailsJSON, "RATE_LIMIT_EXCEEDED") {
+				t.Fatalf("mode=%s: expected RATE_LIMIT_EXCEEDED in DetailsList, got %s", mode, detailsJSON)
+			}
+			if !strings.Contains(detailsJSON, "https://console.cloud.google.com/apis/api/aiplatform.googleapis.com") {
+				t.Fatalf("mode=%s: expected Google help link preserved in DetailsList, got %s", mode, detailsJSON)
+			}
+			for _, forbidden := range []string{"AIzaSySecretKey1234567890", "socks5://10.0.0.9:1080", "user-pub-proj"} {
+				if strings.Contains(ve.LastUpstreamError, forbidden) || strings.Contains(detailsJSON, forbidden) {
+					t.Errorf("mode=%s: personal retry error leaked %q: err=%q details=%s", mode, forbidden, ve.LastUpstreamError, detailsJSON)
+				}
+			}
+		})
+	}
+}

@@ -31,6 +31,7 @@ var expressFinishGraceTimeout = 3 * time.Second
 var (
 	rePersonalProjectResource  = regexp.MustCompile(`(?i)\bprojects/[A-Za-z0-9_.-]+`)
 	reRetrySummaryURL          = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|socks5|socks4a?|socks4|vless|vmess|trojan|ssr?|hy2|hysteria2|tuic|express-race)://[^\s"'<>]+`)
+	reRetryDetailProxyURI      = regexp.MustCompile(`(?i)\b(?:(?:socks5h?|socks5|socks4a?|socks4|vless|vmess|trojan|ssr?|hy2|hysteria2|tuic|express-race)://[^\s"'<>]+|https?://[^\s/@"'<>]+:[^\s/@"'<>]*@[^\s"'<>]+)`)
 	reRetrySummaryQuerySecret  = regexp.MustCompile(`(?i)([?&](?:key|access_token|api[-_]?key|continuation_?token)=)[^&\s"']+`)
 	reRetrySummaryHeaderSecret = regexp.MustCompile(`(?i)(\b(?:x-goog-api-key|api[-_]?key)\s*[:=]\s*)[^\s"',;]+`)
 	reRetrySummaryBearer       = regexp.MustCompile(`(?i)Bearer\s+[^\s"']+`)
@@ -75,6 +76,42 @@ func sanitizeRetryErrorSummary(raw string) string {
 	return s
 }
 
+func sanitizeRetryDetailText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = redactContinuationTokenFields(s)
+	s = reRetryDetailProxyURI.ReplaceAllString(s, "[REDACTED]")
+	s = reRetrySummaryQuerySecret.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reRetrySummaryHeaderSecret.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reRetrySummaryBearer.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = reRetrySummaryTokenPrefix.ReplaceAllString(s, "[REDACTED]")
+	s = reRetrySummaryTCPAddr.ReplaceAllString(s, "network connection")
+	return s
+}
+
+type expressRetryState struct {
+	count              int
+	lastUpstreamStatus int
+	lastUpstreamError  string
+	lastDetails        map[string]any
+	lastDetailsList    []any
+}
+
+func (r *expressRetryState) setDetails(details map[string]any, detailsList []any) {
+	if len(details) > 0 {
+		r.lastDetails = redactDetailsMap(details, sanitizeRetryDetailText)
+	} else {
+		r.lastDetails = nil
+	}
+	if len(detailsList) > 0 {
+		r.lastDetailsList = redactDetailsList(detailsList, sanitizeRetryDetailText)
+	} else {
+		r.lastDetailsList = nil
+	}
+}
+
 func isUpstreamRetryableError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -89,14 +126,16 @@ func isUpstreamRetryableError(ctx context.Context, err error) bool {
 	return ctx.Err() == nil
 }
 
-func recordExpressRetryFailure(err error, retryCount *int, lastStatus *int, lastSummary *string) {
-	if err == nil {
+func recordExpressRetryFailure(err error, retry *expressRetryState) {
+	if err == nil || retry == nil {
 		return
 	}
-	*retryCount++
+	retry.count++
+	retry.lastDetails = nil
+	retry.lastDetailsList = nil
 	var upstream *express.UpstreamError
 	if errors.As(err, &upstream) {
-		*lastStatus = upstream.Status
+		retry.lastUpstreamStatus = upstream.Status
 		if ve := parseErrorResponse(string(upstream.Body)); ve != nil && (ve.Message != "" || ve.Status != "") {
 			summary := ve.Message
 			if ve.Status != "" && summary != "" && !strings.HasPrefix(strings.ToUpper(summary), strings.ToUpper(ve.Status)) {
@@ -104,60 +143,83 @@ func recordExpressRetryFailure(err error, retryCount *int, lastStatus *int, last
 			} else if summary == "" {
 				summary = ve.Status
 			}
-			*lastSummary = sanitizeRetryErrorSummary(summary)
+			retry.lastUpstreamError = sanitizeRetryErrorSummary(summary)
+			retry.setDetails(ve.Details, ve.DetailsList)
 			return
 		}
-		*lastSummary = sanitizeRetryErrorSummary(upstream.Error())
+		retry.lastUpstreamError = sanitizeRetryErrorSummary(upstream.Error())
 		return
 	}
 	if ve := asVertexError(err); ve != nil {
-		*lastStatus = ve.Code
+		retry.lastUpstreamStatus = ve.Code
 		summary := ve.Message
 		if ve.Status != "" && summary != "" && !strings.HasPrefix(strings.ToUpper(summary), strings.ToUpper(ve.Status)) {
 			summary = ve.Status + ": " + summary
 		} else if summary == "" {
 			summary = ve.Status
 		}
-		*lastSummary = sanitizeRetryErrorSummary(summary)
+		retry.lastUpstreamError = sanitizeRetryErrorSummary(summary)
+		retry.setDetails(ve.Details, ve.DetailsList)
 		return
 	}
 	switch {
 	case errors.Is(err, express.ErrAttemptWaitTimeout), errors.Is(err, errCandidateRaceTimeout):
-		*lastStatus = http.StatusGatewayTimeout
-		*lastSummary = "上游首包等待超时"
+		retry.lastUpstreamStatus = http.StatusGatewayTimeout
+		retry.lastUpstreamError = "上游首包等待超时"
 	case errors.Is(err, express.ErrIdleTimeout):
-		*lastStatus = http.StatusGatewayTimeout
-		*lastSummary = "上游响应空闲超时"
+		retry.lastUpstreamStatus = http.StatusGatewayTimeout
+		retry.lastUpstreamError = "上游响应空闲超时"
 	default:
 		var netErr net.Error
 		if errors.As(err, &netErr) {
-			*lastStatus = http.StatusBadGateway
+			retry.lastUpstreamStatus = http.StatusBadGateway
 			if netErr.Timeout() {
-				*lastSummary = "上游网络连接超时"
+				retry.lastUpstreamError = "上游网络连接超时"
 			} else {
-				*lastSummary = sanitizeRetryErrorSummary(err.Error())
+				retry.lastUpstreamError = sanitizeRetryErrorSummary(err.Error())
 			}
 			return
 		}
-		*lastStatus = NormalizeError(err).Code
-		*lastSummary = sanitizeRetryErrorSummary(err.Error())
+		retry.lastUpstreamStatus = NormalizeError(err).Code
+		retry.lastUpstreamError = sanitizeRetryErrorSummary(err.Error())
 	}
 }
 
-func newRetryContextError(ctx context.Context, retryCount, lastStatus int, lastErr string) *VertexError {
+func newRetryContextError(ctx context.Context, retry expressRetryState) *VertexError {
+	ctxErr := ctx.Err()
 	cause := context.Cause(ctx)
 	if cause == nil {
-		cause = ctx.Err()
+		cause = ctxErr
 	}
-	ve := NewContextError(cause)
-	if errors.Is(cause, context.DeadlineExceeded) {
+	var wrappedCause error
+	switch {
+	case ctxErr == nil:
+		wrappedCause = cause
+	case cause == nil || errors.Is(cause, ctxErr):
+		wrappedCause = cause
+	default:
+		// WithDeadlineCause(parent, deadline, customErr) 下同时保留 context.DeadlineExceeded
+		// 与自定义 cause，确保下游 StreamParallel/RunRace 仍可按超时路径透传重试元数据。
+		wrappedCause = errors.Join(ctxErr, cause)
+	}
+	ve := NewContextError(wrappedCause)
+	if cause != nil {
+		ve.Message = cause.Error()
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) {
 		ve.Code = http.StatusGatewayTimeout
 		ve.Status = "DEADLINE_EXCEEDED"
 		ve.Kind = "timeout"
 	}
-	ve.RetryCount = retryCount
-	ve.LastUpstreamStatus = lastStatus
-	ve.LastUpstreamError = lastErr
+	ve.RetryCount = retry.count
+	ve.LastUpstreamStatus = retry.lastUpstreamStatus
+	ve.LastUpstreamError = retry.lastUpstreamError
+	if len(retry.lastDetails) > 0 {
+		ve.Details = retry.lastDetails
+	}
+	if len(retry.lastDetailsList) > 0 {
+		ve.DetailsList = retry.lastDetailsList
+	}
 	return ve
 }
 
@@ -443,15 +505,11 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 		if PublicRaceFrom(ctx) == nil {
 			ctx = c.withPersonalAccountRotation(ctx)
 		}
-		var (
-			retryCount         int
-			lastUpstreamStatus int
-			lastUpstreamError  string
-		)
+		var retry expressRetryState
 		emitRetryContextErr := func() {
-			if retryCount > 0 && ctx.Err() != nil {
+			if retry.count > 0 && ctx.Err() != nil {
 				select {
-				case ch <- StreamChunk{Err: newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)}:
+				case ch <- StreamChunk{Err: newRetryContextError(ctx, retry)}:
 				default:
 				}
 			}
@@ -475,7 +533,7 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 			if ctx.Err() != nil {
 				if !committed {
 					if isUpstreamRetryableError(ctx, err) {
-						recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+						recordExpressRetryFailure(err, &retry)
 					}
 					emitRetryContextErr()
 				}
@@ -524,7 +582,7 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 				continue
 			}
 			if express.IsPublicImmediateRetry(err) {
-				recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+				recordExpressRetryFailure(err, &retry)
 				continue
 			}
 			if committed {
@@ -555,7 +613,7 @@ func (c *VertexAIClient) expressRaceStream(ctx context.Context, model string, re
 				}
 				return
 			}
-			recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+			recordExpressRetryFailure(err, &retry)
 			if c.expressRaceWait(ctx, attempt, err) != nil {
 				emitRetryContextErr()
 				return
@@ -575,11 +633,7 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 	if PublicRaceFrom(ctx) == nil {
 		ctx = c.withPersonalAccountRotation(ctx)
 	}
-	var (
-		retryCount         int
-		lastUpstreamStatus int
-		lastUpstreamError  string
-	)
+	var retry expressRetryState
 	for attempt := 1; ctx.Err() == nil; attempt++ {
 		if PublicRaceFrom(ctx) == nil && !c.cfg.PersonalGatewayEnabled() {
 			return nil, context.Canceled
@@ -591,10 +645,10 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 		})
 		if ctx.Err() != nil {
 			if isUpstreamRetryableError(ctx, err) {
-				recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+				recordExpressRetryFailure(err, &retry)
 			}
-			if retryCount > 0 {
-				return nil, newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)
+			if retry.count > 0 {
+				return nil, newRetryContextError(ctx, retry)
 			}
 			return nil, context.Cause(ctx)
 		}
@@ -610,7 +664,7 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 			return nil, terminal
 		}
 		if express.IsPublicImmediateRetry(err) {
-			recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+			recordExpressRetryFailure(err, &retry)
 			continue
 		}
 		if terminal := expressRaceTerminalError(err); terminal != nil {
@@ -639,16 +693,16 @@ func (c *VertexAIClient) expressRaceComplete(ctx context.Context, model string, 
 				return nil, terminal
 			}
 		}
-		recordExpressRetryFailure(err, &retryCount, &lastUpstreamStatus, &lastUpstreamError)
+		recordExpressRetryFailure(err, &retry)
 		if err = c.expressRaceWait(ctx, attempt, err); err != nil {
-			if ctx.Err() != nil && retryCount > 0 {
-				return nil, newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)
+			if ctx.Err() != nil && retry.count > 0 {
+				return nil, newRetryContextError(ctx, retry)
 			}
 			return nil, err
 		}
 	}
-	if ctx.Err() != nil && retryCount > 0 {
-		return nil, newRetryContextError(ctx, retryCount, lastUpstreamStatus, lastUpstreamError)
+	if ctx.Err() != nil && retry.count > 0 {
+		return nil, newRetryContextError(ctx, retry)
 	}
 	return nil, context.Cause(ctx)
 }
